@@ -63,9 +63,8 @@ void serviceCommands() {
         else message("Канал керування агентом недоступний.");
         break;
       case CommandKind::AgentUpgrade:
-        if (knownAgent(model.control, command.clientId) && model.agentUpdates.request(command.clientId, agent_release::version, uptimeMs()))
-          message("Agent update queued; waiting for confirmation.");
-        else message("Agent update channel is not ready; request not queued.");
+        if (!knownAgent(model.control, command.clientId) || !model.agentUpdates.request(command.clientId, agent_release::version, uptimeMs()))
+          message("Agent update channel is not ready; request not queued.");
         break;
       case CommandKind::Wifi: {
         const bool sameSsid = !std::strcmp(command.ssid, model.settings.ssid);

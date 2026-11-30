@@ -10,6 +10,21 @@ function Queue($id,$targets) {
     Write-ChatObject "$root/outbox/$id.json" @{id=$id;recipient_ids=$targets;text=("test" + [char]10 + [char]0x2603)}
 }
 try {
+    # A blocked transport must not prevent board/tray shutdown or release a live mailbox lock.
+    $stuck = [Threading.ManualResetEvent]::new($false)
+    $sessionStop = [Threading.ManualResetEvent]::new($false)
+    $mailboxLock = [IO.MemoryStream]::new()
+    try {
+        $jobs = foreach ($role in 'transport','board','tray') {
+            @{Role=$role;Task=@{AsyncWaitHandle=$stuck}}
+        }
+        $stalled = @{Jobs=$jobs;Stop=$sessionStop;Lock=$mailboxLock}
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        Stop-AgentChatSession $stalled -WorkerExiting
+        Check (($stalled.UnfinishedRoles -join ',') -eq 'transport,board,tray') 'Missing blocked chat roles'
+        Check ($clock.Elapsed.TotalSeconds -lt 12) 'Chat roles used independent shutdown deadlines'
+        Check ($sessionStop.WaitOne(0) -and $mailboxLock.CanWrite) 'Released resources still used by blocked jobs'
+    } finally { $stuck.Dispose(); $sessionStop.Dispose(); $mailboxLock.Dispose() }
     Initialize-ChatMailbox $root
     $ctx = @{Client='01020304';Seq=0L}
     $key = Get-ChatSecret $root '112233' $ctx.Client -Create

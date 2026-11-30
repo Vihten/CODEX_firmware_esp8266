@@ -27,8 +27,8 @@ function Start-AgentUpdateDownloader([string]$Root) {
             } catch { return 1 }
         }).AddArgument($Root)
         $task = [pscustomobject]@{ Worker = $worker; Pending = $worker.BeginInvoke(); Received = $false;
-            Code = 1; Closed = $false }
-        $task | Add-Member ScriptProperty HasExited { $this.Pending.IsCompleted }
+            Code = 1; Closed = $false; Stopping = $null }
+        $task | Add-Member ScriptProperty HasExited { $this.Pending.IsCompleted -and (!$this.Stopping -or $this.Stopping.IsCompleted) }
         $task | Add-Member ScriptProperty ExitCode {
             if (-not $this.Pending.IsCompleted) { return $null }
             if (-not $this.Received) {
@@ -44,15 +44,20 @@ function Start-AgentUpdateDownloader([string]$Root) {
         }
         $task | Add-Member ScriptMethod WaitForExit {
             param([int]$Milliseconds = -1)
+            if ($this.Stopping) { return $this.Stopping.AsyncWaitHandle.WaitOne($Milliseconds) -and $this.Pending.IsCompleted }
             return $this.Pending.AsyncWaitHandle.WaitOne($Milliseconds)
         }
         $task | Add-Member ScriptMethod Kill {
-            if (-not $this.Pending.IsCompleted) { $this.Worker.Stop() }
+            if (-not $this.Stopping -and -not $this.Pending.IsCompleted) { $this.Stopping = $this.Worker.BeginStop($null, $null) }
         }
         $task | Add-Member ScriptMethod Dispose {
             if ($this.Closed) { return }
+            if (-not $this.HasExited) { throw 'Cannot dispose an active poll' }
             try {
-                if (-not $this.Pending.IsCompleted) { $this.Worker.Stop() }
+                if ($this.Stopping) {
+                    $this.Worker.EndStop($this.Stopping)
+                    $this.Stopping.AsyncWaitHandle.Close()
+                }
                 if (-not $this.Received) {
                     try { [void]$this.Worker.EndInvoke($this.Pending) } catch { }
                     $this.Received = $true
@@ -74,7 +79,8 @@ $mutex = [Threading.Mutex]::new($false, "Local\$InstanceName")
 $ownsMutex = $false
 $child = $null
 $download = $null
-$downloadStartedAt = [DateTime]::MinValue
+$downloadTimer = $null
+$discardPoll = $false
 $updateHelper = Join-Path $PSScriptRoot 'agent_update.ps1'
 $updatesEnabled = $false
 $pendingHealth = $false
@@ -134,7 +140,7 @@ try {
                         $outcome = Invoke-AgentPendingAction $PSScriptRoot $null $control
                         if ($outcome -eq 'uninstall') { Wait-AgentUninstallAck $PSScriptRoot $managementContext $loadedHelper; return }
                     } elseif ($null -ne $state -and $state.action -eq 'uninstall' -and $state.result -eq 'ok') { return }
-                    else { [void](Invoke-AgentPendingAction $PSScriptRoot $null $control) }
+                    elseif ($null -ne $state) { [void](Invoke-AgentPendingAction $PSScriptRoot $null $control) }
                 } finally { $guard.Dispose() }
             }
             if ([IO.File]::Exists("$control.stop")) { return }
@@ -155,6 +161,7 @@ try {
             } finally { $env:LED_FORGE_TRAY_RESTART = $previousRestart }
             $watch = [Diagnostics.Stopwatch]::StartNew()
             $lastCheck = 0
+            $updateStopSeconds = 0
             $lastProgress = 0
             $healthyStart = 0
             $heartbeat = 0
@@ -190,15 +197,50 @@ try {
                     if ($pendingHealth -and $now -ge $healthDeadline) { break }
                     continue
                 }
-                if ($null -ne $download -and -not $download.HasExited -and [DateTime]::UtcNow -ge $downloadStartedAt.AddSeconds(30)) {
-                    $download.Kill(); $download.WaitForExit()
-                    $download.Dispose(); $download = $null
-                    $nextUpdatePoll = [DateTime]::UtcNow.AddSeconds(15)
+                # Sample local progress independently of network traffic and wall-clock changes.
+                $seconds = $watch.Elapsed.TotalSeconds
+                if ($seconds - $lastCheck -ge 5) {
+                    if ($seconds - $lastCheck - $updateStopSeconds -gt 15) {
+                        # Resume or a blocked supervisor operation: observe a new full window.
+                        $lastProgress = $healthyStart = $seconds
+                    }
+                    $lastCheck = $seconds
+                    $updateStopSeconds = 0
+                    $stamp = [IO.File]::GetLastWriteTimeUtc("$control.health").Ticks
+                    if ([IO.File]::Exists("$control.health") -and $stamp -ne $heartbeat) {
+                        if ($heartbeat -eq 0 -or $seconds - $lastProgress -gt 15) { $healthyStart = $seconds }
+                        $lastProgress = $seconds
+                        $heartbeat = $stamp
+                        if ($seconds - $healthyStart -ge 300) { $stallRetrySeconds = 0 }
+                    }
+                }
+                if ($lastCheck - $lastProgress -ge 300) {
+                    if ([IO.File]::Exists("$control.stop")) { return }
+                    # The existing finally block joins the owned worker before relaunch.
+                    try { [IO.File]::Open("$control.stop", [IO.FileMode]::CreateNew).Dispose() }
+                    catch [IO.IOException] { if ([IO.File]::Exists("$control.stop")) { return }; throw }
+                    $ownsStop = $true
+                    if ($download -and -not $discardPoll) {
+                        $discardPoll = $true
+                        $download.Kill()
+                    }
+                    [void]$child.WaitForExit(15000)
+                    $stalled = $true
+                    $stallRetrySeconds = [Math]::Min(120, [Math]::Max(10, 2 * $stallRetrySeconds))
+                    $restartDelay = $stallRetrySeconds
+                    break
+                }
+                if ($download -and -not $discardPoll -and -not $download.HasExited -and $downloadTimer.Elapsed.TotalSeconds -ge 30) {
+                    $discardPoll = $true
+                    $download.Kill()
                 }
                 if ($null -ne $download -and $download.HasExited) {
-                    $download.WaitForExit()
-                    $ready = $download.ExitCode -eq 42
+                    $ready = -not $discardPoll -and $download.ExitCode -eq 42
                     $download.Dispose(); $download = $null
+                    if ($discardPoll) {
+                        $discardPoll = $false
+                        $nextUpdatePoll = [DateTime]::UtcNow.AddSeconds(15)
+                    }
                     $guard = Open-AgentManagementGuard $PSScriptRoot
                     try {
                         $state = Read-AgentActionState $PSScriptRoot
@@ -231,12 +273,26 @@ try {
                             $candidate = Test-AgentPackage $PSScriptRoot $stage (Get-AgentInstalledVersion $PSScriptRoot)
                             try {
                                 Write-AgentDurable "$control.stop" ([byte[]]@(1))
+                                $stopStarted = $watch.Elapsed.TotalSeconds
                                 $stopped = $child.WaitForExit(15000) -or $child.WaitForExit(15000)
+                                if (-not $stopped) {
+                                    try {
+                                        $child.Kill()
+                                    } catch {
+                                        # The process can exit between the graceful wait and Kill().
+                                        if (-not $child.HasExited) {
+                                            try { Add-Content -LiteralPath $LogPath -Value "Update $($candidate.Version): worker termination failed: $($_.Exception.Message)" } catch {}
+                                        }
+                                    }
+                                    $stopped = $child.WaitForExit(5000)
+                                }
+                                # A scheduled stop wait counts toward a stall. Excess time can still indicate sleep.
+                                $updateStopSeconds += [Math]::Min(35.0, $watch.Elapsed.TotalSeconds - $stopStarted)
                             } finally { [IO.File]::Delete("$control.stop") }
                             if (-not $stopped) {
                                 $delay = [Math]::Min(120, [Math]::Max(15, 2 * $stopRetrySeconds))
                                 if ($delay -ne $stopRetrySeconds) {
-                                    try { Add-Content -LiteralPath $LogPath -Value "Update $($candidate.Version) deferred: worker still running after 30s. Next poll in ${delay}s." } catch {}
+                                    try { Add-Content -LiteralPath $LogPath -Value "Update $($candidate.Version) deferred: worker exit unconfirmed after termination attempt. Next poll in ${delay}s." } catch {}
                                 }
                                 $stopRetrySeconds = $delay
                                 $nextUpdatePoll = [DateTime]::UtcNow.AddSeconds($delay)
@@ -261,34 +317,6 @@ try {
                     $trayRestart = $true
                     break
                 }
-                # Sample local progress independently of network traffic and wall-clock changes.
-                $seconds = $watch.Elapsed.TotalSeconds
-                if ($seconds - $lastCheck -ge 5) {
-                    if ($seconds - $lastCheck -gt 15) {
-                        # Resume or a blocked supervisor operation: observe a new full window.
-                        $lastProgress = $healthyStart = $seconds
-                    }
-                    $lastCheck = $seconds
-                    $stamp = [IO.File]::GetLastWriteTimeUtc("$control.health").Ticks
-                    if ([IO.File]::Exists("$control.health") -and $stamp -ne $heartbeat) {
-                        if ($heartbeat -eq 0 -or $seconds - $lastProgress -gt 15) { $healthyStart = $seconds }
-                        $lastProgress = $seconds
-                        $heartbeat = $stamp
-                        if ($seconds - $healthyStart -ge 300) { $stallRetrySeconds = 0 }
-                    }
-                }
-                if ($null -eq $download -and $lastCheck - $lastProgress -ge 300) {
-                    if ([IO.File]::Exists("$control.stop")) { return }
-                    # The existing finally block joins the owned worker before relaunch.
-                    try { [IO.File]::Open("$control.stop", [IO.FileMode]::CreateNew).Dispose() }
-                    catch [IO.IOException] { if ([IO.File]::Exists("$control.stop")) { return }; throw }
-                    $ownsStop = $true
-                    [void]$child.WaitForExit(15000)
-                    $stalled = $true
-                    $stallRetrySeconds = [Math]::Min(120, [Math]::Max(10, 2 * $stallRetrySeconds))
-                    $restartDelay = $stallRetrySeconds
-                    break
-                }
                 if ($null -eq $download -and [DateTime]::UtcNow -ge $nextUpdatePoll) {
                     $nextUpdatePoll = [DateTime]::UtcNow.AddSeconds(15)
                     if (Test-Path -LiteralPath $updateHelper) {
@@ -297,7 +325,7 @@ try {
                     if (-not $updatesEnabled) { continue }
                     try {
                         $download = Start-AgentUpdateDownloader $PSScriptRoot
-                        $downloadStartedAt = [DateTime]::UtcNow
+                        $downloadTimer = [Diagnostics.Stopwatch]::StartNew()
                     } catch {
                         try { Add-Content -LiteralPath $LogPath -Value "Update download launch failed: $($_.Exception.Message)" } catch { }
                     }
@@ -323,15 +351,11 @@ try {
             if ($pendingHealth -and -not $child.HasExited) {
                 Write-AgentDurable "$control.stop" ([byte[]]@(1))
                 $ownsStop = $true
-                if (-not $child.WaitForExit(15000)) { $child.Kill(); $child.WaitForExit() }
-                Restore-AgentUpdate $PSScriptRoot
-                $pendingHealth = $false
-            } elseif ($pendingHealth -and $startedProvisional) {
-                Restore-AgentUpdate $PSScriptRoot
-                $pendingHealth = $false
+                # The finally block joins the worker before it restores the provisional image.
+                [void]$child.WaitForExit(15000)
             }
             $child.Refresh()
-            $exitCode = $child.ExitCode
+            $exitCode = if ($child.HasExited) { $child.ExitCode }
             if ($null -eq $exitCode) { $exitCode = 'unknown' }
             $message = if ($stalled) { "Worker heartbeat stalled for 300 seconds; restarting in $restartDelay seconds" } elseif ($trayRestart) { 'Tray requested a local agent restart.' } else { "worker exited: $exitCode; restarting in 10 seconds" }
         }
@@ -339,7 +363,10 @@ try {
         finally {
             if ($restartEvent) { $restartEvent.Dispose() }
             if ($null -ne $child) {
-                if (-not $child.HasExited) { $child.Kill(); $child.WaitForExit() }
+                if (-not $child.HasExited) {
+                    $child.Kill()
+                    if (-not $child.WaitForExit(5000)) { throw 'Worker termination timed out' }
+                }
                 $child.Dispose(); $child = $null
             }
             if ($ownsStop) { [IO.File]::Delete("$control.stop") }
@@ -362,8 +389,8 @@ catch {
 }
 finally {
     if ($null -ne $download) {
-        if (-not $download.HasExited) { $download.Kill(); $download.WaitForExit() }
-        $download.Dispose()
+        if (-not $discardPoll -and -not $download.HasExited) { $download.Kill() }
+        if ($download.HasExited -or $download.WaitForExit(5000)) { $download.Dispose() }
     }
     if ($null -ne $child) {
         if (-not $child.HasExited) { $child.Kill() }

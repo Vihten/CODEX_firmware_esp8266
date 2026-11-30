@@ -301,6 +301,10 @@
           commandTimers.add(deadline);
           awaitingState.set(form, {record, poll: pollSequence + 1, deadline});
           formFeedback(form, 'Команду прийнято в чергу. Очікуємо стан контролера.');
+        } else if (record.path === '/agent-upgrade') {
+          // The polled agent row owns update progress after acceptance.
+          releaseSubmittedDraft(form, record);
+          one('[data-command-feedback]', form)?.remove();
         } else formFeedback(form, acceptedMessage(record));
         refreshCommandStatus();
         // Bounded GET follow-ups observe queue processing without retrying the command.

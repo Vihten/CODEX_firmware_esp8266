@@ -573,13 +573,16 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
 function Stop-AgentChatSession($Session, [switch]$WorkerExiting) {
     if (-not $Session) { return }
     [void]$Session.Stop.Set()
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    $unfinished = @()
     foreach ($job in $Session.Jobs) {
         if ($job.Task) {
-            if (-not $job.Task.AsyncWaitHandle.WaitOne(6500)) {
-                if ($WorkerExiting -and $job.Role -eq 'tray') {
-                    # Stop/EndInvoke/Dispose can all wait for an unmanaged STA call.
-                    # Keep the mailbox lock and shared event until the worker exits.
-                    $Session.TrayStillRunning = $true
+            $waitMs = if ($WorkerExiting) { [int][Math]::Max(0L, 6500L - $elapsed.ElapsedMilliseconds) } else { 6500 }
+            if (-not $job.Task.AsyncWaitHandle.WaitOne($waitMs)) {
+                if ($WorkerExiting) {
+                    # A network call or the tray's STA can outlive the stop event.
+                    # The dedicated host owns these resources until process exit.
+                    $unfinished += $job.Role
                     continue
                 }
                 $job.Shell.Stop()
@@ -589,7 +592,8 @@ function Stop-AgentChatSession($Session, [switch]$WorkerExiting) {
         $job.Shell.Dispose()
         $job.Space.Dispose()
     }
-    if (-not $Session.TrayStillRunning) {
+    $Session.UnfinishedRoles = $unfinished
+    if (-not $unfinished.Count) {
         $Session.Stop.Dispose()
         $Session.Lock.Dispose()
     }

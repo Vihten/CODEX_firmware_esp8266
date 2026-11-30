@@ -1885,8 +1885,8 @@ finally {
         $dedicatedWorker = $managedStop -and $fileArg -ge 0 -and $fileArg+1 -lt $argv.Length -and
             [IO.Path]::GetFullPath($argv[$fileArg+1]) -ieq $PSCommandPath
         Stop-AgentChatSession $chatSession -WorkerExiting:$dedicatedWorker
-        if ($chatSession.TrayStillRunning) {
-            Write-AgentStatus 'Chat tray missed shutdown deadline. Finishing worker cleanup before process exit.'
+        if ($chatSession.UnfinishedRoles.Count) {
+            Write-AgentStatus "Chat shutdown deadline reached ($($chatSession.UnfinishedRoles -join ', ')). Finishing worker cleanup."
         }
     }
     foreach ($iterator in $claudeDiscoveryStack) { $iterator.Dispose() }
@@ -1903,9 +1903,8 @@ finally {
         if ($ownsMutex) { $mutex.ReleaseMutex() }
     }
     finally { $mutex.Dispose() }
-    if ($dedicatedWorker -and $chatSession.TrayStillRunning) {
-        # Transport and board have joined; token checkpoint writers are now stopped.
-        # Normal Windows PowerShell host teardown would synchronously stop the STA again.
+    if ($dedicatedWorker -and $chatSession.UnfinishedRoles.Count) {
+        # Normal host teardown would synchronously stop unfinished runspaces again.
         [Environment]::Exit(0)
     }
 }

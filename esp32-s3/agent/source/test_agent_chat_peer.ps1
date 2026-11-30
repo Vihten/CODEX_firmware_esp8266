@@ -79,7 +79,7 @@ function Start-Fixture($Index,$Id,$Name,$Target=$addresses[1-$Index]) {
     foreach ($sub in 'inbox','seen') { [void][IO.Directory]::CreateDirectory((Join-Path $dir $sub)) }
     Start-ChatPeerRuntime $dir $Id $Name -BindAddress $addresses[$Index] -DiscoveryAddress $Target -DiscoveryPort $port -TcpPort 0
 }
-function Test-BeaconReplies($ReceiverPin,$SenderPort) {
+function Test-BeaconReplies($ReceiverPin,$SenderPort,$ReceiverPeerPin) {
     # The legacy announcer transmits from an ephemeral port and listens on the discovery port.
     $receive = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]$addresses[1],$port))
     $send = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]$addresses[1],0))
@@ -111,21 +111,38 @@ function Test-BeaconReplies($ReceiverPin,$SenderPort) {
             }
             return $false
         }
+        function Last-Observation { @($a.Observations() | Where-Object id -ceq $bId | Sort-Object age_ms)[0] }
         Set-ChatPeerTrust $a $bId 'Fixture B' ('0'*64)
         Send-Beacon ''
         Check (-not (Read-Reply)) 'Conflicting certificate received a discovery reply'
         Check ((Get-ChatPeerRoster $a).pin -ceq ('0'*64) -and -not (Get-ChatPeerRoster $a).online) 'Discovery replaced a pin'
+        Check ((Last-Observation).reason -ceq 'key-changed') 'Diagnostics did not report a changed key'
         Remove-ChatPeerTrust $a $bId
-        Send-Beacon '' -AgeSeconds 60
+        Set-ChatPeerTrust $a $bId 'Renamed B' $ReceiverPeerPin
+        Send-Beacon ''
+        Check (-not (Read-Reply)) 'Renamed peer received a discovery reply'
+        $renamed = Last-Observation
+        Check ($renamed.reason -ceq 'name-changed' -and $renamed.detail -like "*Renamed B*" -and $renamed.name -ceq 'Fixture B') 'Diagnostics did not report a changed name'
+        Remove-ChatPeerTrust $a $bId
+        Send-Beacon '' -AgeSeconds 360
         Check (-not (Read-Reply)) 'Expired candidate beacon received a reply'
+        $skewed = Last-Observation
+        Check ($skewed.reason -ceq 'clock-skew' -and $skewed.skew_ms -lt -355000 -and $skewed.skew_ms -gt -365000) 'Diagnostics did not report clock skew'
         Send-Beacon '' -InvalidSignature
         Check (-not (Read-Reply)) 'Invalid candidate signature received a reply'
+        Check ((Last-Observation).reason -ceq 'bad-signature') 'Diagnostics did not report an invalid signature'
         Send-Beacon '+'
         Check (-not (Read-Reply)) 'Terminal reply triggered another reply'
         Send-Beacon ''
         Check (Read-Reply) 'Legacy announcement received no compatible reply on the discovery port'
+        Check ((Last-Observation).reason -ceq 'ok') 'Diagnostics did not report an accepted beacon'
         Send-Beacon ''
         Check (-not (Read-Reply)) 'Reply cooldown bypassed'
+        # A peer whose clock runs 40 s ahead (well inside 5 min) is accepted, with the offset recorded.
+        Send-Beacon '' -AgeSeconds -40
+        Start-Sleep -Milliseconds 400
+        $ahead = Last-Observation
+        Check ($ahead.reason -ceq 'ok' -and $ahead.skew_ms -gt 35000 -and $ahead.skew_ms -lt 45000) "Skewed but tolerated peer rejected: $($ahead.reason) $($ahead.skew_ms)"
     } finally { $key.Dispose(); $send.Close(); $receive.Close() }
 }
 try {
@@ -148,6 +165,9 @@ try {
     Reject { Set-ChatPeerTrust $a $aId 'Fixture A' $a.Pin } 'self trust'
     Set-ChatPeerTrust $a $bId 'Fixture B' $b.Pin
     Reject { Send-Fixture } 'unenrolled sender'
+    $sendError = @($a.SendErrors() | Where-Object id -ceq $bId)
+    Check ($sendError.Count -eq 1 -and $sendError[0].reason -cne 'ok' -and $sendError[0].detail -and $sendError[0].address -eq $addresses[1]) 'Diagnostics did not record the failed delivery'
+    Check (@($a.LanLinkText()).Count -eq 0 -and $a.BindText -eq $addresses[0] -and $a.DiscoveryPort -eq $port) 'Diagnostics runtime fields'
     Set-ChatPeerTrust $b $aId 'Forged Name' $a.Pin
     Reject { Send-Fixture } 'name mismatch'
     Remove-ChatPeerTrust $b $aId
@@ -221,7 +241,7 @@ try {
     Check ((Send-ChatPeerMessage $a $bId $fresh 'one-way discovery') -ceq $fresh) 'Delivery after asymmetric discovery TTL'
     $senderPort = $b.TcpPort
     Stop-ChatPeerRuntime $b
-    Test-BeaconReplies $a.Pin $senderPort
+    Test-BeaconReplies $a.Pin $senderPort $pin
     # Both normal announcements go to a sink after restart. Only the saved route can reconnect them.
     Stop-ChatPeerRuntime $a
     $a = Start-Fixture 0 $aId 'Fixture A' '127.0.0.4'

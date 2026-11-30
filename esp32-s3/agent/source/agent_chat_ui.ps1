@@ -713,6 +713,169 @@ function Show-History {
     $history.Show()
 }
 
+function Format-ConnectionDiagnostics($report) {
+    if (-not $report) { return 'Звіт ще не сформовано. Агент оновлює його кожні 10 секунд після запуску чату.' }
+    $nl = [Environment]::NewLine
+    $lines = New-Object Collections.Generic.List[string]
+    $generated = try { ([DateTimeOffset]::Parse($report.generated_utc)).ToLocalTime().ToString('dd.MM.yyyy HH:mm:ss') } catch { [string]$report.generated_utc }
+    $lines.Add("Цей ПК: $($report.self_name) ($($report.self_id))   версія агента: $($report.agent_version)")
+    $lines.Add("Звіт оновлено: $generated")
+    $lines.Add('')
+    if (@($report.warnings).Count) {
+        $lines.Add('УВАГА:')
+        foreach ($w in @($report.warnings)) { $lines.Add("  ! $w") }
+        $lines.Add('')
+    }
+    $rt = $report.runtime
+    if ($rt.running) {
+        $links = if (@($rt.lan_links).Count) { @($rt.lan_links) -join ', ' } else { 'немає' }
+        $lines.Add("Прямий чат: працює (UDP $($rt.discovery_port), TCP $($rt.tcp_port)). Підмережі пошуку: $links")
+    } else {
+        $lines.Add("Прямий чат: НЕ ПРАЦЮЄ. $($rt.error)")
+    }
+    if ($rt.last_receive_error) { $lines.Add("Остання помилка прийому: $($rt.last_receive_error)") }
+    $board = $report.board
+    $boardText = if (-not $board) { 'ще не перевірено' } else {
+        switch ($board.status) {
+            'ok' { "список отримано ($(@($board.agents).Count) ПК)" }
+            'not-paired' { 'цей ПК не підключено до табло (меню «Підключити табло»)' }
+            'not-enrolled' { 'табло не впізнає ключ цього ПК' }
+            default { "недоступне ($($board.status))" }
+        }
+    }
+    $lines.Add("Табло: $boardText")
+    $lines.Add('')
+    $lines.Add("Комп’ютери:")
+    $peers = @($report.peers)
+    if (-not $peers.Count) { $lines.Add('  Ще не знайдено жодного ПК.') }
+    foreach ($p in $peers) {
+        $mark = if ($p.chat_online) { '+' } else { '-' }
+        $name = if ($p.name) { $p.name } else { 'без імені' }
+        $lines.Add("  [$mark] $name ($($p.id)): $($p.verdict)")
+        $details = @()
+        if ($p.trusted) { $details += 'підтверджено' } else { $details += 'не підтверджено' }
+        if ($null -ne $p.board_online) { $details += if ($p.board_online) { "табло: на зв’язку" } else { "табло: не на зв’язку" } }
+        if ($p.last_beacon) {
+            $b = $p.last_beacon
+            $skew = if ($b.skew_ms) { ", годинник $([Math]::Round($b.skew_ms/1000.0,1)) с" } else { '' }
+            $details += "оголошення з $($b.address): $($b.reason), $($b.age_s) с тому$skew"
+        }
+        if ($p.send) { $details += "доставка: $($p.send.result), $($p.send.age_s) с тому" }
+        $lines.Add('      ' + ($details -join '; '))
+    }
+    $lines.Add('')
+    $lines.Add('Примітки: ПК з іншої підмережі сюди взагалі не надсилають оголошень, тому їх видно лише через табло.')
+    $lines.Add('Табло знає тільки ПК, підключені до нього через «Підключити табло», і оновлює цей список, поки відкрите це вікно.')
+    $net = $report.network
+    if ($net) {
+        $lines.Add('')
+        $lines.Add('Мережа цього ПК:')
+        foreach ($a in @($net.adapters)) {
+            $kind = if ($a.physical) { 'фізичний' } else { 'віртуальний' }
+            $profile = @($net.profiles | Where-Object { $_.adapter -eq $a.name } | ForEach-Object { $_.category }) -join ','
+            $lines.Add("  $($a.name) [$kind$(if ($profile) { ", $profile" })]: $(@($a.ipv4) -join ', ')")
+        }
+        if ($net.firewall) {
+            $rules = @($net.firewall.rules)
+            if ($rules.Count) {
+                foreach ($r in $rules) {
+                    $ports = @(); if ($r.udp4214) { $ports += 'UDP 4214' }; if ($r.tcp4215) { $ports += 'TCP 4215' }
+                    $scope = if ($r.applies -eq $false) { ', не діє для поточної мережі' } else { '' }
+                    $lines.Add("  Брандмауер: «$($r.name)» $($r.action) $($ports -join '+') ($($r.profile)$scope)")
+                }
+            } else { $lines.Add('  Брандмауер: дозвільних правил для чату не знайдено.') }
+        }
+    }
+    $lines -join $nl
+}
+
+function Show-ConnectionDiagnostics {
+    if ($script:diagnosticWindow -and -not $script:diagnosticWindow.IsDisposed) { $script:diagnosticWindow.Activate(); return }
+    $window = New-Object Windows.Forms.Form
+    $window.Text = "Стан зв’язку"
+    $window.Size = New-Object Drawing.Size(860,560)
+    $window.StartPosition = 'CenterScreen'
+    $view = New-Object Windows.Forms.TextBox
+    $view.Multiline = $true
+    $view.ReadOnly = $true
+    $view.ScrollBars = 'Vertical'
+    $view.WordWrap = $true
+    $view.Font = New-Object Drawing.Font('Consolas',9.5)
+    $view.Dock = 'Fill'
+    $view.AccessibleName = "Звіт про стан зв’язку"
+    $panel = New-Object Windows.Forms.FlowLayoutPanel
+    $panel.Dock = 'Bottom'
+    $panel.Height = 44
+    $panel.Padding = New-Object Windows.Forms.Padding(8,6,8,6)
+    $refresh = New-Object Windows.Forms.Button
+    $refresh.Text = 'Оновити'
+    $refresh.Size = New-Object Drawing.Size(120,30)
+    $refresh.Add_Click({ Update-ConnectionDiagnosticsView })
+    $copy = New-Object Windows.Forms.Button
+    $copy.Text = 'Копіювати'
+    $copy.Size = New-Object Drawing.Size(120,30)
+    $copy.Add_Click({ if ($script:diagnosticText) { [Windows.Forms.Clipboard]::SetText($script:diagnosticText) } })
+    $save = New-Object Windows.Forms.Button
+    $save.Text = 'Зберегти звіт…'
+    $save.Size = New-Object Drawing.Size(150,30)
+    $save.Add_Click({ Save-ConnectionDiagnostics })
+    $panel.Controls.AddRange(@($refresh,$copy,$save))
+    $window.Controls.Add($view)
+    $window.Controls.Add($panel)
+    $timer = New-Object Windows.Forms.Timer
+    $timer.Interval = 3000
+    $timer.Add_Tick({ Update-ConnectionDiagnosticsView })
+    $window.Tag = $timer
+    $window.Add_Disposed({ param($w,$e) $w.Tag.Dispose(); $script:diagnosticWindow = $null; $script:diagnosticView = $null })
+    $script:diagnosticWindow = $window
+    $script:diagnosticView = $view
+    $script:diagnosticText = ''
+    Update-ConnectionDiagnosticsView
+    $window.Show()
+    $timer.Start()
+}
+
+function Get-ConnectionDiagnosticsPath { Join-Path $MailboxRoot 'diagnostics.json' }
+
+function Update-ConnectionDiagnosticsView {
+    $file = Get-ConnectionDiagnosticsPath
+    # Tells the worker to refresh the board roster more often while the report is visible.
+    $marker = Join-Path $MailboxRoot 'diagnostics-active'
+    try {
+        if (-not [IO.File]::Exists($marker) -or ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($marker)).TotalSeconds -ge 20) {
+            [IO.File]::WriteAllText($marker,'')
+        }
+    } catch { }
+    $report = $null
+    try {
+        if ([IO.File]::Exists($file) -and ([IO.FileInfo]::new($file)).Length -le 262144) {
+            $report = [IO.File]::ReadAllText($file,[Text.Encoding]::UTF8) | ConvertFrom-Json -ErrorAction Stop
+        }
+    } catch { }
+    $script:diagnosticText = Format-ConnectionDiagnostics $report
+    $view = $script:diagnosticView
+    if ($view -and $view.Text -cne $script:diagnosticText) {
+        $caret = $view.SelectionStart
+        $view.Text = $script:diagnosticText
+        $view.SelectionStart = [Math]::Min($caret,$view.TextLength)
+        $view.ScrollToCaret()
+    }
+}
+
+function Save-ConnectionDiagnostics {
+    $dialog = New-Object Windows.Forms.SaveFileDialog
+    try {
+        $dialog.Filter = 'Текстовий звіт (*.txt)|*.txt'
+        $dialog.FileName = "stan-zviazku-$($env:COMPUTERNAME)-$(Get-Date -Format 'yyyyMMdd-HHmm').txt"
+        if ($dialog.ShowDialog() -ne 'OK') { return }
+        $file = Get-ConnectionDiagnosticsPath
+        $raw = if ([IO.File]::Exists($file)) { [IO.File]::ReadAllText($file,[Text.Encoding]::UTF8) } else { '' }
+        [IO.File]::WriteAllText($dialog.FileName, $script:diagnosticText + [Environment]::NewLine + [Environment]::NewLine +
+            '--- JSON ---' + [Environment]::NewLine + $raw, [Text.UTF8Encoding]::new($true))
+    } catch { [void][Windows.Forms.MessageBox]::Show('Не вдалося зберегти звіт.') }
+    finally { $dialog.Dispose() }
+}
+
 if ($MyInvocation.InvocationName -ne '.') {
     $ErrorActionPreference = 'Stop'
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -744,6 +907,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
         [void]$menu.Items.Add('Вийти',$null,{ [Windows.Forms.Application]::ExitThread() })
         [void]$menu.Items.Add("Комп’ютери мережі",$null,{ Show-PeerTrust })
+        [void]$menu.Items.Add("Стан зв’язку",$null,{ Show-ConnectionDiagnostics })
         [void]$menu.Items.Add('Підключити табло',$null,{
             try {
                 . (Join-Path $PSScriptRoot 'agent_update.ps1')

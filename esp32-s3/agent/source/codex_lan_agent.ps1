@@ -1801,7 +1801,7 @@ try {
             try {
                 . (Join-Path $PSScriptRoot 'agent_update.ps1')
                 . (Join-Path $PSScriptRoot 'agent_chat_ipc.ps1')
-                $chatSession = Start-AgentChatSession $PSScriptRoot $ControllerStatePath $clientHash (Join-Path $env:LOCALAPPDATA 'CodexLanAgent/chat') $metadata.Name
+                $chatSession = Start-AgentChatSession $PSScriptRoot $ControllerStatePath $clientHash (Join-Path $env:LOCALAPPDATA 'CodexLanAgent/chat') $metadata.Name -LogPath $LogPath
             } catch {
                 $chatRetry = [Diagnostics.Stopwatch]::StartNew()
                 Write-AgentStatus 'Chat startup failed; retrying in 30 seconds.'

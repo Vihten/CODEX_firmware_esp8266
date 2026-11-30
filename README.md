@@ -8,6 +8,25 @@ This repository now targets ESP32-S3-WROOM-1-N16R8 only: 16 MiB flash,
 - [Standalone source and instructions](esp32-s3/README.md).
 - [Windows application and LAN agent](https://github.com/Vihten/CODEX_app).
 
+## Peer chat connectivity diagnostics (2026-11-30)
+
+Signed agent 20261130160000 records why each LAN peer is or is not visible:
+other subnet, clock offset, changed key, renamed peer, bad signature, plus the
+last delivery error. The tray menu gains "Стан зв’язку" with a report that can
+be copied or saved, and `agent.log` receives one `Chat:` line per state change.
+While the report is open the agent asks the board for its paired-agent roster
+every 30 seconds; idle agents still make no HTTP requests to the board.
+
+Peer announcements now tolerate a clock offset of up to five minutes instead
+of 15 seconds. A PC whose Windows clock drifted about 20 seconds was silently
+invisible to its colleagues. Signatures, the per-key monotonic stamp check and
+pinned mutual TLS are unchanged.
+
+Firmware 1796043079622 only embeds this agent for the Agents page; device code
+is otherwise identical to 1796031874055. Agents update individually from the
+Agents page. Agent chat, diagnostics, IPC, UI, release and process regressions
+passed; the agent was installed on one office PC and confirmed on the real LAN.
+
 ## Claude unused-window availability (2026-11-18)
 
 Agent 20261118100000 accepts the authenticated API's explicit zero utilization

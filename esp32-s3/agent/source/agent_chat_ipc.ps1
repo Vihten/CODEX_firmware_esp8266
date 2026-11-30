@@ -97,7 +97,7 @@ function Get-ChatSequence($Context) {
     $Context.Seq
 }
 
-function Invoke-ChatRest($Context,[ValidateSet('state','send')]$Operation,
+function Invoke-ChatRest($Context,[ValidateSet('state','send','roster')]$Operation,
         [string]$Id='', [string]$To='', [string]$Body='') {
     if ($Context.Stop -and $Context.Stop.WaitOne(0)) { throw 'Chat session stopping' }
     $path = "/chat/$Operation"
@@ -308,6 +308,276 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
     }
 }
 
+# ---- Connectivity diagnostics -------------------------------------------------
+# Diagnostics never change trust, routing or delivery. They explain why a PC is
+# visible or not: worker files are network-check.json and board-roster.json (board
+# runspace, slow checks) and diagnostics.json (transport runspace, merged report).
+
+function Write-ChatDiagnosticLog($Context,[string]$Message) {
+    $path = $Context.LogPath
+    if ([string]::IsNullOrWhiteSpace($path)) { return }
+    try {
+        Add-Content -LiteralPath $path -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') Chat: $Message" -Encoding UTF8
+    } catch { }
+}
+
+function Read-ChatDiagnosticFile([string]$Path) {
+    try {
+        if (-not [IO.File]::Exists($Path)) { return $null }
+        $info = [IO.FileInfo]::new($Path)
+        if ($info.Length -gt 262144) { return $null }
+        $chatUtf8.GetString([IO.File]::ReadAllBytes($Path)).TrimStart([char]0xfeff) | ConvertFrom-Json -ErrorAction Stop
+    } catch { $null }
+}
+
+function Get-ChatNetworkCheck([switch]$Firewall) {
+    $result = [ordered]@{checked_utc=[DateTimeOffset]::UtcNow.ToString('o');adapters=@();profiles=@();firewall=$null;errors=@()}
+    try {
+        Import-Module (Join-Path $PSHOME 'Modules/NetAdapter/NetAdapter.psd1') -ErrorAction Stop
+        Import-Module (Join-Path $PSHOME 'Modules/NetTCPIP/NetTCPIP.psd1') -ErrorAction Stop
+        $physical = @{}
+        foreach ($a in @(Get-NetAdapter -Physical -ErrorAction Stop)) { $physical[[int]$a.ifIndex] = $true }
+        $result.adapters = @(foreach ($a in @(Get-NetAdapter -ErrorAction Stop | Where-Object Status -eq 'Up')) {
+            $ips = @(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                Where-Object { $_.IPAddress -notlike '169.254.*' } | ForEach-Object { "$($_.IPAddress)/$($_.PrefixLength)" })
+            if (-not $ips.Count) { continue }
+            [ordered]@{name=[string]$a.Name;description=[string]$a.InterfaceDescription;physical=[bool]$physical[[int]$a.ifIndex];ipv4=$ips}
+        })
+    } catch { $result.errors += "adapters: $($_.Exception.Message)" }
+    try {
+        Import-Module (Join-Path $PSHOME 'Modules/NetConnection/NetConnection.psd1') -ErrorAction Stop
+        $result.profiles = @(foreach ($p in @(Get-NetConnectionProfile -ErrorAction Stop)) {
+            [ordered]@{adapter=[string]$p.InterfaceAlias;category=[string]$p.NetworkCategory}
+        })
+    } catch { $result.errors += "profiles: $($_.Exception.Message)" }
+    if ($Firewall) {
+        try {
+            # The COM policy is readable by standard users; NetSecurity port filters are not.
+            $policy = New-Object -ComObject HNetCfg.FwPolicy2
+            $shell = [IO.Path]::GetFullPath((Join-Path $PSHOME 'powershell.exe'))
+            $current = [int]$policy.CurrentProfileTypes
+            $names = @{1='Domain';2='Private';4='Public'}
+            $profileText = { param($mask) if ($mask -eq 0x7fffffff) { 'Any' } else { @(foreach ($k in 1,2,4) { if ($mask -band $k) { $names[$k] } }) -join ',' } }
+            $portMatch = { param($list,[int]$port)
+                if ([string]::IsNullOrWhiteSpace($list) -or $list -eq '*') { return $true }
+                foreach ($part in ($list -split ',')) {
+                    $range = $part.Trim() -split '-'
+                    $low = 0; $high = 0
+                    if ([int]::TryParse($range[0],[ref]$low)) {
+                        if ($range.Count -eq 1) { if ($low -eq $port) { return $true } }
+                        elseif ([int]::TryParse($range[1],[ref]$high) -and $port -ge $low -and $port -le $high) { return $true }
+                    }
+                }
+                $false
+            }
+            $matches = @(foreach ($r in $policy.Rules) {
+                if ($r.Direction -ne 1 -or -not $r.Enabled) { continue }
+                $program = [string]$r.ApplicationName
+                $anyProgram = [string]::IsNullOrWhiteSpace($program)
+                if (-not $anyProgram -and [Environment]::ExpandEnvironmentVariables($program) -ine $shell) { continue }
+                $protocol = [int]$r.Protocol
+                $anyPort = [string]::IsNullOrWhiteSpace($r.LocalPorts) -or $r.LocalPorts -eq '*'
+                # Ignore broad rules unrelated to this agent (any program, any port).
+                if ($anyProgram -and $anyPort) { continue }
+                $udp = ($protocol -eq 17 -or $protocol -eq 256) -and (& $portMatch $r.LocalPorts 4214)
+                $tcp = ($protocol -eq 6 -or $protocol -eq 256) -and (& $portMatch $r.LocalPorts 4215)
+                if (-not ($udp -or $tcp)) { continue }
+                $action = 'Block'; if ($r.Action -eq 1) { $action = 'Allow' }
+                if ($anyProgram) { $program = 'Any' }
+                [ordered]@{name=[string]$r.Name;action=$action
+                    profile=(& $profileText ([int]$r.Profiles));applies=[bool]([int]$r.Profiles -band $current)
+                    udp4214=$udp;tcp4215=$tcp;program=$program}
+            })
+            $result.firewall = [ordered]@{current_profiles=(& $profileText $current);rules=$matches}
+        } catch { $result.errors += "firewall: $($_.Exception.Message)" }
+    }
+    $result
+}
+
+function Update-ChatBoardRoster($Root,$EndpointPath,$Context) {
+    $result = [ordered]@{checked_utc=[DateTimeOffset]::UtcNow.ToString('o');status='not-paired';agents=@()}
+    try {
+        $Context.Endpoint = Get-ChatEndpoint $EndpointPath
+        $result.device = $Context.Endpoint.Device
+        if (-not [IO.File]::Exists((Join-Path $Root "chat-key-$($Context.Endpoint.Device)-$($Context.Client).bin"))) {
+            return $result
+        }
+        Get-ChatBoardBoot $Root $Context $null
+        $roster = Invoke-ChatRest $Context roster
+        $result.status = 'ok'
+        $result.agents = @(foreach ($a in @($roster.agents)) {
+            if ($a.id -is [string] -and $a.id -cmatch '\A[0-9A-F]{8}\z') { [ordered]@{id=$a.id;name=[string]$a.name;online=[bool]$a.online} }
+        })
+    } catch {
+        $status = $_.Exception.Data['Status']
+        $result.status = if ($status -eq 403) { 'not-enrolled' } elseif ($status) { "http-$status" } else { 'unreachable' }
+        $result.error = $_.Exception.Message
+    }
+    $result
+}
+
+function Get-ChatPeerVerdict($Peer) {
+    $o = $Peer.last_beacon
+    if ($Peer.chat_online) {
+        if ($Peer.send -and $Peer.send.result -cne 'ok' -and $Peer.send.age_s -lt 600) {
+            return "Видно в мережі, але остання доставка не вдалася ($($Peer.send.result))."
+        }
+        return 'У мережі.'
+    }
+    $fresh = $o -and $o.age_s -lt 60
+    if ($fresh) {
+        switch ($o.reason) {
+            'key-changed' { return "Під цим ID оголошується інший ключ, ніж підтверджений: перевстановлення Windows чи агента або чужий ПК. Не підтверджуйте автоматично: звірте відбиток із власником (розділ «Після перевстановлення Windows» в OFFICE_CHAT.md)." }
+            'name-changed' { return "ПК перейменовано: довірено під іншим ім’ям. Його оголошення відкидаються ($($o.detail))." }
+            'key-bound-to-other-id' { return "Цей ключ уже довірено для іншого ID ($($o.detail))." }
+            'clock-skew' { return "Годинник того ПК відрізняється на $([Math]::Round($o.skew_ms/1000)) с (допустимо ±5 хв). Синхронізуйте час." }
+            'outside-lan' { return "ПК в іншій підмережі ($($o.address)). Пряме виявлення працює лише в межах однієї підмережі." }
+            'bad-signature' { return 'Оголошення має недійсний підпис.' }
+            'certificate-expired' { return 'Сертифікат ПК прострочений або ще не дійсний (перевірте годинник).' }
+            'table-full' { return 'Таблиця сусідів переповнена.' }
+            'ok' { if (-not $Peer.trusted) { return 'Знайдено, але ще не підтверджено.' } }
+        }
+    }
+    if ($Peer.board_online -eq $true) {
+        # A PC with blocked inbound traffic still announces itself, so its firewall is not the cause.
+        return 'Табло бачить цей ПК, але його оголошення сюди не доходять: інша підмережа, ізоляція клієнтів Wi-Fi або прямий чат на тому ПК не запущено.'
+    }
+    if ($Peer.board_online -eq $false) { return 'Табло теж не бачить цей ПК: ймовірно, він вимкнений або агент не працює.' }
+    if ($o) { return "Останнє оголошення $([int]$o.age_s) с тому." }
+    return 'Від цього ПК не надходило оголошень.'
+}
+
+function Test-ChatDiagnosticsWatched($Root) {
+    try { ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc((Join-Path $Root 'diagnostics-active'))).TotalSeconds -lt 60 } catch { $false }
+}
+
+function Publish-ChatDiagnostics($Root,$Context,[switch]$Force) {
+    if (-not $Context.DiagnosticClock) { $Context.DiagnosticClock = [Diagnostics.Stopwatch]::StartNew(); $Force = $true }
+    if (-not $Force -and $Context.DiagnosticClock.Elapsed.TotalSeconds -lt 10) { return }
+    $Context.DiagnosticClock.Restart()
+    $peer = $Context.Peer
+    if ($peer -and -not $Context.PeerSince) { $Context.PeerSince = [Diagnostics.Stopwatch]::StartNew() }
+    if (-not $peer) { $Context.PeerSince = $null }
+    $network = Read-ChatDiagnosticFile (Join-Path $Root 'network-check.json')
+    $board = Read-ChatDiagnosticFile (Join-Path $Root 'board-roster.json')
+    if ($board) {
+        # A roster is requested only while the report is open; old presence would mislead.
+        $boardAge = $null
+        try { $boardAge = ([DateTimeOffset]::UtcNow - [DateTimeOffset]::Parse([string]$board.checked_utc)).TotalMinutes } catch { }
+        if ($null -eq $boardAge -or $boardAge -gt 15) { $board = $null }
+    }
+    $observations = @(); $sends = @(); $lanLinks = @(); $linksKnown = $false
+    if ($peer) {
+        try { $observations = @($peer.Observations()); $sends = @($peer.SendErrors()) } catch { }
+        try { $lanLinks = @($peer.LanLinkText()); $linksKnown = [bool]$peer.LanLinksKnown } catch { $lanLinks = @() }
+    }
+    $rows = @{}
+    function Get-Row([string]$id) {
+        if (-not $rows.ContainsKey($id)) { $rows[$id] = [ordered]@{id=$id;name=$null;trusted=$false;trusted_name=$null;chat_online=$false;board_online=$null;last_beacon=$null;send=$null;verdict=$null} }
+        $rows[$id]
+    }
+    if ($Context.Bindings) {
+        foreach ($id in $Context.Bindings.Keys) {
+            $r = Get-Row $id; $r.trusted = $true; $r.trusted_name = [string]$Context.Bindings[$id].name; $r.name = $r.trusted_name
+            $r.chat_online = [bool]($Context.Online -and $Context.Online.ContainsKey($id))
+        }
+    }
+    foreach ($o in ($observations | Sort-Object age_ms -Descending)) {
+        if (-not $o.id -or $o.id -ceq $Context.Client) { continue }
+        $r = Get-Row $o.id
+        if (-not $r.name -and $o.name) { $r.name = $o.name }
+        # Newest observation per ID wins (sorted oldest first).
+        $r.last_beacon = [ordered]@{address=$o.address;reason=$o.reason;detail=$o.detail;skew_ms=$o.skew_ms;age_s=[int]($o.age_ms/1000);count=$o.count}
+    }
+    foreach ($s in $sends) {
+        if (-not $s.id -or $s.id -cnotmatch '\A[0-9A-F]{8}\z') { continue }
+        $r = Get-Row $s.id
+        $r.send = [ordered]@{result=$s.reason;detail=$s.detail;address=$s.address;age_s=[int]($s.age_ms/1000)}
+    }
+    if ($board -and $board.status -ceq 'ok') {
+        foreach ($a in @($board.agents)) {
+            if ($a.id -ceq $Context.Client) { continue }
+            $r = Get-Row $a.id
+            $r.board_online = [bool]$a.online
+            if (-not $r.name) { $r.name = $a.name }
+        }
+    }
+    $peers = @(foreach ($id in ($rows.Keys | Sort-Object)) { $r = $rows[$id]; $r.verdict = Get-ChatPeerVerdict $r; $r })
+    $warnings = @()
+    if (-not $peer) { $warnings += "Прямий чат не запущено: $([string]$Context.PeerError)" }
+    elseif ($linksKnown -and $lanLinks.Count -eq 0 -and -not ([string]$peer.BindText).StartsWith('127.')) { $warnings += 'Немає жодного фізичного мережевого адаптера з приватною IPv4-адресою. Пошук сусідів не працює (VPN, Hyper-V vEthernet чи Wi-Fi без адреси).' }
+    elseif ($linksKnown -and $Context.PeerSince -and $Context.PeerSince.Elapsed.TotalSeconds -ge 90 -and
+            -not @($observations | Where-Object { $_.age_ms -lt 60000 }).Count -and @($rows.Values | Where-Object trusted).Count) {
+        $warnings += 'Цей ПК не отримує жодних оголошень від інших ПК. Перевірте вхідне правило брандмауера на цьому ПК (UDP 4214) і чи є інші ПК у цій підмережі.'
+    }
+    # Rejected (>15 s) beacons also carry the offset; if most neighbours disagree in the
+    # same direction, this PC's own clock is the likely culprit.
+    # Blame the local clock only when a strict majority (at least two) of recent
+    # neighbours are off in the same direction.
+    $skews = @($observations | Where-Object { $_.reason -cin @('ok','clock-skew') -and $_.age_ms -lt 120000 } | ForEach-Object { [long]$_.skew_ms })
+    foreach ($side in @(@($skews | Where-Object { $_ -gt 5000 }), @($skews | Where-Object { $_ -lt -5000 }))) {
+        if ($side.Count -ge 2 -and $side.Count * 2 -gt $skews.Count) {
+            $sorted = @($side | Sort-Object)
+            $typical = $sorted[[int][Math]::Floor(($sorted.Count-1)/2)]
+            $warnings += "Годинник цього ПК, схоже, відрізняється від сусідів приблизно на $([Math]::Round(-$typical/1000)) с."
+        }
+    }
+    if ($network -and $network.firewall) {
+        $allowed = @($network.firewall.rules | Where-Object { $_.action -eq 'Allow' -and $_.applies -ne $false })
+        $blocked = @($network.firewall.rules | Where-Object { $_.action -eq 'Block' -and $_.applies -ne $false })
+        if ($blocked.Count) { $warnings += "Брандмауер має правило, що блокує чат: $(@($blocked.name) -join ', ')." }
+        if (-not @($allowed | Where-Object udp4214).Count -or -not @($allowed | Where-Object tcp4215).Count) {
+            $warnings += 'Немає правила брандмауера, що дозволяє вхідні UDP 4214 і TCP 4215. Інші ПК можуть бачити цей ПК, але цей ПК не отримає їхніх відповідей і повідомлень. Запустіть configure_peer_firewall.cmd від імені адміністратора.'
+        }
+    }
+    if ($network) {
+        foreach ($p in @($network.profiles)) {
+            if ($p.category -eq 'Public') { $warnings += "Мережа «$($p.adapter)» має профіль «Загальнодоступна» (Public): правила чату для неї не діють." }
+        }
+    }
+    if ($board -and $board.status -cne 'ok' -and $board.status -cne 'not-paired') { $warnings += "Список табло недоступний ($($board.status))." }
+    $runtime = [ordered]@{running=[bool]$peer;error=$Context.PeerError;error_utc=$Context.PeerErrorUtc
+        bind=$null;tcp_port=$null;discovery_port=$null;lan_links=@();last_receive_error=$null}
+    $selfPin = $null
+    if ($peer) {
+        $selfPin = $peer.Pin
+        $runtime.bind = $peer.BindText; $runtime.tcp_port = $peer.TcpPort; $runtime.discovery_port = $peer.DiscoveryPort
+        $runtime.lan_links = @($lanLinks); $runtime.last_receive_error = $peer.LastReceiveError
+    }
+    $report = [ordered]@{
+        generated_utc=[DateTimeOffset]::UtcNow.ToString('o'); self_id=$Context.Client; self_name=$Context.Name
+        agent_version=$Context.AgentVersion; self_fingerprint=$selfPin; runtime=$runtime
+        warnings=$warnings; peers=$peers; network=$network; board=$board
+    }
+    # Avoid idle disk churn: rewrite only when a state changes or while the report is open.
+    $signature = (@($peers | ForEach-Object { "$($_.id)|$($_.trusted)|$($_.chat_online)|$($_.board_online)|$($_.last_beacon.reason)|$($_.send.result)" }) +
+        $warnings + @([string]$runtime.running, [string]$runtime.error, (@($runtime.lan_links) -join ','))) -join "`n"
+    if ($Force -or $signature -cne $Context.DiagnosticSignature -or (Test-ChatDiagnosticsWatched $Root)) {
+        try {
+            Write-AgentDurable (Join-Path $Root 'diagnostics.json') ($chatUtf8.GetBytes((ConvertTo-Json -InputObject $report -Depth 8 -Compress)))
+            $Context.DiagnosticSignature = $signature
+        } catch { }
+    }
+    # Log only state transitions, so a persistent problem costs one line.
+    if (-not $Context.LoggedVerdicts) { $Context.LoggedVerdicts = @{} }
+    foreach ($p in $peers) {
+        $key = [string]$p.id
+        $state = if ($p.chat_online) { 'online' } elseif ($p.last_beacon -and $p.last_beacon.age_s -lt 60) { [string]$p.last_beacon.reason } elseif ($p.board_online -eq $true) { 'board-only' } else { 'offline' }
+        if ($Context.LoggedVerdicts[$key] -cne $state) {
+            if ($Context.LoggedVerdicts.ContainsKey($key) -or $state -cne 'offline') {
+                Write-ChatDiagnosticLog $Context "peer $key ($($p.name)) $state - $($p.verdict)"
+            }
+            $Context.LoggedVerdicts[$key] = $state
+        }
+    }
+    $warningText = $warnings -join ' | '
+    if ($Context.LoggedWarnings -cne $warningText) {
+        if ($warningText) { Write-ChatDiagnosticLog $Context "warnings: $warningText" }
+        elseif ($Context.LoggedWarnings) { Write-ChatDiagnosticLog $Context 'warnings cleared' }
+        $Context.LoggedWarnings = $warningText
+    }
+}
+
 function Get-ChatBoardBoot($Root,$Context,$Target) {
     $ep = $Context.Endpoint
     if (-not $ep) { throw 'Board endpoint unavailable' }
@@ -473,6 +743,8 @@ function Invoke-ChatCycle($Root,$EndpointPath,$Context) {
     Sync-ChatTrust $Root $Context
     Publish-ChatRoster $Root $Context $EndpointPath
     Send-ChatOutbox $Root $Context
+    # Diagnostics are advisory and must never interrupt delivery.
+    try { Publish-ChatDiagnostics $Root $Context } catch { }
 }
 function Show-AgentChatPairing($Root,$EndpointPath) {
     Add-Type -AssemblyName System.Windows.Forms
@@ -508,7 +780,7 @@ function Show-AgentChatPairing($Root,$EndpointPath) {
     } finally { $dialog.Dispose() }
 }
 
-function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$env:COMPUTERNAME,[hashtable]$PeerOptions=@{}) {
+function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$env:COMPUTERNAME,[hashtable]$PeerOptions=@{},[string]$LogPath='') {
     Initialize-ChatMailbox $Root
     $lockPath = Join-Path $Root 'worker.lock'
     Assert-AgentPlainPath $lockPath
@@ -526,7 +798,7 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
             $space.Open()
             $ps.Runspace = $space
             [void]$ps.AddScript({
-                param($role,$directory,$endpoint,$client,$root,$stop,$name,$peerOptions)
+                param($role,$directory,$endpoint,$client,$root,$stop,$name,$peerOptions,$logPath)
                 $ErrorActionPreference = 'Stop'
                 . (Join-Path $directory 'agent_update.ps1')
                 . (Join-Path $directory 'agent_chat_ipc.ps1')
@@ -534,10 +806,36 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                     & (Join-Path $directory 'agent_chat_ui.ps1') -MailboxRoot $root -ChatStopEvent $stop
                     return
                 }
-                $ctx = @{Client=$client; Name=$name; Seq=0L; Stop=$stop; Root=$root; SeparateBoard=$true}
+                $version = $null
+                try { $version = ([IO.File]::ReadAllText((Join-Path $directory 'agent-version.txt'))).Trim() } catch { }
+                $ctx = @{Client=$client; Name=$name; Seq=0L; Stop=$stop; Root=$root; SeparateBoard=$true; LogPath=$logPath; AgentVersion=$version}
                 if ($role -eq 'board') {
+                    # Slow diagnostic checks live here so they never delay peer delivery.
+                    # The roster shares the board context: the controller requires one strictly
+                    # increasing request sequence per client.
+                    $networkClock = $null; $firewallClock = $null; $rosterClock = $null
                     while (-not $stop.WaitOne(0)) {
                         Invoke-ChatBoardCycle $root $endpoint $ctx
+                        try {
+                            # Probe once at start, then only while the tray report is open.
+                            $watched = Test-ChatDiagnosticsWatched $root
+                            if (-not $networkClock -or ($watched -and $networkClock.Elapsed.TotalSeconds -ge 60)) {
+                                $withFirewall = -not $firewallClock -or $firewallClock.Elapsed.TotalSeconds -ge 120
+                                $check = Get-ChatNetworkCheck -Firewall:$withFirewall
+                                if (-not $withFirewall) {
+                                    $previous = Read-ChatDiagnosticFile (Join-Path $root 'network-check.json')
+                                    if ($previous) { $check.firewall = $previous.firewall }
+                                } else { $firewallClock = [Diagnostics.Stopwatch]::StartNew() }
+                                Write-ChatObject (Join-Path $root 'network-check.json') $check
+                                $networkClock = [Diagnostics.Stopwatch]::StartNew()
+                            }
+                            # The ESP32 has few sockets and idle agents make no HTTP requests:
+                            # ask for its roster only while someone has the tray report open.
+                            if ($watched -and (-not $rosterClock -or $rosterClock.Elapsed.TotalSeconds -ge 30)) {
+                                Write-ChatObject (Join-Path $root 'board-roster.json') (Update-ChatBoardRoster $root $endpoint $ctx)
+                                $rosterClock = [Diagnostics.Stopwatch]::StartNew()
+                            }
+                        } catch { }
                         [void]$stop.WaitOne(1500)
                     }
                     return
@@ -548,7 +846,22 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                     while (-not $stop.WaitOne(0)) {
                         if (-not $ctx.Peer -and [datetime]::UtcNow -ge $nextStart) {
                             $nextStart = [datetime]::UtcNow.AddSeconds(15)
-                            try { $ctx.Peer = Start-ChatPeerRuntime -Root $root -Client $client -Name $name @peerOptions } catch {}
+                            try {
+                                $ctx.Peer = Start-ChatPeerRuntime -Root $root -Client $client -Name $name @peerOptions
+                                if ($ctx.PeerError) { Write-ChatDiagnosticLog $ctx 'direct chat started after earlier failure' }
+                                $ctx.PeerError = $null; $ctx.PeerErrorUtc = $null
+                            } catch {
+                                $message = $_.Exception.Message
+                                if ($_.Exception -is [Net.Sockets.SocketException] -or $_.Exception.InnerException -is [Net.Sockets.SocketException]) {
+                                    $message = "$message (порти UDP 4214 / TCP 4215 зайняті: можливо, агент іншого користувача Windows уже працює на цьому ПК)"
+                                }
+                                $changed = $ctx.PeerError -cne $message
+                                if ($changed) { Write-ChatDiagnosticLog $ctx "direct chat failed to start: $message" }
+                                $ctx.PeerError = $message
+                                $ctx.PeerErrorUtc = [DateTimeOffset]::UtcNow.ToString('o')
+                                # Persistent failures reach the report through the normal cycle without fsync churn.
+                                if ($changed) { try { Publish-ChatDiagnostics $root $ctx -Force } catch { } }
+                            }
                         }
                         if ($ctx.Peer -and -not $peerOptions.DiscoveryAddress -and $adapterClock.Elapsed.TotalSeconds -ge 60) {
                             $adapterClock.Restart()
@@ -563,7 +876,7 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                         [void]$stop.WaitOne(1500)
                     }
                 } finally { if ($ctx.Peer) { Stop-ChatPeerRuntime $ctx.Peer } }
-            }).AddArgument($role).AddArgument($Directory).AddArgument($EndpointPath).AddArgument($Client).AddArgument($Root).AddArgument($session.Stop).AddArgument($Name).AddArgument($PeerOptions)
+            }).AddArgument($role).AddArgument($Directory).AddArgument($EndpointPath).AddArgument($Client).AddArgument($Root).AddArgument($session.Stop).AddArgument($Name).AddArgument($PeerOptions).AddArgument($LogPath)
             $job.Task = $ps.BeginInvoke()
         }
         $session

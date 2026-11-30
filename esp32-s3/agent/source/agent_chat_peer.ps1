@@ -23,6 +23,7 @@ namespace CodexLan {
 public sealed class PeerWireV1 : IDisposable {
     const string Version = "LFPEER1";
     const int MaxFrame = 2048, DeadlineMs = 4500, MaxPeers = 64;
+    const long MaxClockSkewMs = 300000;
     static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
     readonly object gate = new object();
     readonly X509Certificate2 cert;
@@ -45,6 +46,69 @@ public sealed class PeerWireV1 : IDisposable {
     public sealed class Row {
         public string id, name, pin, address;
         public bool online;
+    }
+    // Diagnostics only. Claimed fields of rejected beacons are unverified and never
+    // influence trust, routing or delivery.
+    public sealed class DiagRow {
+        public string id, name, address, reason, detail;
+        public long skew_ms, age_ms, count;
+    }
+    sealed class Observation {
+        public string Id, Name, Address, Reason, Detail;
+        public long SkewMs, Count;
+        public readonly Stopwatch Age = Stopwatch.StartNew();
+    }
+    const int MaxObservations = 64;
+    readonly object diagGate = new object();
+    readonly Dictionary<string, Observation> observations = new Dictionary<string, Observation>();
+    readonly Dictionary<string, Observation> sendErrors = new Dictionary<string, Observation>();
+    void Note(Dictionary<string, Observation> table, string key, string claimedId, string claimedName,
+              IPAddress address, string reason, string detail, long skewMs) {
+        lock (diagGate) {
+            Observation o;
+            if (!table.TryGetValue(key, out o)) {
+                if (table.Count >= MaxObservations) {
+                    string oldest = table.OrderByDescending(x => x.Value.Age.ElapsedMilliseconds).First().Key;
+                    table.Remove(oldest);
+                }
+                o = new Observation();
+                table[key] = o;
+            }
+            o.Id = claimedId; o.Name = claimedName;
+            o.Address = address == null ? null : address.ToString();
+            o.Reason = reason; o.Detail = detail; o.SkewMs = skewMs;
+            o.Count++;
+            o.Age.Restart();
+        }
+    }
+    void NoteBeacon(string[] p, IPAddress source, string reason, string detail = null, long skewMs = 0) {
+        string claimed = p != null && p.Length > 1 && ValidId(p[1]) ? p[1] : null;
+        string claimedName = null;
+        try { if (p != null && p.Length > 2) claimedName = Decode(p[2]); } catch (Exception) { }
+        if (claimedName != null && (claimedName.Length > 128 || claimedName.Any(Char.IsControl))) claimedName = null;
+        Note(observations, (claimed ?? "?") + "@" + source, claimed, claimedName, source, reason, detail, skewMs);
+    }
+    static DiagRow[] Snapshot(Dictionary<string, Observation> table) {
+        return table.Values.OrderBy(x => x.Id).ThenBy(x => x.Address).Select(x => new DiagRow {
+            id=x.Id, name=x.Name, address=x.Address, reason=x.Reason, detail=x.Detail,
+            skew_ms=x.SkewMs, age_ms=x.Age.ElapsedMilliseconds, count=x.Count }).ToArray();
+    }
+    public DiagRow[] Observations() { lock (diagGate) return Snapshot(observations); }
+    public DiagRow[] SendErrors() { lock (diagGate) return Snapshot(sendErrors); }
+    // Discovery briefly clears lanLinks while refreshing it; diagnostics read a
+    // separate snapshot published only after a completed refresh.
+    volatile UnicastIPAddressInformation[] diagLinks = new UnicastIPAddressInformation[0];
+    volatile bool linksKnown;
+    public bool LanLinksKnown { get { return linksKnown; } }
+    public string[] LanLinkText() {
+        return diagLinks.Select(x => x.Address + "/" + MaskBits(x.IPv4Mask)).ToArray();
+    }
+    public string BindText { get { return bind.ToString(); } }
+    public int DiscoveryPort { get { return discoveryPort; } }
+    static int MaskBits(IPAddress mask) {
+        int bits = 0;
+        foreach (byte b in mask.GetAddressBytes()) for (int i = 7; i >= 0; i--) if ((b >> i & 1) != 0) bits++;
+        return bits;
     }
     sealed class Location {
         public string Id, Name, Pin;
@@ -189,52 +253,85 @@ public sealed class PeerWireV1 : IDisposable {
         }
     }
     void AcceptBeacon(byte[] packet, int size, IPEndPoint source) {
-        if (size > 4096 || !LocalPeer(source.Address)) return;
-        var data = Utf8.GetString(packet,0,size);
+        if (size > 4096) return;
+        string data;
+        try { data = Utf8.GetString(packet,0,size); } catch (ArgumentException) { return; }
         var p = data.Split('|');
+        if (p.Length != 7 || p[0] != Version) return;
+        if (p[1] == id) return;
+        if (!LocalPeer(source.Address)) {
+            NoteBeacon(p, source.Address, "outside-lan", "source is not a host in this PC's LAN subnet");
+            return;
+        }
         int port; long stamp;
-        if (p.Length != 7 || p[0] != Version || !ValidId(p[1]) || p[1] == id ||
-            !Int32.TryParse(p[3],out port) || port < 1 || port > 65535 ||
-            !Int64.TryParse(p[4],out stamp)) return;
+        if (!ValidId(p[1]) || !Int32.TryParse(p[3],out port) || port < 1 || port > 65535 ||
+            !Int64.TryParse(p[4],out stamp)) { NoteBeacon(p, source.Address, "malformed"); return; }
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        if (stamp < now-15000 || stamp > now+15000) return;
-        string displayName = Decode(p[2]);
-        if (!ValidName(displayName)) return;
-        var raw = Convert.FromBase64String(p[5]);
-        if (X509Certificate2.GetCertContentType(raw) != X509ContentType.Cert) return;
+        // Office PCs often drift tens of seconds between Windows time syncs. Five minutes
+        // keeps such peers visible; replay is still bounded by the signature and by the
+        // per-key monotonic stamp check below, and delivery always requires the pinned TLS key.
+        if (stamp < now-MaxClockSkewMs || stamp > now+MaxClockSkewMs) {
+            NoteBeacon(p, source.Address, "clock-skew", "clock differs by more than 5 min", stamp-now);
+            return;
+        }
+        string displayName;
+        try { displayName = Decode(p[2]); } catch (Exception) { NoteBeacon(p, source.Address, "malformed"); return; }
+        if (!ValidName(displayName)) { NoteBeacon(p, source.Address, "malformed", "invalid name"); return; }
+        byte[] raw;
+        try { raw = Convert.FromBase64String(p[5]); } catch (FormatException) { NoteBeacon(p, source.Address, "malformed"); return; }
+        if (X509Certificate2.GetCertContentType(raw) != X509ContentType.Cert) { NoteBeacon(p, source.Address, "malformed", "certificate"); return; }
         using (var remote = new X509Certificate2(raw)) {
             string pin = Fingerprint(remote);
-            if (pin == Pin || !Current(remote)) return;
+            if (pin == Pin) return;
+            if (!Current(remote)) { NoteBeacon(p, source.Address, "certificate-expired"); return; }
             bool terminal = p[4][0] == '+';
             lock (gate) {
                 Location old;
                 if (locations.TryGetValue(pin,out old) && stamp <= old.Stamp) return;
             }
             using (var key = remote.GetRSAPublicKey()) {
-                if (key == null || key.KeySize != 2048 || !key.VerifyData(
-                    Utf8.GetBytes(data.Substring(0,data.LastIndexOf('|'))),Convert.FromBase64String(p[6]),
-                    HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1)) return;
+                byte[] signature;
+                try { signature = Convert.FromBase64String(p[6]); } catch (FormatException) { signature = null; }
+                if (key == null || key.KeySize != 2048 || signature == null || !key.VerifyData(
+                    Utf8.GetBytes(data.Substring(0,data.LastIndexOf('|'))),signature,
+                    HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1)) {
+                    NoteBeacon(p, source.Address, "bad-signature");
+                    return;
+                }
             }
             bool reply;
+            string rejected = null, detail = null;
             lock (gate) {
                 Binding b;
                 // Check the current bindings when committing discovery, including terminal replies.
-                if (trust.Any(x=>x.Value.Pin == pin && x.Key != p[1])) return;
-                if (trust.TryGetValue(p[1],out b) && (b.Pin != pin || b.Name != displayName)) return;
-                if (b != null) b.Route = source.Address;
-                foreach (var k in locations.Where(x=>!Fresh(x.Value) &&
-                    (!Bound(x.Value) || x.Value.Age.ElapsedMilliseconds >= 300000)).Select(x=>x.Key).ToArray())
-                    locations.Remove(k);
-                if (!locations.ContainsKey(pin) && locations.Count >= MaxPeers) {
-                    if (!trust.Values.Any(x=>x.Pin == pin)) return;
-                    var victim = locations.Keys.FirstOrDefault(k=>!trust.Values.Any(x=>x.Pin == k));
-                    if (victim == null) return;
-                    locations.Remove(victim);
+                var other = trust.FirstOrDefault(x=>x.Value.Pin == pin && x.Key != p[1]);
+                trust.TryGetValue(p[1],out b);
+                if (other.Value != null) {
+                    rejected = "key-bound-to-other-id"; detail = "trusted as " + other.Key;
+                } else if (b != null && b.Pin != pin) {
+                    rejected = "key-changed"; detail = "trusted " + b.Pin.Substring(0,16) + ", received " + pin.Substring(0,16);
+                } else if (b != null && b.Name != displayName) {
+                    rejected = "name-changed"; detail = "trusted as '" + b.Name + "'";
                 }
-                locations[pin] = new Location {Id=p[1],Name=displayName,Pin=pin,
-                    Endpoint=new IPEndPoint(source.Address,port),Stamp=stamp};
-                reply = !terminal && ReserveReply(pin);
+                if (rejected == null) {
+                    if (b != null) b.Route = source.Address;
+                    foreach (var k in locations.Where(x=>!Fresh(x.Value) &&
+                        (!Bound(x.Value) || x.Value.Age.ElapsedMilliseconds >= 300000)).Select(x=>x.Key).ToArray())
+                        locations.Remove(k);
+                    if (!locations.ContainsKey(pin) && locations.Count >= MaxPeers) {
+                        var victim = trust.Values.Any(x=>x.Pin == pin) ?
+                            locations.Keys.FirstOrDefault(k=>!trust.Values.Any(x=>x.Pin == k)) : null;
+                        if (victim == null) rejected = "table-full";
+                        else locations.Remove(victim);
+                    }
+                }
+                if (rejected == null) {
+                    locations[pin] = new Location {Id=p[1],Name=displayName,Pin=pin,
+                        Endpoint=new IPEndPoint(source.Address,port),Stamp=stamp};
+                    reply = !terminal && ReserveReply(pin);
+                } else reply = false;
             }
+            NoteBeacon(p, source.Address, rejected ?? "ok", detail, stamp-now);
             if (reply) Announce(Beacon(true),source.Address);
         }
     }
@@ -303,6 +400,8 @@ public sealed class PeerWireV1 : IDisposable {
                     next = clock.ElapsedMilliseconds + 4000;
                     lanLinks = new UnicastIPAddressInformation[0];
                     if (!IPAddress.IsLoopback(bind)) lanLinks = ActiveLanLinks().ToArray();
+                    diagLinks = lanLinks;
+                    linksKnown = true;
                     var packet = Beacon();
                     Announce(packet);
                     if (clock.ElapsedMilliseconds >= nextDirect) {
@@ -439,6 +538,21 @@ public sealed class PeerWireV1 : IDisposable {
         }
     }
     public string Send(string recipient,string uuid,string body) {
+        IPAddress target = null;
+        try {
+            string receipt = SendCore(recipient,uuid,body,out target);
+            Note(sendErrors, recipient ?? "?", recipient, null, target, "ok", null, 0);
+            return receipt;
+        } catch (Exception ex) {
+            string kind = ex is SocketException ? "connect-failed" :
+                          ex is AuthenticationException ? "tls-rejected" :
+                          ex is IOException || ex is ObjectDisposedException ? "connection-lost" : "rejected";
+            Note(sendErrors, recipient ?? "?", recipient, null, target, kind, ex.GetType().Name + ": " + ex.Message, 0);
+            throw;
+        }
+    }
+    string SendCore(string recipient,string uuid,string body,out IPAddress target) {
+        target = null;
         CheckMessage(uuid,body);
         Binding b;
         IPEndPoint endpoint;
@@ -449,6 +563,7 @@ public sealed class PeerWireV1 : IDisposable {
                 Location loc = Find(recipient,b);
                 Require(loc != null,"Peer offline");
                 endpoint = loc.Endpoint;
+                target = endpoint.Address;
                 active.Add(client);
             }
             try {

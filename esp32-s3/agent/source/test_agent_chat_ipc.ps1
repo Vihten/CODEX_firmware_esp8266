@@ -226,15 +226,63 @@ try {
     try {
         $session = Start-AgentChatSession $PSScriptRoot "$local/missing.json" $localId $local 'Fixture desk' @{
             BindAddress='127.0.0.1';DiscoveryAddress='127.0.0.2';DiscoveryPort=$port;TcpPort=0
-        }
+        } -LogPath "$local/agent.log"
         $deadline = [datetime]::UtcNow.AddSeconds(25)
         do {
             foreach ($job in $session.Jobs) { Check (-not $job.Task.IsCompleted) 'Chat runspace exited early' }
-            $live = Read-ChatObject "$local/roster.json"
+            # The worker replaces the roster atomically; a read can race the replacement.
+            try { $live = Read-ChatObject "$local/roster.json" } catch [IO.IOException] { $live = $null }
             if ($live.self_fingerprint -cmatch '\A[0-9A-F]{64}\z') { break }
             Start-Sleep -Milliseconds 150
         } while ([datetime]::UtcNow -lt $deadline)
         Check ($live.self_fingerprint -cmatch '\A[0-9A-F]{64}\z' -and $live.agents.id -ccontains $localId) 'Peer runtime did not start'
+        # Diagnostics wiring inside the real session runspaces.
+        $deadline = [datetime]::UtcNow.AddSeconds(25)
+        do {
+            $diag = $null; $net = $null
+            try { $diag = Read-ChatDiagnosticFile "$local/diagnostics.json"; $net = Read-ChatDiagnosticFile "$local/network-check.json" } catch { }
+            if ($diag -and $diag.runtime.running -and $net) { break }
+            Start-Sleep -Milliseconds 200
+        } while ([datetime]::UtcNow -lt $deadline)
+        Check ($diag -and $diag.runtime.running -and $diag.self_id -ceq $localId -and $diag.runtime.bind -eq '127.0.0.1') 'Session did not publish diagnostics'
+        Check ($net -and $net.checked_utc -and $null -ne $net.firewall) 'Session did not probe network and firewall'
+        Check (-not [IO.File]::Exists("$local/board-roster.json")) 'Idle session requested the board roster'
+        Check ([IO.File]::Exists("$local/agent.log") -eq $false -or -not ((Get-Content "$local/agent.log") -match 'failed to start')) 'Unexpected chat start failure log'
+        # A paired session asks the signed relay for its roster only while the tray report is open.
+        Mode idle
+        $paired = Join-Path $root 'paired'
+        Initialize-ChatMailbox $paired
+        foreach ($name in "chat-key-112233-$($ctx.Client).bin","sequence-112233-$($ctx.Client).json") {
+            if ([IO.File]::Exists("$root/$name")) { [IO.File]::Copy("$root/$name","$paired/$name") }
+        }
+        $pairedSubject = "CN=Codex-LAN-Peer-v1-$($ctx.Client)"
+        Check (-not (Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -ceq $pairedSubject)) 'Paired fixture ID already in use'
+        $probe = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([IPAddress]::Loopback,0))
+        $pairedPort = $probe.Client.LocalEndPoint.Port
+        $probe.Dispose()
+        $pairedSession = $null
+        try {
+            [IO.File]::WriteAllText("$root/calls",'')
+            $pairedSession = Start-AgentChatSession $PSScriptRoot $ep $ctx.Client $paired 'Paired desk' @{
+                BindAddress='127.0.0.1';DiscoveryAddress='127.0.0.2';DiscoveryPort=$pairedPort;TcpPort=0
+            }
+            Start-Sleep -Seconds 5
+            Check (-not ((Calls) -split ',' -ccontains 'roster')) 'Roster requested without an open report'
+            [IO.File]::WriteAllText("$paired/diagnostics-active",'')
+            $deadline = [datetime]::UtcNow.AddSeconds(15)
+            do {
+                $boardRoster = Read-ChatDiagnosticFile "$paired/board-roster.json"
+                if ($boardRoster) { break }
+                Start-Sleep -Milliseconds 200
+            } while ([datetime]::UtcNow -lt $deadline)
+            Check ($boardRoster.status -ceq 'ok' -and (@($boardRoster.agents).id -join ',') -ceq 'AABBCCDD') "Open report did not fetch the board roster: $($boardRoster.status) $($boardRoster.error)"
+            Check (@((Calls) -split ',' | Where-Object { $_ -ceq 'roster' }).Count -eq 1) "Expected exactly one roster call: $(Calls)"
+        } finally {
+            if ($pairedSession) { Stop-AgentChatSession $pairedSession }
+            foreach ($cert in (Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -ceq $pairedSubject)) {
+                Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $cert.Thumbprint) -DeleteKey
+            }
+        }
     } finally {
         if ($session) { Stop-AgentChatSession $session }
         foreach ($cert in (Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -ceq $subject)) {

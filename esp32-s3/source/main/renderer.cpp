@@ -1459,7 +1459,7 @@ bool otaFrameRequested() {
       (status.otaVisualSequence != control.otaVisualSequence || control.otaVisualAnimate);
 }
 
-board_chat::Scroll chatScroll;
+board_chat::MatrixScroll<MATRIX_WIDTH> chatScroll;
 
 bool chatAllowed(bool requestedOn, bool memorialTransition) {
   const bool alert = control.airAlertLevel == 1 || control.airAlertLevel == 2 ||
@@ -1471,25 +1471,29 @@ bool chatAllowed(bool requestedOn, bool memorialTransition) {
 // Save the scene band in raw staging units. IP crossfades can sample the
 // previous frame, so restore it immediately after submission and preview.
 bool showSceneWithChat(bool &sampled, uint32_t now) {
-  constexpr int top = (MATRIX_HEIGHT - 7) / 2;
-  uint8_t ink[7][MATRIX_WIDTH]{};
+  constexpr int height = MATRIX_HEIGHT < board_chat::kGlyphHeight ? MATRIX_HEIGHT : board_chat::kGlyphHeight;
+  constexpr int top = (MATRIX_HEIGHT - height) / 2;
+  constexpr int crop = (board_chat::kGlyphHeight - height) / 2;
+  uint16_t ink[MATRIX_WIDTH]{}, names[MATRIX_WIDTH]{};
   sampled = chatScroll.draw(now, MATRIX_WIDTH, [&](int x, int y, bool heading) {
-    ink[y][x] = heading ? 1 : 2;
+    ink[x] |= uint16_t(1u << y);
+    if (heading) names[x] |= uint16_t(1u << y);
   });
   if (!sampled) return showFrame();
-  static uint8_t background[7][MATRIX_WIDTH][3];
+  static uint8_t background[height][MATRIX_WIDTH][3];
   uint8_t *pixels = strip.getPixels();
-  for (int y = 0; y < 7; ++y) {
+  for (int y = 0; y < height; ++y) {
+    const uint16_t mask = uint16_t(1u << (y + crop));
     for (int x = 0; x < MATRIX_WIDTH; ++x) {
       const unsigned index = physicalIndex(x, y + top);
       std::memcpy(background[y][x], pixels + 3 * index, 3);
-      const auto color = ink[y][x] == 1 ? strip.Color(110, 210, 255) :
-                         ink[y][x] == 2 ? strip.Color(255, 248, 215) : 0;
+      const auto color = (names[x] & mask) ? strip.Color(110, 210, 255) :
+                         (ink[x] & mask) ? strip.Color(255, 248, 215) : 0;
       strip.setPixelColor(index, color);
     }
   }
   const bool shown = showFrame();
-  for (int y = 0; y < 7; ++y)
+  for (int y = 0; y < height; ++y)
     for (int x = 0; x < MATRIX_WIDTH; ++x)
       std::memcpy(pixels + 3 * physicalIndex(x, y + top), background[y][x], 3);
   return shown;

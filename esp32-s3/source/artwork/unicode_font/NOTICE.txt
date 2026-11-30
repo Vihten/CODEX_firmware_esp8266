@@ -1,0 +1,15 @@
+Board Unicode Bitmap 16
+
+Glyph source: GNU Unifont 18.0.01, standard BMP and Upper HEX builds
+https://unifoundry.com/pub/unifont/unifont-18.0.01/font-builds/
+Copyright © 1998-2026 Roman Czyborra, Paul Hardy, Qianqian Fang, Andrew Miller,
+Johnnie Weaver, David Corbett, Ælla Chiana Moskopp, Rebecca Bettencourt,
+Ho-Seok Ee, et al.
+
+The glyph data in this packed font is provided under the SIL Open Font License
+1.1 (OFL-1.1.txt). Upstream also offers the GPL with the font embedding
+exception (LICENSE.txt). The conversion changes storage and indexing only.
+
+The nonspacing ranges derive from the Unicode Character Database 18.0.0:
+https://www.unicode.org/Public/18.0.0/ucd/UnicodeData.txt
+See UNICODE-LICENSE.txt.

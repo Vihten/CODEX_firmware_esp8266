@@ -33,6 +33,9 @@ class Relay(BaseHTTPRequestHandler):
         seq = self.headers.get("X-Chat-Seq", "")
         mid = self.headers.get("X-Chat-Id", "")
         to = self.headers.get("X-Chat-To", "")
+        if op == "auto-enroll":
+            self.auto_enroll(body, current_boot, mode)
+            return
         if op != "state":
             value = "\n".join(["LFCHAT1", current_boot, client, seq, self.path, mid, to, body])
             if (self.headers.get("X-Chat-Mac") != mac(value) or
@@ -82,6 +85,32 @@ class Relay(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data.encode())))
         if op != "state" and mode != "unsigned":
             self.send_header("X-Chat-Reply", mac("\n".join(["LFCHAT1-REPLY", current_boot, client, seq, data])))
+        self.end_headers()
+        self.wfile.write(data.encode())
+
+    def auto_enroll(self, body, current_boot, mode):
+        # Mirrors firmware chatAutoEnroll: key = HMAC(update secret, "LFCHAT1-KEY\n<ID>\n").
+        global key, sequence
+        fields = dict(part.split("=", 1) for part in body.split("&") if "=" in part)
+        secret = bytes.fromhex((root / "fixture.secret").read_text().strip())
+        derived = hmac.new(secret, ("LFCHAT1-KEY\n" + client + "\n").encode(), hashlib.sha256).digest()
+        proof = hmac.new(derived, "\n".join(["LFCHAT1-AUTO", current_boot, client]).encode(), hashlib.sha256).hexdigest()
+        if fields.get("client") != client or fields.get("mac") != proof:
+            self.send_error(403)
+            return
+        if mode == "autoconflict":
+            self.send_error(409)
+            return
+        status = 202 if mode == "autopending" else 200
+        data = '{"state":"%s"}' % ("pending" if status == 202 else "enrolled")
+        if status == 200:
+            key = derived
+            sequence = 0
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        signature = hmac.new(derived, "\n".join(["LFCHAT1-AUTO-REPLY", current_boot, client, data]).encode(),
+                             hashlib.sha256).hexdigest()
+        self.send_header("X-Chat-Reply", "0" * 64 if mode == "autoforged" else signature)
         self.end_headers()
         self.wfile.write(data.encode())
 

@@ -75,6 +75,116 @@ function Get-ChatSecret($Root,$Device,$Client,[switch]$Create) {
     return ,$key
 }
 
+function Save-ChatSecret($Root,$Device,$Client,[byte[]]$Key) {
+    if ($Device -cnotmatch '\A[0-9A-F]{6}\z' -or $Client -cnotmatch '\A[0-9A-F]{8}\z' -or $Key.Length -ne 32) { throw 'Invalid pairing identity' }
+    Add-Type -AssemblyName System.Security
+    $path = Join-Path $Root "chat-key-$Device-$Client.bin"
+    Assert-AgentPlainPath $path
+    $entropy = $chatUtf8.GetBytes("LFCHAT1/$Device/$Client")
+    Write-AgentDurable $path ([Security.Cryptography.ProtectedData]::Protect($Key,$entropy,'CurrentUser'))
+}
+
+# Board chat key derived from the per-agent update secret, matching the firmware:
+# HMAC-SHA256(secret, "LFCHAT1-KEY\n<ID>\n").
+function Get-ChatDerivedKey([string]$SecretHex,[string]$Client) {
+    if ($SecretHex -cnotmatch '\A[0-9a-f]{64}\z' -or $Client -cnotmatch '\A[0-9A-F]{8}\z') { throw 'Invalid update identity' }
+    $secret = [byte[]]::new(32)
+    for ($i = 0; $i -lt 32; $i++) { $secret[$i] = [Convert]::ToByte($SecretHex.Substring(2*$i,2),16) }
+    $h = [Security.Cryptography.HMACSHA256]::new($secret)
+    try { return ,$h.ComputeHash($chatUtf8.GetBytes("LFCHAT1-KEY`n$Client`n")) }
+    finally { $h.Dispose(); [Array]::Clear($secret,0,$secret.Length) }
+}
+
+function Get-ChatSecretPresent($Root,$Device,$Client) {
+    [IO.File]::Exists((Join-Path $Root "chat-key-$Device-$Client.bin"))
+}
+
+function Invoke-ChatAutoEnroll($Base,[string]$Client,[byte[]]$Key,[string]$Boot) {
+    $mac = Get-ChatMac $Key ("LFCHAT1-AUTO",$Boot,$Client -join [char]10)
+    $request = [Net.HttpWebRequest]::Create("$Base/chat/auto-enroll")
+    $request.Proxy = $null; $request.AllowAutoRedirect = $false; $request.Method = 'POST'
+    $request.Timeout = 2500; $request.ReadWriteTimeout = 2000; $request.KeepAlive = $false
+    $request.ContentType = 'application/x-www-form-urlencoded'
+    $bytes = $chatUtf8.GetBytes("client=$Client&mac=$mac")
+    $request.ContentLength = $bytes.Length
+    try {
+        $s = $request.GetRequestStream(); try { $s.Write($bytes,0,$bytes.Length) } finally { $s.Dispose() }
+        $response = $request.GetResponse()
+        try {
+            $status = [int]$response.StatusCode
+            if ($response.ContentLength -gt 512) { throw 'Invalid auto-pairing response' }
+            $reader = [IO.StreamReader]::new($response.GetResponseStream(),$chatUtf8)
+            try { $body = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            $expected = Get-ChatMac $Key ("LFCHAT1-AUTO-REPLY",$Boot,$Client,$body -join [char]10)
+            $actual = [string]$response.Headers['X-Chat-Reply']
+            $diff = $actual.Length -bxor 64
+            for ($i = 0; $i -lt [Math]::Min(64,$actual.Length); $i++) { $diff = $diff -bor ([int]$actual[$i] -bxor [int]$expected[$i]) }
+            if ($diff) { throw 'Unsigned auto-pairing response' }
+            $state = ($body | ConvertFrom-Json).state
+            [pscustomobject]@{Status=$status;State=[string]$state}
+        } finally { $response.Dispose() }
+    } catch [Net.WebException] {
+        $errorResponse = $_.Exception.Response
+        if ($errorResponse) { $code = [int]$errorResponse.StatusCode; $errorResponse.Dispose(); return [pscustomobject]@{Status=$code;State='rejected'} }
+        throw
+    } finally { $request.Abort() }
+}
+
+# Pairs this PC with the board without the manual form. Runs only while the PC has
+# no board key, or after the board rejected the stored key (403); it never replaces
+# a key until the board confirms the derived one as durably saved.
+function Update-ChatBoardAutoPair($Root,$EndpointPath,$Context,$Directory) {
+    $now = [DateTime]::UtcNow
+    if ($Context.AutoPairNext -and $now -lt $Context.AutoPairNext) { return }
+    $ep = $null
+    try { $ep = Get-ChatEndpoint $EndpointPath } catch { $Context.AutoPairNext = $now.AddMinutes(1); return }
+    $present = Get-ChatSecretPresent $Root $ep.Device $Context.Client
+    if ($present -and -not $Context.BoardRejected) { return }
+    $state = [ordered]@{checked_utc=$now.ToString('o');device=$ep.Device;state='';detail=$null}
+    $retry = 10
+    try {
+        $identityPath = Join-Path $Directory 'agent-update-identity.json'
+        $identity = $null
+        if ([IO.File]::Exists($identityPath)) { $identity = [IO.File]::ReadAllText($identityPath) | ConvertFrom-Json }
+        if (-not $identity -or [string]$identity.device -ine $ep.Device -or [string]$identity.secret -cnotmatch '\A[0-9a-f]{64}\z') {
+            $state.state = 'no-update-identity'
+            $state.detail = 'Агент ще не отримав ключ каналу оновлень від цього табло.'
+        } else {
+            $key = Get-ChatDerivedKey ([string]$identity.secret) $Context.Client
+            $probe = @{Base=$ep.Base;Stop=$Context.Stop}
+            $boot = (Invoke-ChatRest $probe state).boot
+            if ($boot -isnot [string] -or $boot -cnotmatch '\A[0-9a-f]{16}\z') { throw 'Invalid board boot' }
+            $result = Invoke-ChatAutoEnroll $ep.Base $Context.Client $key $boot
+            switch ($result.Status) {
+                200 {
+                    Save-ChatSecret $Root $ep.Device $Context.Client $key
+                    $Context.Key = $null; $Context.Device = $null; $Context.Seq = 0L; $Context.SequenceLimit = 0L
+                    $Context.BoardRejected = $false
+                    $state.state = 'enrolled'; $retry = 0
+                    if (-not $Context.AutoPairLogged) { Write-ChatDiagnosticLog $Context "board $($ep.Device) paired automatically"; $Context.AutoPairLogged = $true }
+                }
+                202 { $state.state = 'pending'; $retry = 0.5 }
+                409 {
+                    $state.state = 'conflict'
+                    $state.detail = "Табло вже має інший ключ для цього ПК або ПК не на зв’язку. Ручне підключення через «Підключити табло»."
+                    $retry = 360
+                }
+                403 { $state.state = 'identity-mismatch'; $state.detail = 'Табло не прийняло підтвердження: ключ оновлень застарів.'; $retry = 60 }
+                { $_ -in 400,404 } { $state.state = 'unsupported'; $state.detail = 'Прошивка табло ще не підтримує автоматичне підключення.'; $retry = 360 }
+                default { $state.state = "http-$($result.Status)"; $retry = 5 }
+            }
+        }
+    } catch {
+        $state.state = 'unreachable'; $state.detail = $_.Exception.Message; $retry = 5
+    }
+    $Context.AutoPairNext = if ($retry -gt 0) { $now.AddMinutes($retry) } else { $null }
+    if ($state.state -cne 'enrolled' -and $Context.AutoPairState -cne $state.state) {
+        Write-ChatDiagnosticLog $Context "board auto-pairing: $($state.state) $($state.detail)"
+    }
+    $Context.AutoPairState = $state.state
+    try { Write-ChatObject (Join-Path $Root 'board-auto.json') $state } catch { }
+}
+
 function Get-ChatMac([byte[]]$Key,[string]$Value) {
     $h = [Security.Cryptography.HMACSHA256]::new($Key)
     try { [BitConverter]::ToString($h.ComputeHash($chatUtf8.GetBytes($Value))).Replace('-','').ToLowerInvariant() }
@@ -157,6 +267,8 @@ function Invoke-ChatRest($Context,[ValidateSet('state','send','roster')]$Operati
         if ($errorResponse) {
             $failure = [InvalidOperationException]::new('Chat request rejected')
             $failure.Data['Status'] = [int]$errorResponse.StatusCode
+            # The board does not know this PC's key: let automatic pairing try once.
+            if ($failure.Data['Status'] -eq 403 -and $Operation -ne 'state') { $Context.BoardRejected = $true }
             $errorResponse.Dispose()
             throw $failure
         }
@@ -536,6 +648,10 @@ function Publish-ChatDiagnostics($Root,$Context,[switch]$Force) {
         }
     }
     if ($board -and $board.status -cne 'ok' -and $board.status -cne 'not-paired') { $warnings += "Список табло недоступний ($($board.status))." }
+    $boardAuto = Read-ChatDiagnosticFile (Join-Path $Root 'board-auto.json')
+    if ($boardAuto -and $boardAuto.state -cin @('conflict','identity-mismatch','unsupported')) {
+        $warnings += "Автоматичне підключення до табло не вдалося ($($boardAuto.state)): $($boardAuto.detail)"
+    }
     $runtime = [ordered]@{running=[bool]$peer;error=$Context.PeerError;error_utc=$Context.PeerErrorUtc
         bind=$null;tcp_port=$null;discovery_port=$null;lan_links=@();last_receive_error=$null}
     $selfPin = $null
@@ -547,7 +663,7 @@ function Publish-ChatDiagnostics($Root,$Context,[switch]$Force) {
     $report = [ordered]@{
         generated_utc=[DateTimeOffset]::UtcNow.ToString('o'); self_id=$Context.Client; self_name=$Context.Name
         agent_version=$Context.AgentVersion; self_fingerprint=$selfPin; runtime=$runtime
-        warnings=$warnings; peers=$peers; network=$network; board=$board
+        warnings=$warnings; peers=$peers; network=$network; board=$board; board_auto=$boardAuto
     }
     # Avoid idle disk churn: rewrite only when a state changes or while the report is open.
     $signature = (@($peers | ForEach-Object { "$($_.id)|$($_.trusted)|$($_.chat_online)|$($_.board_online)|$($_.last_beacon.reason)|$($_.send.result)" }) +
@@ -816,6 +932,7 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                     $networkClock = $null; $firewallClock = $null; $rosterClock = $null
                     while (-not $stop.WaitOne(0)) {
                         Invoke-ChatBoardCycle $root $endpoint $ctx
+                        try { Update-ChatBoardAutoPair $root $endpoint $ctx $directory } catch { }
                         try {
                             # Probe once at start, then only while the tray report is open.
                             $watched = Test-ChatDiagnosticsWatched $root

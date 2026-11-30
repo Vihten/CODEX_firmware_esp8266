@@ -744,6 +744,16 @@ function Format-ConnectionDiagnostics($report) {
         }
     }
     $lines.Add("Табло: $boardText")
+    $auto = $report.board_auto
+    if ($auto -and $auto.state) {
+        $autoText = switch ($auto.state) {
+            'enrolled' { 'підключено автоматично' }
+            'pending' { 'табло зберігає дозвіл…' }
+            'no-update-identity' { 'чекає ключ каналу оновлень' }
+            default { "$($auto.state). $($auto.detail)" }
+        }
+        $lines.Add("Автопідключення до табло: $autoText")
+    }
     $lines.Add('')
     $lines.Add("Комп’ютери:")
     $peers = @($report.peers)

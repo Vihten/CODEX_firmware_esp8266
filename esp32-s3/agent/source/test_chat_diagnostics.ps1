@@ -165,6 +165,45 @@ try {
     Check ($broken.status -ceq 'unreachable' -and $broken.error) 'Roster failure not reported'
     $unpaired = Update-ChatBoardRoster $root $ep @{Client='0A0B0C0D';Seq=0L;Root=$root}
     Check ($unpaired.status -ceq 'not-paired') 'Unpaired PC must not contact the board'
+
+    # Automatic board pairing. Fixed vector shared with tool/chat_relay_test.cpp (firmware).
+    $vector = Get-ChatDerivedKey '47354d2124e3d4301cf7c6119a5fe3d988995f8641860145f9cfd0adae9d2d72' '00000001'
+    Check (([BitConverter]::ToString($vector).Replace('-','').ToLowerInvariant()) -ceq '65fd4a1fc3435213f5d9e981e56e262add2db1b4c4d24bcad14cbd14b589a231') 'Derived chat key differs from firmware'
+    Check ((Get-ChatMac $vector ("LFCHAT1-AUTO","0123456789abcdef","00000001" -join [char]10)) -ceq '9e4494f3817515ab3b809225119e43472f9968e376347cd4f62ddee525f14796') 'Auto-pairing proof differs from firmware'
+    $auto = Join-Path $root 'auto'; Initialize-ChatMailbox $auto
+    $agentDir = Join-Path $root 'agent-dir'; [void][IO.Directory]::CreateDirectory($agentDir)
+    $secretHex = -join (1..32 | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
+    [IO.File]::WriteAllText("$root/fixture.secret",$secretHex)
+    $autoCtx = @{Client=$client;Seq=0L;Root=$auto;LogPath=(Join-Path $root 'auto.log')}
+    function AutoState { (Read-ChatObject "$auto/board-auto.json").state }
+    function CallCount { if ([IO.File]::Exists("$root/calls")) { @(Get-Content "$root/calls").Count } else { 0 } }
+    # No update identity yet: nothing is sent.
+    $before = CallCount
+    Update-ChatBoardAutoPair $auto $ep $autoCtx $agentDir
+    Check ((AutoState) -ceq 'no-update-identity' -and (CallCount) -eq $before) 'Pairing without update identity contacted the board'
+    Write-ChatObject "$agentDir/agent-update-identity.json" @{device='112233';secret=$secretHex}
+    $keyFile = "$auto/chat-key-112233-$client.bin"
+    foreach ($case in @(@{Mode='autopending';State='pending'},@{Mode='autoforged';State='unreachable'},@{Mode='autoconflict';State='conflict'})) {
+        [IO.File]::WriteAllText("$root/mode",$case.Mode); $autoCtx.AutoPairNext = $null
+        Update-ChatBoardAutoPair $auto $ep $autoCtx $agentDir
+        Check ((AutoState) -ceq $case.State -and -not [IO.File]::Exists($keyFile)) "Auto-pairing $($case.Mode): $(AutoState)"
+    }
+    Check ($autoCtx.AutoPairNext -gt [DateTime]::UtcNow.AddHours(5)) 'Conflict must back off for hours'
+    # A stale random key stays untouched until the board rejects it.
+    Save-ChatSecret $auto '112233' $client ([byte[]](1..32))
+    [IO.File]::WriteAllText("$root/mode",'idle'); $autoCtx.AutoPairNext = $null
+    $before = CallCount
+    Update-ChatBoardAutoPair $auto $ep $autoCtx $agentDir
+    Check ((CallCount) -eq $before) 'A paired PC made idle pairing requests'
+    $autoCtx.BoardRejected = $true
+    Update-ChatBoardAutoPair $auto $ep $autoCtx $agentDir
+    $stored = Get-ChatSecret $auto '112233' $client
+    $expected = Get-ChatDerivedKey $secretHex $client
+    Check ((AutoState) -ceq 'enrolled' -and -not $autoCtx.BoardRejected -and
+        [Convert]::ToBase64String($stored) -ceq [Convert]::ToBase64String($expected)) 'Confirmed derived key not stored'
+    $paired = Update-ChatBoardRoster $auto $ep $autoCtx
+    Check ($paired.status -ceq 'ok') "Derived key did not authenticate: $($paired.status) $($paired.error)"
+    Check ((Get-Content (Join-Path $root 'auto.log') -Raw) -like '*paired automatically*') 'Automatic pairing not logged'
 } catch {
     if ([IO.Path]::GetFileName($root) -match '^chat-diagnostics-[0-9a-f-]{36}$') { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
     throw

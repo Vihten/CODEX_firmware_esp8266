@@ -1134,7 +1134,7 @@ bool initializeHttp() {
   for (const char *uri : {"/agent-update/manifest.json", "/agent-update/package.zip",
                           "/agent-update-final/manifest.json", "/agent-update-final/package.zip"})
     if (!registerRoute(uri, HTTP_GET, agentUpdateArtifact)) return failed();
-  for (const char *uri : {"/chat/enroll", "/chat/state", "/chat/roster", "/chat/send", "/chat/inbox", "/chat/ack"})
+  for (const char *uri : {"/chat/enroll", "/chat/state", "/chat/roster", "/chat/send", "/chat/inbox", "/chat/ack", "/chat/auto-enroll"})
     if (!registerRoute(uri, HTTP_POST, chatPost)) return failed();
   if (!registerRoute("/chat/pair", HTTP_GET, chatPairPage)) return failed();
   if (!web_auth::registerRoutes(model.http)) return failed();

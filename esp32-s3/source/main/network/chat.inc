@@ -79,7 +79,7 @@ bool takeBoardMessage(ChatBoardMessage &message) {
 }
 
 bool chatMachinePath(const char *uri) {
-  for (const char *p : {"/chat/state", "/chat/roster", "/chat/send", "/chat/inbox", "/chat/ack"})
+  for (const char *p : {"/chat/state", "/chat/roster", "/chat/send", "/chat/inbox", "/chat/ack", "/chat/auto-enroll"})
     if (!std::strcmp(uri, p)) return true;
   return false;
 }
@@ -176,6 +176,61 @@ esp_err_t chatEnroll(httpd_req_t *req, ChatService &s, const ControlFrame &contr
   }
   return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
+// Automatic board pairing. The chat key is derived from the per-agent update
+// secret that both sides already share: HMAC(secret, "LFCHAT1-KEY\n<ID>\n").
+// The agent proves possession for the current boot; no key travels on the wire.
+// Bindings stay append-only, so a different existing key still yields 409.
+bool chatDerivedKey(uint32_t id, uint8_t (&key)[32]) {
+  uint8_t secret[32];
+  if (!agentSecret(id, secret)) return false;
+  char context[32]; std::snprintf(context, sizeof(context), "LFCHAT1-KEY\n%08lX\n", (unsigned long)id);
+  const bool ok = agentMac(secret, sizeof(secret), context, key);
+  std::memset(secret, 0, sizeof(secret));
+  return ok;
+}
+esp_err_t chatAutoEnroll(httpd_req_t *req, ChatService &s, const ControlFrame &control, const char *body) {
+  Form form;
+  uint32_t id;
+  if (!form.parse(body) || form.count != 2 || !chatId(form.get("client"), id) ||
+      !lowerHex(form.get("mac"), 64)) return chatFailure(req, 400);
+  const AgentInput *agent = onlineChatAgent(control, id, uptimeMs());
+  if (!agent) return chatFailure(req, 409);
+  uint8_t key[32], digest[32];
+  char expected[65];
+  if (!chatDerivedKey(id, key)) return chatFailure(req, 503);
+  std::snprintf(s.canonical, sizeof(s.canonical), "LFCHAT1-AUTO\n%s\n%08lX", agentUpdateBoot, (unsigned long)id);
+  if (!agentMac(key, sizeof(key), s.canonical, digest)) return chatFailure(req, 503);
+  hexBytes(digest, expected);
+  const char *mac = form.get("mac");
+  unsigned diff = 0;
+  for (unsigned i = 0; i < 64; ++i) diff |= unsigned(mac[i] ^ expected[i]);
+  if (diff) return chatFailure(req, 403);
+  if (xSemaphoreTake(s.mutex, pdMS_TO_TICKS(10)) != pdTRUE) return chatFailure(req, 503);
+  int result = s.relay.enroll(id, agent->name, key);
+  bool pending = false;
+  if (result == 200) {
+    const unsigned i = unsigned(s.relay.lookup(id));
+    if (i == s.staged.load()) {
+      auto &b = s.bindings[i]; b.id = id; copy(b.name, agent->name);
+      std::memcpy(b.key, key, sizeof(key));
+      s.staged.store(i + 1);
+    }
+    pending = i >= s.durable.load();
+  }
+  xSemaphoreGive(s.mutex);
+  if (result != 200) return chatFailure(req, result);
+  // 202 until the binding is committed to NVS; the agent keeps its old key until 200.
+  const char *state = pending ? "pending" : "enrolled";
+  std::snprintf(s.response, sizeof(s.response), "{\"state\":\"%s\"}", state);
+  std::snprintf(s.canonical, sizeof(s.canonical), "LFCHAT1-AUTO-REPLY\n%s\n%08lX\n%s",
+                agentUpdateBoot, (unsigned long)id, s.response);
+  if (!agentMac(key, sizeof(key), s.canonical, digest)) return chatFailure(req, 503);
+  hexBytes(digest, expected);
+  std::memset(key, 0, sizeof(key));
+  if (pending) httpd_resp_set_status(req, "202 Accepted");
+  httpd_resp_set_hdr(req, "X-Chat-Reply", expected);
+  return httpd_resp_sendstr(req, s.response);
+}
 esp_err_t chatPost(httpd_req_t *req) {
   HandlerScope scope;
   auto *state = chatState.load();
@@ -195,6 +250,7 @@ esp_err_t chatPost(httpd_req_t *req) {
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   if (!std::strcmp(req->uri, "/chat/enroll")) return chatEnroll(req, s, control, body);
+  if (!std::strcmp(req->uri, "/chat/auto-enroll")) return chatAutoEnroll(req, s, control, body);
   if (!chatMachinePath(req->uri)) return chatFailure(req,400);
   if (!std::strcmp(req->uri, "/chat/state")) {
     if (*body) return chatFailure(req, 400);

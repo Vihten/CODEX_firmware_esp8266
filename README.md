@@ -8,6 +8,24 @@ This repository now targets ESP32-S3-WROOM-1-N16R8 only: 16 MiB flash,
 - [Standalone source and instructions](esp32-s3/README.md).
 - [Windows application and LAN agent](https://github.com/Vihten/CODEX_app).
 
+## Automatic board pairing for office chat (2026-11-30)
+
+Signed agent 20261130170000 pairs with the board for matrix messages without the
+manual "Підключити табло" form. Both sides derive the board chat key from the
+per-agent update secret: `HMAC-SHA256(secret, "LFCHAT1-KEY\n<ID>\n")`. The agent
+proves possession for the current boot at `/chat/auto-enroll`; no key travels on
+the wire. It stores the key only after a signed, durable confirmation, runs only
+while it has no board key or after the board rejected its stored key, and makes no
+idle requests once paired. Existing manual bindings are never replaced (409).
+
+Board text is therefore protected exactly as well as the agent update channel:
+any LAN host that enrolls a PC's update ID can also derive its chat key. Keep the
+controller on a trusted, isolated LAN. The board still holds at most 12 senders.
+
+Firmware 1796047634452 adds only this route and embeds the agent. Firmware test
+suites (860 tests), native relay vectors shared with the agent, agent chat, IPC,
+UI, release and process regressions passed.
+
 ## Peer chat connectivity diagnostics (2026-11-30)
 
 Signed agent 20261130160000 records why each LAN peer is or is not visible:

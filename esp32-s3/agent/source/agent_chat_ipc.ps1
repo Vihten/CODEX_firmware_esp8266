@@ -168,20 +168,82 @@ function Test-ChatText($Value) {
     $Value -is [string] -and $Value.Length -gt 0 -and $Value -notmatch '[\x00-\x09\x0b-\x1f\x7f]' -and $chatUtf8.GetByteCount($Value) -le 512
 }
 
-function Sync-ChatTrust($Root,$Context) {
+function Test-ChatPeerFields($id,$name,$pin) {
+    $id -is [string] -and $id -cmatch '\A[0-9A-F]{8}\z' -and
+        $pin -is [string] -and $pin -cmatch '\A[0-9A-F]{64}\z' -and
+        $name -is [string] -and -not [string]::IsNullOrWhiteSpace($name) -and
+        $name.Length -le 128 -and $name -notmatch '[\p{Cc}]'
+}
+
+function New-ChatTrustBinding($directory,$row) {
+    $path = Join-Path $directory ($row.id + '.json')
+    Assert-AgentPlainPath $path
+    $temporary = Join-Path $directory ([guid]::NewGuid().ToString('N') + '.tmp')
+    $bytes = $chatUtf8.GetBytes((ConvertTo-Json -InputObject $row -Compress))
+    $stream = [IO.File]::Open($temporary,'CreateNew','Write','None')
+    try {
+        try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        # Same-volume, no-overwrite publication also arbitrates with the manual UI.
+        # Operators revoke by renaming the binding. A later manual approval writes
+        # a new .json binding independently and remains authoritative.
+        if ([IO.File]::Exists($path) -or (Test-Path -LiteralPath "$path.revoked" -ErrorAction Stop)) { return }
+        try { [IO.File]::Move($temporary,$path) } catch [IO.IOException] {
+            if (-not [IO.File]::Exists($path)) { throw }
+        }
+    } finally { [IO.File]::Delete($temporary) }
+}
+
+function Get-ChatTrustState($directory,$Context) {
     $bindings = @{}
-    foreach ($file in [IO.Directory]::EnumerateFiles((Join-Path $Root 'trusted'),'*.json')) {
-        if ($bindings.Count -ge 64) { break }
-        try {
-            $id = [IO.Path]::GetFileNameWithoutExtension($file)
-            $row = Read-ChatObject $file
-            if ($id -cnotmatch '\A[0-9A-F]{8}\z' -or $id -ceq $Context.Client -or $row.id -cne $id -or
-                $row.fingerprint -isnot [string] -or $row.fingerprint -cnotmatch '\A[0-9A-F]{64}\z' -or
-                $row.name -isnot [string] -or [string]::IsNullOrWhiteSpace($row.name) -or
-                $row.name -match '[\p{Cc}]' -or $row.name.Length -gt 128) { continue }
-            $bindings[$id] = $row
-        } catch { continue }
+    $pins = @{}
+    $files = 0
+    foreach ($file in [IO.Directory]::EnumerateFiles($directory,'*.json')) {
+        $files++
+        try { $row = Read-ChatObject $file } catch { continue }
+        if ($row.fingerprint -is [string] -and $row.fingerprint -cmatch '\A[0-9A-F]{64}\z') {
+            $pins[$row.fingerprint] = 1 + [int]$pins[$row.fingerprint]
+        }
+        $id = [IO.Path]::GetFileNameWithoutExtension($file)
+        if ($row.id -cne $id -or $id -ceq $Context.Client -or $row.fingerprint -ceq $Context.Peer.Pin -or
+            -not (Test-ChatPeerFields $row.id $row.name $row.fingerprint)) { continue }
+        if ($bindings.Count -lt 64) { $bindings[$id] = $row }
     }
+    foreach ($id in @($bindings.Keys)) {
+        if ($pins[$bindings[$id].fingerprint] -ne 1) { $bindings.Remove($id) }
+    }
+    @{Bindings=$bindings;Pins=$pins;Count=$files}
+}
+
+function Sync-ChatTrust($Root,$Context) {
+    $directory = Join-Path $Root 'trusted'
+    $state = Get-ChatTrustState $directory $Context
+    # The worker lock serializes automatic writers. Only the live runtime can attest
+    # that its signed discovery candidates are restricted to the physical LAN.
+    if ($Context.Peer.PhysicalLanCandidatesOnly -is [bool] -and $Context.Peer.PhysicalLanCandidatesOnly -and
+        $Context.Peer.Pin -cmatch '\A[0-9A-F]{64}\z' -and $state.Count -lt 64) {
+        $candidates = @(Get-ChatPeerCandidates $Context.Peer)
+        $ids = @{}
+        $pins = @{}
+        foreach ($peer in $candidates) {
+            if ($peer.id -is [string]) { $ids[$peer.id] = 1 + [int]$ids[$peer.id] }
+            if ($peer.pin -is [string]) { $pins[$peer.pin] = 1 + [int]$pins[$peer.pin] }
+        }
+        $attempted = $false
+        foreach ($peer in $candidates) {
+            if (-not (Test-ChatPeerFields $peer.id $peer.name $peer.pin) -or
+                $peer.id -ceq $Context.Client -or $peer.pin -ceq $Context.Peer.Pin -or
+                $ids[$peer.id] -ne 1 -or $pins[$peer.pin] -ne 1 -or
+                $state.Pins.ContainsKey($peer.pin) -or $state.Bindings.ContainsKey($peer.id)) { continue }
+            if (Test-Path -LiteralPath (Join-Path $directory ($peer.id + '.json.revoked')) -ErrorAction Stop) { continue }
+            $attempted = $true
+            New-ChatTrustBinding $directory ([ordered]@{id=$peer.id;name=$peer.name;fingerprint=$peer.pin})
+            $state.Count++
+            if ($state.Count -ge 64) { break }
+        }
+        # Reload the actual winner, including concurrent manual approvals and pin collisions.
+        if ($attempted) { $state = Get-ChatTrustState $directory $Context }
+    }
+    $bindings = $state.Bindings
     if (-not $Context.Applied) { $Context.Applied = @{} }
     foreach ($id in @($Context.Applied.Keys)) {
         $old = $Context.Applied[$id]

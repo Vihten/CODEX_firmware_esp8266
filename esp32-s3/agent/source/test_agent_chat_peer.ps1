@@ -130,6 +130,11 @@ function Test-BeaconReplies($ReceiverPin,$SenderPort) {
 }
 try {
     $a = Start-Fixture 0 $aId 'Fixture A'
+    $onLink = [CodexLan.PeerWireV1].GetMethod('SameLanHost',[Reflection.BindingFlags]'NonPublic,Static')
+    foreach ($hostCase in @('10.0.0.33','10.0.1.42','10.0.0.1','10.0.0.0','10.0.0.127','10.0.0.128','::1')) {
+        $allowed = $onLink.Invoke($null,@([ipaddress]$hostCase,[ipaddress]'10.0.0.1',[ipaddress]'255.255.255.128'))
+        Check ($allowed -eq ($hostCase -eq '10.0.0.33')) "LAN discovery scope: $hostCase"
+    }
     $b = Start-Fixture 1 $bId 'Fixture B'
     $limit = [datetime]::UtcNow.AddSeconds(14)
     while (-not ((Get-ChatPeerCandidates $a) -and (Get-ChatPeerCandidates $b))) {

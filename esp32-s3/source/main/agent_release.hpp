@@ -1,3 +1,3 @@
 #pragma once
-#include <cstdint>
-namespace agent_release { constexpr uint64_t version = 20261127220000ULL; }
+#include <stdint.h>
+namespace agent_release { constexpr uint64_t version = 20261130120000; }

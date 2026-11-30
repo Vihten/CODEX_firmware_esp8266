@@ -180,11 +180,10 @@ def verify(base, board, children, logs):
         put(a / "retry.json", {"to": bid, "id": mid, "text": text})
         return until("direct send result", lambda: read(response), children)
 
-    until("untrusted discovery", lambda: visible(a, "candidates", bid) and visible(b, "candidates", aid), children)
-    assert not visible(a, "agents", bid).get("trusted")
-    trust(a, bid, "bravo", pins[1])
-    trust(b, aid, "alpha", pins[0])
-    until("bilateral trust", lambda: visible(a, "agents", bid).get("online") and visible(b, "agents", aid).get("online"), children)
+    until("automatic bilateral pairing", lambda: visible(a, "agents", bid).get("online") and
+          visible(b, "agents", aid).get("online"), children)
+    assert read(a / "trusted" / (bid + ".json"))["fingerprint"] == pins[1]
+    assert read(b / "trusted" / (aid + ".json"))["fingerprint"] == pins[0]
     time.sleep(2)
     assert board.connections == 0, ("idle HTTP", board.paths)
 

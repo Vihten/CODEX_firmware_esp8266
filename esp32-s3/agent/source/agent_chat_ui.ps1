@@ -142,10 +142,10 @@ function Update-PeerVerification {
     } elseif (Test-CandidateConflict $trustSnapshot $peer) {
         $message = 'Конфлікт ключів для цього ID. Звірте дані з власником ПК.'
     } elseif (Test-BindingMatches $peer) {
-        $message = 'Цей ПК уже підтверджено. Інший власник може звірити цей код.'
+        $message = 'ПК підключено. За бажанням можна звірити код на обох ПК.'
         $code = Get-PeerComparisonCode $trustSnapshot.self_fingerprint $peer.fingerprint
     } elseif (Test-CanApprovePeer $trustSnapshot $peer) {
-        $message = 'Підтвердьте збіг на кожному ПК лише після звірки всіх трьох груп.'
+        $message = 'Агенти підключаються автоматично. Для ручного підтвердження звірте код на обох ПК.'
         $code = Get-PeerComparisonCode $trustSnapshot.self_fingerprint $peer.fingerprint
         $eligible = $code.Length -gt 0
     } elseif (Test-Path -LiteralPath (Get-TrustBindingPath $peer.id)) {
@@ -223,7 +223,7 @@ function New-FingerprintField($readOnly,$label) {
 function Show-PeerTrust {
     if ($trustWindow -and -not $trustWindow.IsDisposed) { $trustWindow.Activate(); return }
     $script:trustWindow = New-Object Windows.Forms.Form
-    $trustWindow.Text = "Перевірити комп’ютери"
+    $trustWindow.Text = "Комп’ютери мережі"
     $trustWindow.Font = $form.Font
     $trustWindow.AutoScaleMode = 'Dpi'
     $trustWindow.ClientSize = New-Object Drawing.Size(660,364)
@@ -556,7 +556,7 @@ function New-ChatWindow {
     $deliveryLink.Visible = $false
     $presenceRow.Controls.Add($deliveryLink,1,0)
     $verifyLink = New-Object Windows.Forms.LinkLabel
-    $verifyLink.Text = "Перевірити комп’ютери"
+    $verifyLink.Text = "Комп’ютери мережі"
     $verifyLink.Dock = 'Fill'
     $verifyLink.TextAlign = 'MiddleRight'
     $verifyLink.Add_LinkClicked({ Show-PeerTrust })
@@ -743,7 +743,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             })
         }
         [void]$menu.Items.Add('Вийти',$null,{ [Windows.Forms.Application]::ExitThread() })
-        [void]$menu.Items.Add("Перевірити комп’ютери",$null,{ Show-PeerTrust })
+        [void]$menu.Items.Add("Комп’ютери мережі",$null,{ Show-PeerTrust })
         [void]$menu.Items.Add('Підключити табло',$null,{
             try {
                 . (Join-Path $PSScriptRoot 'agent_update.ps1')

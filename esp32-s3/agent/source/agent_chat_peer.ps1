@@ -39,6 +39,7 @@ public sealed class PeerWireV1 : IDisposable {
     volatile bool stopped;
     public string Pin { get; private set; }
     public int TcpPort { get; private set; }
+    public bool PhysicalLanCandidatesOnly { get { return discoveryAddress == null || IPAddress.IsLoopback(bind); } }
     public string LastReceiveError { get; private set; }
 
     public sealed class Row {
@@ -57,6 +58,8 @@ public sealed class PeerWireV1 : IDisposable {
     }
     readonly Dictionary<string, Binding> trust = new Dictionary<string, Binding>();
     readonly Dictionary<string, Location> locations = new Dictionary<string, Location>();
+    // Discovery thread only. Refresh once per announcement, never per incoming datagram.
+    UnicastIPAddressInformation[] lanLinks = new UnicastIPAddressInformation[0];
     // Discovery-thread only. Charge attempts even if the socket send fails.
     readonly Stopwatch replyClock = Stopwatch.StartNew();
     readonly Dictionary<string,long> lastReply = new Dictionary<string,long>();
@@ -186,7 +189,7 @@ public sealed class PeerWireV1 : IDisposable {
         }
     }
     void AcceptBeacon(byte[] packet, int size, IPEndPoint source) {
-        if (size > 4096) return;
+        if (size > 4096 || !LocalPeer(source.Address)) return;
         var data = Utf8.GetString(packet,0,size);
         var p = data.Split('|');
         int port; long stamp;
@@ -235,12 +238,7 @@ public sealed class PeerWireV1 : IDisposable {
             if (reply) Announce(Beacon(true),source.Address);
         }
     }
-    void Announce(byte[] packet, IPAddress replyTo = null) {
-        if (discoveryAddress != null && (replyTo == null ||
-            (IPAddress.IsLoopback(bind) && IPAddress.IsLoopback(replyTo) && !replyTo.Equals(bind)))) {
-            udp.Send(packet,packet.Length,new IPEndPoint(replyTo ?? discoveryAddress,discoveryPort));
-            return;
-        }
+    IEnumerable<UnicastIPAddressInformation> ActiveLanLinks() {
         foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces()) {
             Guid guid;
             if (adapter.OperationalStatus != OperationalStatus.Up || !Guid.TryParse(adapter.Id,out guid) ||
@@ -252,26 +250,47 @@ public sealed class PeerWireV1 : IDisposable {
                 var mask = item.IPv4Mask.GetAddressBytes();
                 bool lan = ip[0]==10 || (ip[0]==172 && ip[1]>=16 && ip[1]<=31) || (ip[0]==192 && ip[1]==168);
                 if (!lan || mask[0]==0 || mask[3]>=254) continue;
-                if (replyTo != null) {
-                    var target = replyTo.GetAddressBytes();
-                    bool sameSubnet = true, network = true, broadcast = true;
-                    for (int i=0;i<4;i++) {
-                        int host = target[i] & (255 ^ mask[i]);
-                        sameSubnet &= ((target[i] ^ ip[i]) & mask[i]) == 0;
-                        network &= host == 0;
-                        broadcast &= host == (255 ^ mask[i]);
-                    }
-                    if (!sameSubnet || network || broadcast || replyTo.Equals(item.Address)) continue;
-                }
-                for (int i=0;i<4;i++) ip[i] |= (byte)~mask[i];
-                try {
-                    using (var outbound = new UdpClient(new IPEndPoint(item.Address,0))) {
-                        outbound.EnableBroadcast = replyTo == null;
-                        outbound.Send(packet,packet.Length,new IPEndPoint(replyTo ?? new IPAddress(ip),discoveryPort));
-                        if (replyTo != null) return;
-                    }
-                } catch (SocketException) { }
+                yield return item;
             }
+        }
+    }
+    static bool SameLanHost(IPAddress target, IPAddress address, IPAddress subnetMask) {
+        if (target.AddressFamily != AddressFamily.InterNetwork || target.Equals(address)) return false;
+        var peer = target.GetAddressBytes();
+        var ip = address.GetAddressBytes();
+        var mask = subnetMask.GetAddressBytes();
+        bool network = true, broadcast = true;
+        for (int i=0;i<4;i++) {
+            if (((peer[i] ^ ip[i]) & mask[i]) != 0) return false;
+            int host = peer[i] & (255 ^ mask[i]);
+            network &= host == 0;
+            broadcast &= host == (255 ^ mask[i]);
+        }
+        return !network && !broadcast;
+    }
+    bool LocalPeer(IPAddress address) {
+        if (IPAddress.IsLoopback(bind))
+            return IPAddress.IsLoopback(address) && !address.Equals(bind);
+        return lanLinks.Any(link => SameLanHost(address,link.Address,link.IPv4Mask));
+    }
+    void Announce(byte[] packet, IPAddress replyTo = null) {
+        if (discoveryAddress != null && (replyTo == null ||
+            (IPAddress.IsLoopback(bind) && LocalPeer(replyTo)))) {
+            udp.Send(packet,packet.Length,new IPEndPoint(replyTo ?? discoveryAddress,discoveryPort));
+            return;
+        }
+        foreach (var item in lanLinks) {
+            if (replyTo != null && !SameLanHost(replyTo,item.Address,item.IPv4Mask)) continue;
+            var ip = item.Address.GetAddressBytes();
+            var mask = item.IPv4Mask.GetAddressBytes();
+            for (int i=0;i<4;i++) ip[i] |= (byte)~mask[i];
+            try {
+                using (var outbound = new UdpClient(new IPEndPoint(item.Address,0))) {
+                    outbound.EnableBroadcast = replyTo == null;
+                    outbound.Send(packet,packet.Length,new IPEndPoint(replyTo ?? new IPAddress(ip),discoveryPort));
+                    if (replyTo != null) return;
+                }
+            } catch (SocketException) { }
         }
     }
     void Discover() {
@@ -282,6 +301,8 @@ public sealed class PeerWireV1 : IDisposable {
             try {
                 if (clock.ElapsedMilliseconds >= next) {
                     next = clock.ElapsedMilliseconds + 4000;
+                    lanLinks = new UnicastIPAddressInformation[0];
+                    if (!IPAddress.IsLoopback(bind)) lanLinks = ActiveLanLinks().ToArray();
                     var packet = Beacon();
                     Announce(packet);
                     if (clock.ElapsedMilliseconds >= nextDirect) {

@@ -35,7 +35,12 @@ try {
     $ctx.Name = 'Sender'
     $sent = @{}
     $script:loseReceipt = $false
-    function Get-ChatPeerCandidates($runtime) { [pscustomobject]@{id=$peerId;name='Desk';pin=$pin;address='127.0.0.2'} }
+    function Candidate($id,$name,$pin) {
+        [pscustomobject]@{id=$id;name=$name;pin=$pin;address='127.0.0.2'}
+    }
+    $desk = Candidate $peerId 'Workshop north' $pin
+    $script:advertised = @($desk)
+    function Get-ChatPeerCandidates($runtime) { $script:advertised }
     $script:peerOnline = $true
     function Get-ChatPeerRoster($runtime) { [pscustomobject]@{id=$peerId;name='Desk';online=$script:peerOnline;address='127.0.0.2'} }
     function Set-ChatPeerTrust($runtime,$id,$name,$fingerprint) { Check ($fingerprint -ceq $pin) 'Wrong applied pin' }
@@ -63,8 +68,73 @@ try {
     $snapshot = Read-ChatObject "$root/roster.json"
     Check ($snapshot.self_fingerprint -ceq $ctx.Peer.Pin -and $snapshot.candidates[0].fingerprint -ceq $pin) 'Missing verification metadata'
     Check ($snapshot.agents.id -cnotcontains $peerId) 'Unverified advertisement enabled'
-    Write-ChatObject "$root/trusted/$peerId.json" @{id=$peerId;name='Desk';fingerprint=$pin}
+    $ctx.Peer.PhysicalLanCandidatesOnly = $true
+    $other = 'AABBCCEE'
+    $secondPin = '2' * 64
+    $script:advertised = @($desk; (Candidate $peerId 'Another desk' $secondPin))
     Cycle
+    Check (-not [IO.File]::Exists("$root/trusted/$peerId.json")) 'Duplicate ID adopted'
+    $script:advertised = @($desk; (Candidate $other 'Other' $pin);
+        (Candidate $ctx.Client 'Self ID' $secondPin); (Candidate 'DEADBEEF' 'Self pin' $ctx.Peer.Pin))
+    Cycle
+    Check (@(Get-ChildItem "$root/trusted/*.json").Count -eq 0) 'Duplicate or self identity adopted'
+    $script:advertised = @($desk)
+    Cycle
+    $path = "$root/trusted/$peerId.json"
+    $saved = Read-ChatObject $path
+    Check ($saved.name -ceq $desk.name -and $saved.id -ceq $peerId -and $saved.fingerprint -ceq $pin -and
+        $ctx.Applied[$peerId].fingerprint -ceq $pin) 'First-cycle adoption failed'
+    [IO.File]::Move($path,"$path.revoked")
+    Cycle
+    Cycle
+    Check (-not [IO.File]::Exists($path) -and -not $ctx.Applied.ContainsKey($peerId) -and
+        [IO.File]::Exists("$path.revoked")) 'Revoked ID automatically re-paired'
+    $script:advertised = @((Candidate $peerId 'Replacement desk' $secondPin))
+    Cycle
+    Check (-not [IO.File]::Exists($path)) 'Revoked ID adopted with a different key'
+    # The manual UI publishes this schema with a create-only rename.
+    Write-ChatObject $path @{id=$peerId;name=$desk.name;fingerprint=$pin}
+    Cycle
+    Check ($ctx.Applied[$peerId].fingerprint -ceq $pin -and [IO.File]::Exists("$path.revoked")) 'Manual reapproval blocked'
+    [IO.File]::Delete("$path.revoked")
+    $original = [IO.File]::ReadAllText($path)
+    foreach ($changed in @((Candidate $peerId 'Renamed' $pin); (Candidate $peerId $desk.name $secondPin);
+        (Candidate $other 'Reused pin' $pin))) {
+        $script:advertised = @($changed)
+        Cycle
+        Check ([IO.File]::ReadAllText($path) -ceq $original -and -not [IO.File]::Exists("$root/trusted/$other.json")) 'Rebound saved identity'
+    }
+    # A conflicting manual record must never win by directory enumeration order.
+    Write-ChatObject "$root/trusted/$other.json" @{id=$other;name='Manual';fingerprint=$pin}
+    Cycle
+    Check ($ctx.Applied.Count -eq 0 -and $ctx.Bindings.Count -eq 0) 'Conflicting stored pin applied'
+    [IO.File]::Delete("$root/trusted/$other.json")
+    $script:advertised = @($desk)
+    Cycle
+    # Competing publishers must leave one complete record with the winner's exact pin.
+    $writers = @()
+    try {
+        foreach ($racePin in @($secondPin,('3' * 64))) {
+            $shell = [PowerShell]::Create()
+            [void]$shell.AddScript({
+                param($dir,$mailbox,$id,$pin)
+                $ErrorActionPreference = 'Stop'
+                . (Join-Path $dir 'agent_update.ps1')
+                . (Join-Path $dir 'agent_chat_ipc.ps1')
+                New-ChatTrustBinding "$mailbox/trusted" @{id=$id;name=$pin.Substring(0,1);fingerprint=$pin}
+            }).AddArgument($PSScriptRoot).AddArgument($root).AddArgument($other).AddArgument($racePin)
+            $writers += @{Shell=$shell;Task=$shell.BeginInvoke()}
+        }
+        foreach ($writer in $writers) {
+            [void]$writer.Shell.EndInvoke($writer.Task)
+            Check (-not $writer.Shell.HadErrors) 'Concurrent trust writer failed'
+        }
+        $winner = Read-ChatObject "$root/trusted/$other.json"
+        Check ($winner.id -ceq $other -and $winner.name -cin @('2','3') -and
+            $winner.fingerprint -ceq ($winner.name * 64) -and
+            @(Get-ChildItem "$root/trusted/*.tmp").Count -eq 0) 'Incomplete race winner'
+    } finally { foreach ($writer in $writers) { $writer.Shell.Dispose() } }
+    [IO.File]::Delete("$root/trusted/$other.json")
     $stamp = [IO.File]::GetLastWriteTimeUtc("$root/roster.json")
     Cycle
     Check ((Calls) -ceq '' -and [IO.File]::GetLastWriteTimeUtc("$root/roster.json") -eq $stamp) 'Idle HTTP or roster churn'
@@ -159,7 +229,7 @@ try {
     foreach ($job in $session.Jobs) {
         Check ($job.Space.RunspaceStateInfo.State -eq 'Closed' -and -not $job.Failure) "Failed to close $($job.Role)"
     }
-    'PASS: independent delivery, mixed recipients, no idle HTTP, pinned roster, restart retry, legacy migration, board reboot and runspace lifecycle'
+    'PASS: LAN trust adoption, pin conflicts, revocation, manual reapproval, concurrent publication, independent delivery, mixed recipients, no idle HTTP, pinned roster, restart retry, legacy migration, board reboot and runspace lifecycle'
 } finally {
     if ($proc) { if (-not $proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }; $proc.Dispose() }
     if ([IO.Path]::GetDirectoryName($root) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and [IO.Path]::GetFileName($root) -match '^chat-fixture-[0-9a-f-]{36}$') {

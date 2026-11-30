@@ -891,7 +891,12 @@ esp_err_t agentUpdatePost(httpd_req_t *request, bool (*grantArtifact)(httpd_req_
   xSemaphoreGive(viewMutex);
   if (!queued) return error(request, "503 Service Unavailable", "Update queue unavailable.");
   if (poll) {
-    uint64_t target = view.agentUpdates.pollTarget(command.clientId, command.agentVersion, command.agentFailedVersion, uptimeMs());
+    // Apply the queued poll to the snapshot to answer the first authenticated poll immediately.
+    uint64_t target = 0;
+    if (knownAgent(view.control, client))
+      target = view.agentUpdates.poll(command.clientId, command.agentVersion, uptimeMs(), command.agentNonceCounter,
+          command.agentFailedVersion, command.agentManagement, command.agentActionAck, command.agentActionResult,
+          agent_release::version);
     target = agent_update::downloadTarget(request, command.agentVersion, target, agent_release::version, grantArtifact);
     const auto *action = command.agentManagement ? view.agentUpdates.pendingAction(command.clientId, uptimeMs()) : nullptr;
     if (action && command.agentActionAck == action->actionId) action = nullptr;

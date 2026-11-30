@@ -1462,10 +1462,8 @@ bool otaFrameRequested() {
 board_chat::MatrixScroll<MATRIX_WIDTH> chatScroll;
 
 bool chatAllowed(bool requestedOn, bool memorialTransition) {
-  const bool alert = control.airAlertLevel == 1 || control.airAlertLevel == 2 ||
-      control.airAlertLevel == 4 || airAlertVisual.overlay().amount > 0;
   return requestedOn && control.brightness && control.maintenance == Maintenance::None &&
-      !memorialTransition && !alert && sceneProgress >= SCENE_DURATION_MS;
+      !memorialTransition && sceneProgress >= SCENE_DURATION_MS;
 }
 
 // Save the scene band in raw staging units. IP crossfades can sample the
@@ -1481,12 +1479,15 @@ bool showSceneWithChat(bool &sampled, uint32_t now) {
   });
   if (!sampled) return showFrame();
   static uint8_t background[height][MATRIX_WIDTH][3];
+  // Preserve both corner indicators through the whole blink and fade cycle.
+  const bool reserveCorners = airAlertVisual.overlay().amount > 0;
   uint8_t *pixels = strip.getPixels();
   for (int y = 0; y < height; ++y) {
     const uint16_t mask = uint16_t(1u << (y + crop));
     for (int x = 0; x < MATRIX_WIDTH; ++x) {
       const unsigned index = physicalIndex(x, y + top);
       std::memcpy(background[y][x], pixels + 3 * index, 3);
+      if (reserveCorners && air_alert::cornerPixel(x, y + top, MATRIX_WIDTH, MATRIX_HEIGHT)) continue;
       const auto color = (names[x] & mask) ? strip.Color(110, 210, 255) :
                          (ink[x] & mask) ? strip.Color(255, 248, 215) : 0;
       strip.setPixelColor(index, color);

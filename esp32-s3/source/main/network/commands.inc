@@ -50,7 +50,8 @@ void serviceCommands() {
       case CommandKind::AgentPoll:
         if (knownAgent(model.control, command.clientId) || (command.agentActionAck && uninstallAcknowledgmentWindow(model.agentUpdates, command.clientId, uptimeMs())))
           model.agentUpdates.poll(command.clientId, command.agentVersion, uptimeMs(), command.agentNonceCounter,
-            command.agentFailedVersion, command.agentManagement, command.agentActionAck, command.agentActionResult);
+            command.agentFailedVersion, command.agentManagement, command.agentActionAck, command.agentActionResult,
+            agent_release::version);
         break;
       case CommandKind::AgentRename:
       case CommandKind::AgentUninstall:

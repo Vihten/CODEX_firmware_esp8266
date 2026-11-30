@@ -58,21 +58,47 @@ void checkFiles(uint32_t ip, const char *url, const char *directory) {
   }
 }
 
+void checkSleepingAgent(uint32_t start) {
+  constexpr uint64_t installed = agent_update::bridgeVersion - 1;
+  constexpr uint64_t release = agent_release::version;
+  const uint32_t deadline = start + agent_update::requestMs;
+  const uint32_t retry = deadline + 15u * 60u * 1000u;
+  agent_update::Table table;
+  auto poll = [&](uint32_t client, uint32_t time, uint64_t counter, uint64_t failed = 0) {
+    return table.poll(client, installed, time, counter, failed, false, 0, 0, release);
+  };
+  for (uint32_t client = 1; client <= 3; ++client)
+    assert(poll(client, start, 1) == agent_update::bridgeVersion);
+  // Client 1 sleeps through the entire cooldown and returns before housekeeping runs.
+  auto sleeping = table;
+  assert(!sleeping.poll(1, installed, retry, 1, 0, false, 0, 0, release));
+  assert(sleeping.poll(1, installed, retry, 2, 0, false, 0, 0, release) == agent_update::bridgeVersion);
+  assert(sleeping.find(1)->requestedAt == retry && sleeping.find(1)->version == installed);
+  // Late housekeeping must still measure the cooldown from the original deadline.
+  table.expire(retry - 1);
+  assert(poll(2, retry - 1, 2) == 0);
+  assert(poll(2, retry, 3) == agent_update::bridgeVersion);
+  assert(poll(3, retry, 2, agent_update::bridgeVersion) == 0);
+  assert(poll(3, retry + 1, 3) == 0 && !table.request(3, release, retry + 1));
+}
+
 int main() {
+  checkSleepingAgent(100);
+  checkSleepingAgent(UINT32_MAX - agent_update::requestMs / 2);
+  checkSleepingAgent(UINT32_MAX - agent_update::requestMs - 100);
   constexpr uint64_t bridge = agent_update::bridgeVersion, chat = 20261127120000ULL, old = bridge - 1;
   constexpr uint32_t ip = 0x0200000a, other = 0x0300000a;
   agent_update::Table table;
   now = 1;
-  table.poll(1, old, 0);
-  table.poll(2, chat, 0);
-  assert(table.request(1, agent_release::version, 1) && table.request(2, agent_release::version, 1));
+  uint64_t counter = 0;
   auto offer = [&](uint32_t id, uint64_t installed, uint32_t peer) {
     httpd_req_t poll{"/agent-update-poll", peer, {}};
-    const uint64_t next = table.pollTarget(id, installed, 0, now);
+    const uint64_t next = table.poll(id, installed, now, ++counter, 0, true, 0, 0, agent_release::version);
     return agent_update::downloadTarget(&poll, installed, next, agent_release::version, grantAgentArtifact);
   };
   checkFiles(ip, "/agent-update", nullptr);
   assert(offer(1, old, ip) == bridge);
+  assert(table.find(1)->version == old);
   family = Family::Mapped;
   assert(!offer(2, chat, ip) && !offer(2, chat, 0));
   checkFiles(ip, "/agent-update", "agent-update-bridge");
@@ -94,11 +120,21 @@ int main() {
   checkFiles(ip, "/agent-update", "agent-update");
   table.poll(1, agent_release::version, now);
   assert(!table.target(1, now) && !offer(1, agent_release::version, ip));
-  table.expire(agent_update::requestMs + 1);
-  assert(!table.target(2, agent_update::requestMs + 1) && table.find(2)->updateExpired);
+  now = agent_update::requestMs + 1;
+  assert(!offer(2, chat, ip));
+  table.expire(now);
+  assert(!offer(2, chat, ip) && table.find(2)->updateExpired);
+  assert(table.request(2, agent_release::version, now));
+  assert(offer(2, chat, ip) == agent_release::version);
   table.poll(3, old, now);
   assert(table.request(3, chat, now));
   assert(table.pollTarget(3, old, 0, now) == bridge && !table.pollTarget(3, old, chat, now));
   table.poll(3, old, now, 1, chat);
   assert(!table.target(3, now) && !table.request(3, chat, now));
+  assert(!offer(3, old, other));
+  table.poll(4, chat, now, 0, 0, true);
+  assert(table.requestAction(4, agent_update::Action::Rename, 1, "PC", now));
+  assert(!offer(4, chat, other));
+  assert(!table.poll(4, chat, now, ++counter, 0, true, 1, 1, agent_release::version));
+  assert(offer(4, chat, other) == agent_release::version);
 }

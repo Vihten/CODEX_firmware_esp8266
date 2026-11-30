@@ -8,6 +8,14 @@ This repository now targets ESP32-S3-WROOM-1-N16R8 only: 16 MiB flash,
 - [Standalone source and instructions](esp32-s3/README.md).
 - [Windows application and LAN agent](https://github.com/Vihten/CODEX_app).
 
+## Board chat rendering and automatic agent updates (2026-11-30)
+
+ESP32-S3 OTA 1796052241124 keeps active air-alert corner pixels visible while
+board chat scrolls. Registered agents on older versions receive a signed
+update offer during their background poll. Compatible older agents receive
+the bridge first, then agent 20261130180000. A sleeping agent can receive a
+fresh offer after the previous request expires and the retry interval passes.
+
 ## Board connection checks (2026-11-30)
 
 Signed Windows agent 20261130180000 checks the board roster at startup and

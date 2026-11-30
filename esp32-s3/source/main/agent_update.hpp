@@ -5,6 +5,7 @@
 
 namespace agent_update {
 constexpr uint32_t freshMs = 60000, requestMs = 600000;
+constexpr uint32_t retryBackoffMs = 15 * 60 * 1000;
 constexpr uint64_t bridgeVersion = 20261126000000ULL;
 inline uint64_t agentUpdateTarget(uint64_t installed, uint64_t release) {
   if (installed >= release) return 0;
@@ -56,6 +57,14 @@ struct Entry {
   bool management = false;
   bool updateExpired = false;
   char actionName[49] = {};
+  void expireRequest(uint32_t now) {
+    const uint32_t elapsed = now - requestedAt;
+    if (requested && elapsed >= requestMs) {
+      requested = 0;
+      updateExpired = true;
+    }
+    if (updateExpired && elapsed >= requestMs + retryBackoffMs) updateExpired = false;
+  }
 };
 struct Table {
   Entry entries[12] = {};
@@ -63,17 +72,17 @@ struct Table {
     for (const auto &entry : entries) if (id && entry.clientId == id) return &entry;
     return nullptr;
   }
-  void poll(uint32_t id, uint64_t version, uint32_t now, uint64_t counter = 0, uint64_t failed = 0,
-      bool management = false, uint64_t ack = 0, uint8_t result = 0) {
-    if (!id) return;
+  uint64_t poll(uint32_t id, uint64_t version, uint32_t now, uint64_t counter = 0, uint64_t failed = 0,
+      bool management = false, uint64_t ack = 0, uint8_t result = 0, uint64_t release = 0) {
+    if (!id) return 0;
     Entry *slot = nullptr;
     for (auto &entry : entries) if (entry.clientId == id) { slot = &entry; break; }
     if (!slot) for (auto &entry : entries) if (!entry.clientId) { slot = &entry; break; }
-    if (!slot) return;
-    if (slot->clientId && version < slot->version) return;
+    if (!slot || (slot->clientId && version < slot->version)) return 0;
     const bool confirming = ack && ack == slot->actionId && slot->actionState == 1 && result && now - slot->actionAt < requestMs;
-    if (counter && (counter < slot->lastCounter || (counter == slot->lastCounter && !confirming))) return;
+    if (counter && (counter < slot->lastCounter || (counter == slot->lastCounter && !confirming))) return 0;
     if (counter) slot->lastCounter = counter;
+    slot->expireRequest(now);
     slot->clientId = id; slot->version = version; slot->polledAt = now;
     slot->management = management;
     if (ack && ack == slot->actionId && slot->actionState == 1 && result && now - slot->actionAt < requestMs)
@@ -82,6 +91,9 @@ struct Table {
     if (version >= slot->failed) slot->failed = 0;
     if (slot->requested && slot->failed >= agentUpdateTarget(version, slot->requested)) slot->requested = 0;
     if (version >= slot->requested) slot->requested = 0;
+    if (ack || slot->actionState == 1) return 0;
+    if (release && !slot->requested && !slot->updateExpired) request(id, release, now);
+    return pollTarget(id, version, failed, now);
   }
   uint64_t target(uint32_t id, uint32_t now) const {
     const auto *entry = find(id);
@@ -118,10 +130,7 @@ struct Table {
   }
   void expire(uint32_t now) {
     for (auto &entry : entries) {
-      if (entry.requested && now - entry.requestedAt >= requestMs) {
-        entry.requested = 0;
-        entry.updateExpired = true;
-      }
+      entry.expireRequest(now);
       if (entry.actionState == 1 && now - entry.actionAt >= requestMs) entry.actionState = 4;
     }
   }

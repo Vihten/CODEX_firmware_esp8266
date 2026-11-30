@@ -183,26 +183,35 @@ try {
     Check ((AutoState) -ceq 'no-update-identity' -and (CallCount) -eq $before) 'Pairing without update identity contacted the board'
     Write-ChatObject "$agentDir/agent-update-identity.json" @{device='112233';secret=$secretHex}
     $keyFile = "$auto/chat-key-112233-$client.bin"
-    foreach ($case in @(@{Mode='autopending';State='pending'},@{Mode='autoforged';State='unreachable'},@{Mode='autoconflict';State='conflict'})) {
+    foreach ($case in @(@{Mode='autopending';State='pending'},@{Mode='autoforged';State='unreachable'},@{Mode='autoconflict';State='waiting-for-telemetry-or-binding'})) {
         [IO.File]::WriteAllText("$root/mode",$case.Mode); $autoCtx.AutoPairNext = $null
         Update-ChatBoardAutoPair $auto $ep $autoCtx $agentDir
         Check ((AutoState) -ceq $case.State -and -not [IO.File]::Exists($keyFile)) "Auto-pairing $($case.Mode): $(AutoState)"
     }
-    Check ($autoCtx.AutoPairNext -gt [DateTime]::UtcNow.AddHours(5)) 'Conflict must back off for hours'
+    Check ($autoCtx.AutoPairNext -gt [DateTime]::UtcNow -and $autoCtx.AutoPairNext -le [DateTime]::UtcNow.AddMinutes(1)) 'Missing telemetry needs a short, bounded retry'
     # A stale random key stays untouched until the board rejects it.
     Save-ChatSecret $auto '112233' $client ([byte[]](1..32))
     [IO.File]::WriteAllText("$root/mode",'idle'); $autoCtx.AutoPairNext = $null
     $before = CallCount
-    Update-ChatBoardAutoPair $auto $ep $autoCtx $agentDir
-    Check ((CallCount) -eq $before) 'A paired PC made idle pairing requests'
-    $autoCtx.BoardRejected = $true
-    Update-ChatBoardAutoPair $auto $ep $autoCtx $agentDir
+    Update-ChatBoardConnection $auto $ep $autoCtx $agentDir $false
+    Check ((CallCount) -eq $before + 4) 'Expected state/roster rejection followed by state/auto-enroll'
     $stored = Get-ChatSecret $auto '112233' $client
     $expected = Get-ChatDerivedKey $secretHex $client
     Check ((AutoState) -ceq 'enrolled' -and -not $autoCtx.BoardRejected -and
         [Convert]::ToBase64String($stored) -ceq [Convert]::ToBase64String($expected)) 'Confirmed derived key not stored'
-    $paired = Update-ChatBoardRoster $auto $ep $autoCtx
-    Check ($paired.status -ceq 'ok') "Derived key did not authenticate: $($paired.status) $($paired.error)"
+    $autoCtx.RosterClock = Elapsed 901
+    $before = CallCount
+    Update-ChatBoardConnection $auto $ep $autoCtx $agentDir $false
+    Update-ChatBoardConnection $auto $ep $autoCtx $agentDir $false
+    $paired = Read-ChatObject "$auto/board-roster.json"
+    Check ($paired.status -ceq 'ok' -and (CallCount) -eq $before + 2) 'Periodic signed check failed or repeated on idle tick'
+    $protected = [Convert]::ToBase64String([IO.File]::ReadAllBytes($keyFile))
+    $proc.Kill(); $proc.WaitForExit()
+    $autoCtx.RosterClock = Elapsed 901
+    Update-ChatBoardConnection $auto $ep $autoCtx $agentDir $false
+    $offline = Read-ChatObject "$auto/board-roster.json"
+    Check ($offline.status -ceq 'unreachable' -and -not $autoCtx.BoardRejected -and
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($keyFile)) -ceq $protected) 'Offline board changed the protected key'
     Check ((Get-Content (Join-Path $root 'auto.log') -Raw) -like '*paired automatically*') 'Automatic pairing not logged'
 } catch {
     if ([IO.Path]::GetFileName($root) -match '^chat-diagnostics-[0-9a-f-]{36}$') { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }

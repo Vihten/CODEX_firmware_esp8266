@@ -184,8 +184,12 @@ def verify(base, board, children, logs):
           visible(b, "agents", aid).get("online"), children)
     assert read(a / "trusted" / (bid + ".json"))["fingerprint"] == pins[1]
     assert read(b / "trusted" / (aid + ".json"))["fingerprint"] == pins[0]
+    # Only bravo runs a production session here. Its startup board check
+    # stops after the offline fixture rejects the state request.
+    until("startup board check", lambda: len(board.paths) >= 1, children)
     time.sleep(2)
-    assert board.connections == 0, ("idle HTTP", board.paths)
+    assert board.paths == ["/chat/state"] and board.connections == 1, board.paths
+    startup_connections = board.connections
 
     mid = queue(a, [bid])
     inbox = b / "inbox" / (mid + ".json")
@@ -211,11 +215,11 @@ def verify(base, board, children, logs):
     reply = queue(b, [aid])
     until("reverse peer receipt", lambda: states(b, reply).get(aid) == "delivered", children)
     assert read(a / "inbox" / (reply + ".json"))["sender_id"] == bid
-    assert board.connections == 0, ("peer-only HTTP", board.paths)
+    assert board.connections == startup_connections, ("peer-only HTTP", board.paths)
 
     self_id = queue(a, [aid])
     until("self rejection", lambda: (a / "failed" / (self_id + ".json")).exists(), children)
-    assert not (a / "inbox" / (self_id + ".json")).exists() and board.connections == 0
+    assert not (a / "inbox" / (self_id + ".json")).exists() and board.connections == startup_connections
     board.hold_next = True
     mixed = queue(a, ["board", bid])
     until("peer delivered with board offline", lambda: states(a, mixed).get(bid) == "delivered", children)

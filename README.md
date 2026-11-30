@@ -8,6 +8,16 @@ This repository now targets ESP32-S3-WROOM-1-N16R8 only: 16 MiB flash,
 - [Standalone source and instructions](esp32-s3/README.md).
 - [Windows application and LAN agent](https://github.com/Vihten/CODEX_app).
 
+## Board connection checks (2026-11-30)
+
+Signed Windows agent 20261130180000 checks the board roster at startup and
+every 15 minutes while paired and idle. It checks every 30 seconds while the
+diagnostics report is open or the agent is waiting for a board key. A rejected
+key triggers a pairing attempt for the same board. The agent saves a new key
+after the board confirms durable enrollment.
+
+ESP32-S3 OTA 1796050806760 embeds this signed agent.
+
 ## Automatic board pairing for office chat (2026-11-30)
 
 Signed agent 20261130170000 pairs with the board for matrix messages without the

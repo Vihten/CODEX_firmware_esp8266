@@ -139,7 +139,7 @@ function Update-ChatBoardAutoPair($Root,$EndpointPath,$Context,$Directory) {
     $ep = $null
     try { $ep = Get-ChatEndpoint $EndpointPath } catch { $Context.AutoPairNext = $now.AddMinutes(1); return }
     $present = Get-ChatSecretPresent $Root $ep.Device $Context.Client
-    if ($present -and -not $Context.BoardRejected) { return }
+    if ($present -and (-not $Context.BoardRejected -or $Context.Device -cne $ep.Device)) { return }
     $state = [ordered]@{checked_utc=$now.ToString('o');device=$ep.Device;state='';detail=$null}
     $retry = 10
     try {
@@ -157,6 +157,7 @@ function Update-ChatBoardAutoPair($Root,$EndpointPath,$Context,$Directory) {
             $result = Invoke-ChatAutoEnroll $ep.Base $Context.Client $key $boot
             switch ($result.Status) {
                 200 {
+                    if ($result.State -cne 'enrolled') { throw 'Board did not confirm durable enrollment' }
                     Save-ChatSecret $Root $ep.Device $Context.Client $key
                     $Context.Key = $null; $Context.Device = $null; $Context.Seq = 0L; $Context.SequenceLimit = 0L
                     $Context.BoardRejected = $false
@@ -165,9 +166,10 @@ function Update-ChatBoardAutoPair($Root,$EndpointPath,$Context,$Directory) {
                 }
                 202 { $state.state = 'pending'; $retry = 0.5 }
                 409 {
-                    $state.state = 'conflict'
-                    $state.detail = "Табло вже має інший ключ для цього ПК або ПК не на зв’язку. Ручне підключення через «Підключити табло»."
-                    $retry = 360
+                    # Firmware also returns 409 until the first telemetry heartbeat arrives.
+                    $state.state = 'waiting-for-telemetry-or-binding'
+                    $state.detail = 'Очікуємо телеметрію ПК. Якщо стан повторюється, перевірте реєстрацію ключа на табло.'
+                    $retry = 1
                 }
                 403 { $state.state = 'identity-mismatch'; $state.detail = 'Табло не прийняло підтвердження: ключ оновлень застарів.'; $retry = 60 }
                 { $_ -in 400,404 } { $state.state = 'unsupported'; $state.detail = 'Прошивка табло ще не підтримує автоматичне підключення.'; $retry = 360 }
@@ -268,7 +270,10 @@ function Invoke-ChatRest($Context,[ValidateSet('state','send','roster')]$Operati
             $failure = [InvalidOperationException]::new('Chat request rejected')
             $failure.Data['Status'] = [int]$errorResponse.StatusCode
             # The board does not know this PC's key: let automatic pairing try once.
-            if ($failure.Data['Status'] -eq 403 -and $Operation -ne 'state') { $Context.BoardRejected = $true }
+            if ($failure.Data['Status'] -eq 403 -and $Operation -ne 'state' -and -not $Context.BoardRejected) {
+                $Context.BoardRejected = $true
+                $Context.AutoPairNext = $null
+            }
             $errorResponse.Dispose()
             throw $failure
         }
@@ -516,6 +521,7 @@ function Update-ChatBoardRoster($Root,$EndpointPath,$Context) {
         }
         Get-ChatBoardBoot $Root $Context $null
         $roster = Invoke-ChatRest $Context roster
+        $Context.BoardRejected = $false
         $result.status = 'ok'
         $result.agents = @(foreach ($a in @($roster.agents)) {
             if ($a.id -is [string] -and $a.id -cmatch '\A[0-9A-F]{8}\z') { [ordered]@{id=$a.id;name=[string]$a.name;online=[bool]$a.online} }
@@ -526,6 +532,19 @@ function Update-ChatBoardRoster($Root,$EndpointPath,$Context) {
         $result.error = $_.Exception.Message
     }
     $result
+}
+
+function Update-ChatBoardConnection($Root,$EndpointPath,$Context,$Directory,[bool]$Watched) {
+    $interval = if ($Watched -or $Context.WaitingForBoardKey) { 30 } else { 900 }
+    if (-not $Context.RosterClock -or $Context.RosterClock.Elapsed.TotalSeconds -ge $interval) {
+        $Context.RosterClock = [Diagnostics.Stopwatch]::StartNew()
+        $roster = Update-ChatBoardRoster $Root $EndpointPath $Context
+        $Context.WaitingForBoardKey = -not $roster.device -or $roster.status -eq 'not-paired'
+        if ($Watched -or -not $Context.WaitingForBoardKey) {
+            try { Write-ChatObject (Join-Path $Root 'board-roster.json') $roster } catch { }
+        }
+    }
+    Update-ChatBoardAutoPair $Root $EndpointPath $Context $Directory
 }
 
 function Get-ChatPeerVerdict($Peer) {
@@ -929,13 +948,13 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                     # Slow diagnostic checks live here so they never delay peer delivery.
                     # The roster shares the board context: the controller requires one strictly
                     # increasing request sequence per client.
-                    $networkClock = $null; $firewallClock = $null; $rosterClock = $null
+                    $networkClock = $null; $firewallClock = $null
                     while (-not $stop.WaitOne(0)) {
                         Invoke-ChatBoardCycle $root $endpoint $ctx
-                        try { Update-ChatBoardAutoPair $root $endpoint $ctx $directory } catch { }
+                        $watched = Test-ChatDiagnosticsWatched $root
+                        try { Update-ChatBoardConnection $root $endpoint $ctx $directory $watched } catch { }
                         try {
                             # Probe once at start, then only while the tray report is open.
-                            $watched = Test-ChatDiagnosticsWatched $root
                             if (-not $networkClock -or ($watched -and $networkClock.Elapsed.TotalSeconds -ge 60)) {
                                 $withFirewall = -not $firewallClock -or $firewallClock.Elapsed.TotalSeconds -ge 120
                                 $check = Get-ChatNetworkCheck -Firewall:$withFirewall
@@ -945,12 +964,6 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                                 } else { $firewallClock = [Diagnostics.Stopwatch]::StartNew() }
                                 Write-ChatObject (Join-Path $root 'network-check.json') $check
                                 $networkClock = [Diagnostics.Stopwatch]::StartNew()
-                            }
-                            # The ESP32 has few sockets and idle agents make no HTTP requests:
-                            # ask for its roster only while someone has the tray report open.
-                            if ($watched -and (-not $rosterClock -or $rosterClock.Elapsed.TotalSeconds -ge 30)) {
-                                Write-ChatObject (Join-Path $root 'board-roster.json') (Update-ChatBoardRoster $root $endpoint $ctx)
-                                $rosterClock = [Diagnostics.Stopwatch]::StartNew()
                             }
                         } catch { }
                         [void]$stop.WaitOne(1500)

@@ -248,7 +248,7 @@ try {
         Check ($net -and $net.checked_utc -and $null -ne $net.firewall) 'Session did not probe network and firewall'
         Check (-not [IO.File]::Exists("$local/board-roster.json")) 'Idle session requested the board roster'
         Check ([IO.File]::Exists("$local/agent.log") -eq $false -or -not ((Get-Content "$local/agent.log") -match 'failed to start')) 'Unexpected chat start failure log'
-        # A paired session asks the signed relay for its roster only while the tray report is open.
+        # A paired session asks the signed relay for its roster once at startup with the report closed.
         Mode idle
         $paired = Join-Path $root 'paired'
         Initialize-ChatMailbox $paired
@@ -266,16 +266,13 @@ try {
             $pairedSession = Start-AgentChatSession $PSScriptRoot $ep $ctx.Client $paired 'Paired desk' @{
                 BindAddress='127.0.0.1';DiscoveryAddress='127.0.0.2';DiscoveryPort=$pairedPort;TcpPort=0
             }
-            Start-Sleep -Seconds 5
-            Check (-not ((Calls) -split ',' -ccontains 'roster')) 'Roster requested without an open report'
-            [IO.File]::WriteAllText("$paired/diagnostics-active",'')
             $deadline = [datetime]::UtcNow.AddSeconds(15)
             do {
                 $boardRoster = Read-ChatDiagnosticFile "$paired/board-roster.json"
                 if ($boardRoster) { break }
                 Start-Sleep -Milliseconds 200
             } while ([datetime]::UtcNow -lt $deadline)
-            Check ($boardRoster.status -ceq 'ok' -and (@($boardRoster.agents).id -join ',') -ceq 'AABBCCDD') "Open report did not fetch the board roster: $($boardRoster.status) $($boardRoster.error)"
+            Check ($boardRoster.status -ceq 'ok' -and (@($boardRoster.agents).id -join ',') -ceq 'AABBCCDD') "Background check did not fetch the board roster: $($boardRoster.status) $($boardRoster.error)"
             Check (@((Calls) -split ',' | Where-Object { $_ -ceq 'roster' }).Count -eq 1) "Expected exactly one roster call: $(Calls)"
         } finally {
             if ($pairedSession) { Stop-AgentChatSession $pairedSession }
@@ -292,7 +289,7 @@ try {
     foreach ($job in $session.Jobs) {
         Check ($job.Space.RunspaceStateInfo.State -eq 'Closed' -and -not $job.Failure) "Failed to close $($job.Role)"
     }
-    'PASS: LAN trust adoption, pin conflicts, revocation, manual reapproval, concurrent publication, independent delivery, mixed recipients, no idle HTTP, pinned roster, restart retry, legacy migration, board reboot and runspace lifecycle'
+    'PASS: LAN trust adoption, pin conflicts, revocation, manual reapproval, concurrent publication, independent delivery, mixed recipients, throttled board verification, pinned roster, restart retry, legacy migration, board reboot and runspace lifecycle'
 } finally {
     if ($proc) { if (-not $proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }; $proc.Dispose() }
     if ([IO.Path]::GetDirectoryName($root) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and [IO.Path]::GetFileName($root) -match '^chat-fixture-[0-9a-f-]{36}$') {

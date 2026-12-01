@@ -211,7 +211,8 @@ try {
         Check ([datetime]::UtcNow -lt $limit) 'Signed loopback discovery timed out'
         Start-Sleep -Milliseconds 80
     }
-    $body = "fixture $([char]0x2603)"
+    $pickerText = -join (0x1f642,0x1f44d,0x2705,0x1f44b,0x2764,0xfe0f,0x1f389 | ForEach-Object { [char]::ConvertFromUtf32($_) })
+    $body = "fixture $([char]0x2603)$([char]0xfe0f)$([char]::ConvertFromUtf32(0x1f602))$pickerText"
     $uuid = [guid]::NewGuid().ToString()
     function Send-Fixture { Send-ChatPeerMessage $a $bId $uuid $body }
     Reject { Send-Fixture } 'unenrolled target'
@@ -240,7 +241,7 @@ try {
     } finally { $idle.Close() }
     $file = Join-Path $root "$bId/inbox/$uuid.json"
     $record = [IO.File]::ReadAllText($file) | ConvertFrom-Json
-    Check ($record.sender_id -ceq $aId -and $record.sender_name -ceq 'Fixture A' -and $record.text -ceq $body) 'Mailbox identity or content mismatch'
+    Check ($record.sender_id -ceq $aId -and $record.sender_name -ceq 'Fixture A' -and [string]::Equals($record.text,$body,[StringComparison]::Ordinal)) 'Mailbox identity or content mismatch'
     Check ((Send-Fixture) -ceq $uuid) 'Inbox retry'
     [IO.File]::Move($file,(Join-Path $root "$bId/seen/$uuid.json"))
     Check ((Send-Fixture) -ceq $uuid -and -not [IO.File]::Exists($file)) 'Seen retry'

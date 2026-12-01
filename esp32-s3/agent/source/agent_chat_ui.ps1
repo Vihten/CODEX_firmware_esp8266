@@ -5,8 +5,225 @@ param([string]$MailboxRoot = (Join-Path $env:LOCALAPPDATA 'CodexLanAgent\chat'),
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 if (-not ('OfficeChatToast' -as [type])) {
     Add-Type -WarningAction SilentlyContinue -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition @"
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Windows.Forms;
-public sealed class OfficeChatToast : Form {
+
+public static class OfficeChatIcon {
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool DestroyIcon(IntPtr handle);
+    public static Icon Create(Color fill, Color ink) {
+        using (var bmp = new Bitmap(32,32))
+        using (var g = Graphics.FromImage(bmp))
+        using (var bubble = new GraphicsPath())
+        using (var background = new SolidBrush(fill))
+        using (var mark = new Pen(ink, 2)) {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            bubble.AddArc(1,2,10,10,180,90); bubble.AddArc(21,2,10,10,270,90);
+            bubble.AddArc(21,16,10,10,0,90); bubble.AddLine(14,26,6,31);
+            bubble.AddLine(6,31,6,26); bubble.AddArc(1,16,10,10,90,90);
+            bubble.CloseFigure(); g.FillPath(background,bubble);
+            g.DrawLine(mark,8,11,24,11); g.DrawLine(mark,8,17,19,17);
+            var handle = bmp.GetHicon();
+            try { using (var icon = Icon.FromHandle(handle)) return (Icon)icon.Clone(); }
+            finally { DestroyIcon(handle); }
+        }
+    }
+}
+
+public sealed class OfficeChatMenuRenderer : ToolStripProfessionalRenderer {
+    private readonly Color state, line;
+    public OfficeChatMenuRenderer(Color state, Color line) {
+        this.state = state; this.line = line; RoundedEdges = false;
+    }
+    protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e) {
+        if (!e.Item.Selected || !e.Item.Enabled) return;
+        var r = new Rectangle(2, 1, e.Item.Width - 4, e.Item.Height - 2);
+        if (r.Width < 8 || r.Height < 8) return;
+        using (var path = new GraphicsPath())
+        using (var fill = new SolidBrush(state)) {
+            const int d = 8;
+            path.AddArc(r.Left,r.Top,d,d,180,90); path.AddArc(r.Right-d,r.Top,d,d,270,90);
+            path.AddArc(r.Right-d,r.Bottom-d,d,d,0,90); path.AddArc(r.Left,r.Bottom-d,d,d,90,90);
+            path.CloseFigure();
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.FillPath(fill,path);
+        }
+    }
+    protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e) {
+        using (var pen = new Pen(line)) e.Graphics.DrawRectangle(pen,0,0,e.ToolStrip.Width-1,e.ToolStrip.Height-1);
+    }
+}
+
+public sealed class OfficeChatButton : Button {
+    private bool hovered, pressed;
+    public OfficeChatButton() { DoubleBuffered = true; }
+    protected override void OnMouseEnter(EventArgs e) { hovered = true; base.OnMouseEnter(e); Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { hovered = false; base.OnMouseLeave(e); Invalidate(); }
+    protected override void OnMouseDown(MouseEventArgs e) { pressed = e.Button == MouseButtons.Left; base.OnMouseDown(e); Invalidate(); }
+    protected override void OnMouseUp(MouseEventArgs e) { pressed = false; base.OnMouseUp(e); Invalidate(); }
+    protected override void OnMouseCaptureChanged(EventArgs e) { if (!Capture) pressed = false; base.OnMouseCaptureChanged(e); Invalidate(); }
+    protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode == Keys.Space) pressed = true; base.OnKeyDown(e); Invalidate(); }
+    protected override void OnKeyUp(KeyEventArgs e) { if (e.KeyCode == Keys.Space) pressed = false; base.OnKeyUp(e); Invalidate(); }
+    protected override void OnLostFocus(EventArgs e) { pressed = false; base.OnLostFocus(e); Invalidate(); }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        if (SystemInformation.HighContrast || FlatStyle != FlatStyle.Flat || Width < 8 || Height < 8) {
+            base.OnPaint(e); return;
+        }
+        var g = e.Graphics;
+        var surface = Parent == null ? SystemColors.Control : Parent.BackColor;
+        g.Clear(surface);
+        var bounds = new Rectangle(1, 1, Width - 3, Height - 3);
+        int diameter = Math.Min(bounds.Width, bounds.Height);
+        using (var shape = new GraphicsPath()) {
+            shape.AddArc(bounds.Left, bounds.Top, diameter, diameter, 90, 180);
+            shape.AddArc(bounds.Right - diameter, bounds.Top, diameter, diameter, 270, 180);
+            shape.CloseFigure();
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var fill = new SolidBrush(Enabled ? BackColor : Color.FromArgb(24, 26, 40, 38)))
+                g.FillPath(fill, shape);
+            if (Enabled && (hovered || pressed)) {
+                using (var layer = new SolidBrush(Color.FromArgb(pressed ? 32 : 20, ForeColor)))
+                    g.FillPath(layer, shape);
+            }
+            using (var border = new Pen(Enabled ? FlatAppearance.BorderColor : surface))
+                g.DrawPath(border, shape);
+            if (Focused && ShowFocusCues) {
+                using (var ring = new Pen(ForeColor, 2)) {
+                    ring.Alignment = PenAlignment.Inset;
+                    g.DrawPath(ring, shape);
+                }
+            }
+        }
+        var flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine;
+        if (!UseMnemonic) flags |= TextFormatFlags.NoPrefix;
+        else if (!ShowKeyboardCues) flags |= TextFormatFlags.HidePrefix;
+        TextRenderer.DrawText(g, Text, Font, ClientRectangle, Enabled ? ForeColor : SystemColors.GrayText, flags);
+    }
+}
+public sealed class OfficeChatRecipient : CheckBox {
+    public Color AccentColor { get; set; }
+    public Color MutedColor { get; set; }
+    public Color DisabledFill { get; set; }
+    public Font DetailFont { get; set; }
+    private bool hovered;
+    public OfficeChatRecipient() { DoubleBuffered = true; Appearance = Appearance.Button; }
+    protected override void OnMouseEnter(EventArgs e) { hovered = true; base.OnMouseEnter(e); Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { hovered = false; base.OnMouseLeave(e); Invalidate(); }
+    protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+    protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+    protected override void OnPaint(PaintEventArgs e) {
+        if (SystemInformation.HighContrast || Width < 12 || Height < 12) { base.OnPaint(e); return; }
+        var g = e.Graphics;
+        float scale = g.DpiX / 96f;
+        g.Clear(Parent == null ? SystemColors.Control : Parent.BackColor);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        var bounds = new RectangleF(2*scale, 2*scale, Width-4*scale, Height-4*scale);
+        float d = Math.Min(20*scale, Math.Min(bounds.Width, bounds.Height));
+        using (var outline = new GraphicsPath()) {
+            outline.AddArc(bounds.Left,bounds.Top,d,d,180,90);
+            outline.AddArc(bounds.Right-d,bounds.Top,d,d,270,90);
+            outline.AddArc(bounds.Right-d,bounds.Bottom-d,d,d,0,90);
+            outline.AddArc(bounds.Left,bounds.Bottom-d,d,d,90,90);
+            outline.CloseFigure();
+            Color fill = !Enabled ? DisabledFill : Checked ? FlatAppearance.CheckedBackColor : BackColor;
+            using (var brush = new SolidBrush(fill)) g.FillPath(brush,outline);
+            if (Enabled && (hovered || Focused)) {
+                using (var layer = new SolidBrush(Color.FromArgb(Focused ? 25 : 18, AccentColor)))
+                    g.FillPath(layer,outline);
+            }
+            using (var pen = new Pen(Enabled && (Checked || Focused) ? AccentColor : FlatAppearance.BorderColor,
+                                     (Focused ? 3 : Checked ? 2 : 1)*scale)) g.DrawPath(pen,outline);
+        }
+        string[] lines = Text.Split(new[] { Environment.NewLine },2,StringSplitOptions.None);
+        Font detail = DetailFont ?? Font;
+        int detailHeight = lines.Length == 2 ? detail.Height + (int)(2*scale) : 0;
+        int top = (Height-Font.Height-detailHeight)/2;
+        var flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+        int mark = Checked ? (int)(19*scale) : 0;
+        int titleWidth = TextRenderer.MeasureText(g,lines[0],Font,Size.Empty,flags).Width;
+        int left = Math.Max((int)(4*scale),(Width-titleWidth-mark)/2);
+        if (Checked) {
+            float y = top + Font.Height/2f;
+            using (var pen = new Pen(AccentColor,2*scale)) {
+                pen.StartCap = pen.EndCap = LineCap.Round;
+                g.DrawLines(pen,new[] {new PointF(left,y),new PointF(left+4*scale,y+4*scale),
+                                       new PointF(left+11*scale,y-4*scale)});
+            }
+        }
+        Color ink = !Enabled ? MutedColor : Checked ? AccentColor : ForeColor;
+        TextRenderer.DrawText(g,lines[0],Font,new Rectangle(left+mark,top,titleWidth,Font.Height),ink,flags);
+        if (lines.Length == 2)
+            TextRenderer.DrawText(g,lines[1],detail,new Rectangle(2,top+Font.Height,Width-4,detailHeight),
+                                  MutedColor,flags);
+    }
+}
+// Let Windows run the move/size loop and system commands for the client title strip.
+public sealed class OfficeChatCaption : Label {
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x84) { m.Result = (IntPtr)(-1); return; } // HTTRANSPARENT
+        base.WndProc(ref m);
+    }
+}
+
+public class OfficeChatWindow : Form {
+    public Control CaptionStrip { get; set; }
+    public Control MaximizeAction { get; set; }
+    public bool MovingOrSizing { get; private set; }
+    protected override CreateParams CreateParams {
+        get { var cp = base.CreateParams; cp.Style &= ~0x00C00000; return cp; } // WS_CAPTION
+    }
+    protected override void OnResizeBegin(EventArgs e) { MovingOrSizing = true; base.OnResizeBegin(e); }
+    protected override void OnResizeEnd(EventArgs e) { MovingOrSizing = false; base.OnResizeEnd(e); }
+    protected override void OnSizeChanged(EventArgs e) {
+        base.OnSizeChanged(e);
+        if (WindowState != FormWindowState.Normal || Width < 32 || Height < 32) { Region = null; return; }
+        int d = Math.Min(Math.Min(Width, Height), Math.Max(16, Font.Height * 3 / 2));
+        using (var path = new GraphicsPath()) {
+            path.AddArc(0, 0, d, d, 180, 90);
+            path.AddArc(Width-d, 0, d, d, 270, 90);
+            path.AddArc(Width-d, Height-d, d, d, 0, 90);
+            path.AddArc(0, Height-d, d, d, 90, 90);
+            path.CloseFigure();
+            Region = new Region(path);
+        }
+    }
+    protected override void WndProc(ref Message m) {
+        // Keep the native sizing style for keyboard commands and snap, but draw to the edge.
+        if (m.Msg == 0x83 && WindowState == FormWindowState.Normal) { m.Result = IntPtr.Zero; return; }
+        base.WndProc(ref m);
+        if (m.Msg == 0x84 && CaptionStrip != null) {
+            long xy = m.LParam.ToInt64();
+            var point = PointToClient(new Point((short)xy, (short)(xy >> 16)));
+            if (WindowState == FormWindowState.Normal && FormBorderStyle == FormBorderStyle.Sizable) {
+                int edge = Math.Max(5, Font.Height / 3);
+                bool left = point.X < edge, right = point.X >= ClientSize.Width - edge;
+                bool top = point.Y < edge, bottom = point.Y >= ClientSize.Height - edge;
+                int hit = top ? (left ? 13 : right ? 14 : 12) :
+                    bottom ? (left ? 16 : right ? 17 : 15) : left ? 10 : right ? 11 : 0;
+                if (hit != 0) { m.Result = (IntPtr)hit; return; }
+            }
+            if (CaptionStrip.Bounds.Contains(point)) {
+                // HTMAXBUTTON delegates the maximize target and snap flyout to the shell.
+                bool overMax = MaximizeAction != null &&
+                    MaximizeAction.Bounds.Contains(CaptionStrip.PointToClient(PointToScreen(point)));
+                m.Result = (IntPtr)(overMax ? 9 : 2);
+            }
+        }
+    }
+}
+
+public sealed class OfficeChatMaximizeButton : Button {
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x84) { m.Result = (IntPtr)(-1); return; }
+        base.WndProc(ref m);
+    }
+}
+
+public sealed class OfficeChatToast : OfficeChatWindow {
     protected override bool ShowWithoutActivation { get { return true; } }
     protected override CreateParams CreateParams {
         get { var cp = base.CreateParams; cp.ExStyle |= 0x08000080; return cp; }
@@ -17,6 +234,110 @@ public sealed class OfficeChatToast : Form {
     }
 }
 "@
+}
+
+$chatColors = @{
+    Canvas  = [Drawing.ColorTranslator]::FromHtml('#F4FAF8')
+    Surface = [Drawing.Color]::White
+    Ink     = [Drawing.ColorTranslator]::FromHtml('#191D1C')
+    Muted   = [Drawing.ColorTranslator]::FromHtml('#3F4947')
+    Accent  = [Drawing.ColorTranslator]::FromHtml('#006B60')
+    Line    = [Drawing.ColorTranslator]::FromHtml('#879491')
+    Soft    = [Drawing.ColorTranslator]::FromHtml('#CDE8E1')
+}
+if ([Windows.Forms.SystemInformation]::HighContrast) {
+    $chatColors = @{
+        Canvas = [Drawing.SystemColors]::Control; Surface = [Drawing.SystemColors]::Window
+        Ink = [Drawing.SystemColors]::WindowText; Muted = [Drawing.SystemColors]::ControlText
+        Accent = [Drawing.SystemColors]::Highlight; Line = [Drawing.SystemColors]::WindowText
+        Soft = [Drawing.SystemColors]::ControlLight
+    }
+}
+
+$script:chatFonts = @{}
+$script:chatFontFamily = 'Segoe UI'
+try {
+    $probe = [Drawing.FontFamily]::new('Roboto')
+    $script:chatFontFamily = $probe.Name
+    $probe.Dispose()
+} catch [System.ArgumentException] { }
+
+function Get-ChatFont([ValidateSet('Title','Heading','Body','Label','Caption')]$role) {
+    if (-not $script:chatFonts.ContainsKey($role)) {
+        $size = @{Title=18;Heading=13;Body=10.5;Label=10;Caption=9}[$role]
+        $style = if ($role -in 'Heading','Label') { [Drawing.FontStyle]::Bold } else { [Drawing.FontStyle]::Regular }
+        $script:chatFonts[$role] = [Drawing.Font]::new($script:chatFontFamily,$size,$style)
+    }
+    $script:chatFonts[$role]
+}
+
+function New-ChatMenu {
+    $menuStrip = [Windows.Forms.ContextMenuStrip]::new()
+    $menuStrip.Font = Get-ChatFont 'Body'
+    $menuStrip.ShowImageMargin = $false
+    if (-not [Windows.Forms.SystemInformation]::HighContrast) {
+        $menuStrip.Renderer = [OfficeChatMenuRenderer]::new($chatColors.Soft,$chatColors.Line)
+        $menuStrip.ForeColor = $chatColors.Ink
+        $menuStrip.BackColor = $chatColors.Surface
+        $menuStrip.Padding = [Windows.Forms.Padding]::new(4)
+    }
+    $menuStrip.Add_ItemAdded({ param($sender,$e)
+        if ($e.Item -is [Windows.Forms.ToolStripMenuItem]) {
+            $e.Item.Padding = [Windows.Forms.Padding]::new(10,5,10,5)
+        }
+    })
+    return ,$menuStrip
+}
+
+function Show-ChatNotice([string]$message,[Windows.Forms.Form]$owner) {
+    $notice = [OfficeChatWindow]::new()
+    try {
+        $notice.Text = 'Офісний чат'
+        $notice.AccessibleName = $notice.Text
+        $notice.FormBorderStyle = 'FixedDialog'
+        $notice.MaximizeBox = $notice.MinimizeBox = $false
+        $notice.StartPosition = if ($owner -and $owner.Visible) { 'CenterParent' } else { 'CenterScreen' }
+        $notice.AutoScaleMode = 'Dpi'
+        $notice.Font = Get-ChatFont Body
+        $notice.ForeColor = $chatColors.Ink
+        $notice.BackColor = $chatColors.Canvas
+        $notice.Padding = 16
+        $notice.ClientSize = [Drawing.Size]::new(400,175)
+        $bodyLabel = New-ChatLabel $message
+        $notice.Controls.Add($bodyLabel)
+        $actions = [Windows.Forms.FlowLayoutPanel]::new()
+        $actions.Dock = 'Bottom'
+        $actions.Height = 41
+        $actions.FlowDirection = 'RightToLeft'
+        $ok = [OfficeChatButton]::new()
+        Set-ChatButtonStyle $ok -Primary
+        $ok.Text = 'Гаразд'
+        $ok.Size = [Drawing.Size]::new(96,34)
+        $ok.DialogResult = 'OK'
+        $actions.Controls.Add($ok)
+        $notice.Controls.Add($actions)
+        Add-ChatWindowCaption $notice
+        $notice.AcceptButton = $notice.CancelButton = $ok
+        if ($owner -and $owner.Visible) { [void]$notice.ShowDialog($owner) } else { [void]$notice.ShowDialog() }
+    } finally { $notice.Dispose() }
+}
+
+function Set-ChatButtonStyle([Windows.Forms.ButtonBase]$button,[switch]$Primary) {
+    $button.Font = Get-ChatFont 'Label'
+    if ([Windows.Forms.SystemInformation]::HighContrast) { $button.FlatStyle = 'System'; return }
+    $button.FlatStyle = 'Flat'
+    $button.UseVisualStyleBackColor = $false
+    $button.FlatAppearance.BorderSize = 1
+    if ($Primary) {
+        $button.BackColor = $chatColors.Accent
+        $button.ForeColor = $chatColors.Surface
+        $button.FlatAppearance.BorderColor = $chatColors.Accent
+    } else {
+        $button.BackColor = $chatColors.Surface
+        $button.ForeColor = $chatColors.Ink
+        $button.FlatAppearance.BorderColor = $chatColors.Line
+        $button.FlatAppearance.MouseOverBackColor = $chatColors.Soft
+    }
 }
 
 # Columns 2 and 5 are aisles. Empty desks occupy the upper left pair.
@@ -47,6 +368,7 @@ function Update-Send {
     $counter.Text = "$bytes / 512 Б"
     $valid = $bytes -le 512 -and $body -notmatch '[\x00-\x09\x0b-\x1f\x7f]'
     $write.Enabled = $selected.Count -gt 0
+    $writeAll.Enabled = @($buttons.Values | Where-Object Enabled).Count -gt 0
     $send.Enabled = $selected.Count -gt 0 -and $valid -and -not [string]::IsNullOrWhiteSpace($body)
 }
 
@@ -216,33 +538,108 @@ function New-FingerprintField($readOnly,$label) {
     $field.Dock = 'Fill'
     $field.ReadOnly = $readOnly
     $field.AccessibleName = $label
-    $field.Font = New-Object Drawing.Font('Consolas',10)
+    $field.Font = Get-ChatFont Body
+    $field.BackColor = $chatColors.Surface
+    $field.ForeColor = $chatColors.Ink
+    $field.BorderStyle = 'FixedSingle'
+    $field.HideSelection = $false
     return $field
 }
 
+function Add-ChatWindowCaption([OfficeChatWindow]$window,[switch]$TitleInContent) {
+    $strip = [OfficeChatCaption]::new()
+    $strip.Name = 'WindowCaption'
+    $strip.AccessibleName = $window.Text
+    if (-not $TitleInContent) { $strip.Text = $window.Text }
+    $strip.UseMnemonic = $false
+    $strip.Font = Get-ChatFont 'Label'
+    $strip.ForeColor = $chatColors.Muted
+    $strip.TextAlign = 'MiddleLeft'
+    $strip.AccessibleRole = 'TitleBar'
+    $strip.Dock = 'Top'
+    $strip.Height = [Math]::Max(36,$strip.Font.Height + 16)
+    $strip.TabIndex = 100
+    $window.CaptionStrip = $strip
+    $window.Controls.Add($strip)
+    $strip.SendToBack()
+    $actions = @('Close')
+    if ($window.ControlBox -and $window.MaximizeBox) { $actions += 'Maximize' }
+    if ($window.ControlBox -and $window.MinimizeBox) { $actions += 'Minimize' }
+    foreach ($action in $actions) {
+        $button = if ($action -eq 'Maximize') { [OfficeChatMaximizeButton]::new() } else { [Windows.Forms.Button]::new() }
+        $button.Name = "Window$action"
+        $button.Dock = 'Right'
+        $button.Width = 40
+        $button.Font = Get-ChatFont 'Heading'
+        $button.FlatStyle = 'Flat'
+        $button.FlatAppearance.BorderSize = 0
+        $button.FlatAppearance.MouseOverBackColor = $chatColors.Soft
+        $button.ForeColor = $chatColors.Ink
+        $button.TabStop = $false
+        switch ($action) {
+            Close {
+                $button.Text = '×'
+                $button.AccessibleName = 'Закрити'
+                $button.Add_Click({ param($b,$e) $b.FindForm().Close() })
+            }
+            Maximize {
+                $window.MaximizeAction = $button
+                $button.Text = '□'
+                $button.AccessibleName = 'Розгорнути'
+                $button.Add_Click({ param($b,$e)
+                    $w = $b.FindForm()
+                    $w.WindowState = if ($w.WindowState -eq 'Maximized') { 'Normal' } else { 'Maximized' }
+                })
+                $window.Add_SizeChanged({ param($w,$e)
+                    $max = $w.CaptionStrip.Controls['WindowMaximize']
+                    if ($max) {
+                        $max.Text = if ($w.WindowState -eq 'Maximized') { '❐' } else { '□' }
+                        $max.AccessibleName = if ($w.WindowState -eq 'Maximized') { 'Відновити' } else { 'Розгорнути' }
+                    }
+                })
+            }
+            Minimize {
+                $button.Text = '−'
+                $button.AccessibleName = 'Згорнути'
+                $button.Add_Click({ param($b,$e) $b.FindForm().WindowState = 'Minimized' })
+            }
+        }
+        $strip.Controls.Add($button)
+        $button.BringToFront()
+    }
+}
+
 function Show-PeerTrust {
-    if ($trustWindow -and -not $trustWindow.IsDisposed) { $trustWindow.Activate(); return }
-    $script:trustWindow = New-Object Windows.Forms.Form
+    if ($trustWindow -and -not $trustWindow.IsDisposed) {
+        if ($trustWindow.WindowState -eq 'Minimized') { $trustWindow.WindowState = 'Normal' }
+        $trustWindow.Activate()
+        return
+    }
+    $script:trustWindow = New-Object OfficeChatWindow
     $trustWindow.Text = "Комп’ютери мережі"
-    $trustWindow.Font = $form.Font
+    $trustWindow.Font = Get-ChatFont Body
+    $trustWindow.BackColor = $chatColors.Canvas
+    $trustWindow.ForeColor = $chatColors.Ink
     $trustWindow.AutoScaleMode = 'Dpi'
-    $trustWindow.ClientSize = New-Object Drawing.Size(660,364)
+    $trustWindow.ClientSize = New-Object Drawing.Size(700,448)
     $trustWindow.FormBorderStyle = 'FixedDialog'
     $trustWindow.MaximizeBox = $false
     $trustWindow.StartPosition = 'CenterScreen'
     $trustWindow.Padding = 16
     $layout = New-ChatGrid
-    foreach ($height in 36,34,28,38,28,40,36,40,42) {
+    foreach ($height in 44,40,32,44,40,52,38,42,44) {
         [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute',$height))
     }
     $trustWindow.Controls.Add($layout)
     $script:ownLabel = New-ChatLabel ''
+    $ownLabel.Font = Get-ChatFont Heading
     $identityRow = New-ChatGrid
     [void]$identityRow.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent',100))
     [void]$identityRow.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Absolute',240))
     $identityRow.Controls.Add($ownLabel,0,0)
-    $script:copyIdentity = New-Object Windows.Forms.Button
+    $script:copyIdentity = New-Object OfficeChatButton
     $copyIdentity.Dock = 'Fill'
+    Set-ChatButtonStyle $copyIdentity
     $copyIdentity.Text = 'Скопіювати ID та відбиток'
     $copyIdentity.Add_Click({
         try {
@@ -254,16 +651,24 @@ function Show-PeerTrust {
     $layout.Controls.Add($identityRow,0,0)
     $script:ownFingerprint = New-FingerprintField $true 'Відбиток цього ПК'
     $layout.Controls.Add($ownFingerprint,0,1)
-    $layout.Controls.Add((New-ChatLabel 'Інший ПК'),0,2)
+    $peerHeading = New-ChatLabel 'Інший ПК'
+    $peerHeading.Font = Get-ChatFont Heading
+    $layout.Controls.Add($peerHeading,0,2)
     $script:peerList = New-Object Windows.Forms.ComboBox
     $peerList.AccessibleName = 'Інший ПК'
     $peerList.DropDownStyle = 'DropDownList'
     $peerList.DisplayMember = 'Label'
+    $peerList.Font = Get-ChatFont Body
+    $peerList.BackColor = $chatColors.Surface
+    $peerList.ForeColor = $chatColors.Ink
     $peerList.Dock = 'Fill'
     $layout.Controls.Add($peerList,0,3)
     $layout.Controls.Add((New-ChatLabel 'Виберіть один одного на обох ПК. Звірте цей код особисто або телефоном.'),0,4)
     $script:pairCode = New-ChatLabel ''
-    $pairCode.Font = New-Object Drawing.Font('Consolas',18,[Drawing.FontStyle]::Bold)
+    $pairCode.Font = Get-ChatFont Title
+    $pairCode.BackColor = $chatColors.Soft
+    $pairCode.ForeColor = $chatColors.Ink
+    $pairCode.Padding = [Windows.Forms.Padding]::new(12,0,12,0)
     $pairCode.AccessibleName = 'Спільний код перевірки'
     $layout.Controls.Add($pairCode,0,5)
     $script:codesMatch = New-Object Windows.Forms.CheckBox
@@ -271,14 +676,18 @@ function Show-PeerTrust {
     $codesMatch.Text = 'Я звірив усі три групи коду з власником іншого ПК'
     $layout.Controls.Add($codesMatch,0,6)
     $script:trustStatus = New-ChatLabel ''
+    $trustStatus.Font = Get-ChatFont Caption
+    $trustStatus.ForeColor = $chatColors.Muted
+    $trustStatus.AccessibleRole = 'StatusBar'
     $layout.Controls.Add($trustStatus,0,7)
     $actions = New-Object Windows.Forms.FlowLayoutPanel
     $actions.Dock = 'Fill'
     $actions.FlowDirection = 'RightToLeft'
     $layout.Controls.Add($actions,0,8)
-    $script:approvePeer = New-Object Windows.Forms.Button
+    $script:approvePeer = New-Object OfficeChatButton
     $approvePeer.Text = 'Підтвердити ПК'
-    $approvePeer.Size = New-Object Drawing.Size(150,30)
+    Set-ChatButtonStyle $approvePeer -Primary
+    $approvePeer.Size = New-Object Drawing.Size(156,36)
     $approvePeer.Add_Click({
         $peer = $peerList.SelectedItem.Identity
         try {
@@ -293,9 +702,10 @@ function Show-PeerTrust {
         }
     })
     $actions.Controls.Add($approvePeer)
-    $refresh = New-Object Windows.Forms.Button
+    $refresh = New-Object OfficeChatButton
     $refresh.Text = 'Оновити список'
-    $refresh.Size = New-Object Drawing.Size(150,30)
+    Set-ChatButtonStyle $refresh
+    $refresh.Size = New-Object Drawing.Size(156,36)
     $refresh.Add_Click({ Refresh-PeerTrust })
     $actions.Controls.Add($refresh)
     $peerList.Add_SelectedIndexChanged({ if (-not $refreshingPeerList) { $codesMatch.Checked = $false; Update-PeerVerification } })
@@ -306,7 +716,10 @@ function Show-PeerTrust {
     $timerForDialog.Add_Tick({ Refresh-PeerTrust -Automatic })
     $trustWindow.Tag = $timerForDialog
     $trustWindow.Add_Disposed({ param($window,$eventArgs) $window.Tag.Dispose() })
+    Add-ChatWindowCaption $trustWindow
+    $trustWindow.Height += $trustWindow.CaptionStrip.Height
     $trustWindow.Show()
+    [void]$peerList.Focus()
     $timerForDialog.Start()
 }
 
@@ -350,6 +763,7 @@ function Update-Seats {
         $button.Tag = $id
         $button.Enabled = $enabled
         $button.Text = $seat.Name + [Environment]::NewLine + $state
+        $button.AccessibleName = $seat.Name + ', ' + $state
     }
     $boardRows = @($snapshot.agents | Where-Object { $_.id -ceq 'board' })
     $board.Enabled = $snapshot.self_id -and $boardRows.Count -eq 1 -and $boardRows[0].online -is [bool] -and $boardRows[0].online
@@ -492,77 +906,126 @@ function Set-ComposerMode([bool]$expanded) {
     $form.SuspendLayout()
     try {
         $caption.Visible = $expanded
+        $draft.Parent.Visible = $expanded
         $draft.Visible = $expanded
+        $emojiButton.Visible = $expanded
         $send.Visible = $expanded
         $write.Visible = -not $expanded
-        $main.RowStyles[3].Height = if ($expanded) { 36 } else { 0 }
+        $scale = $form.CurrentAutoScaleDimensions.Width / 96.0
+        $main.RowStyles[3].Height = if ($expanded) { 40 * $scale } else { 0 }
         $area = if ($form.Visible) { [Windows.Forms.Screen]::FromControl($form).WorkingArea }
                 else { [Windows.Forms.Screen]::FromPoint([Windows.Forms.Cursor]::Position).WorkingArea }
-        $height = if ($expanded) { 452 } else { 266 }
+        $height = if ($expanded) { 508 } else { 336 }
         $showResults = $expanded -and $null -ne $lastDelivery
         $deliveryText.Visible = $showResults
-        $main.RowStyles[6].Height = if ($showResults) { 74 } else { 0 }
+        $main.RowStyles[6].Height = if ($showResults) { 74 * $scale } else { 0 }
         if ($showResults) { $height += 74 }
-        $form.ClientSize = New-Object Drawing.Size(740,$height)
-        Place-ChatWindow $form $area
+        $form.ClientSize = [Drawing.Size]::new([int](768 * $scale),[int]($height * $scale) + $form.CaptionStrip.Height)
     } finally { $form.ResumeLayout($true) }
+    Place-ChatWindow $form $area
     if ($expanded) { [void]$draft.Focus() }
 }
 
 function Open-ChatWindow {
+    if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
     Update-Seats
-    Set-ComposerMode $false
+    if (-not $form.Visible) {
+        Place-ChatWindow $form ([Windows.Forms.Screen]::FromPoint([Windows.Forms.Cursor]::Position).WorkingArea)
+    }
     $form.Show()
+    Set-ComposerMode $false
     $form.Activate()
 }
 
 function New-ChatWindow {
-    $script:form = New-Object Windows.Forms.Form
+    $script:form = New-Object OfficeChatWindow
     $form.Text = 'Офісний чат'
     $form.Font = New-Object Drawing.Font('Segoe UI',10)
     $form.AutoScaleMode = 'Dpi'
-    $form.ClientSize = New-Object Drawing.Size(740,452)
+    $form.AutoScaleDimensions = [Drawing.SizeF]::new(96,96)
+    $form.BackColor = $chatColors.Canvas
+    $form.ForeColor = $chatColors.Ink
+    $form.ClientSize = New-Object Drawing.Size(768,478)
     $form.FormBorderStyle = 'FixedSingle'
     $form.MaximizeBox = $false
     $form.StartPosition = 'Manual'
-    $form.Padding = 16
+    $form.Padding = [Windows.Forms.Padding]::new(18,14,18,14)
     $script:main = New-ChatGrid
     $form.Controls.Add($main)
-    foreach ($height in 32,28,132,36,-1,42,0) {
+    foreach ($height in 54,44,156,40,-1,52,0) {
         if ($height -eq -1) { [void]$main.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent',100))) }
         else { [void]$main.RowStyles.Add((New-Object Windows.Forms.RowStyle('Absolute',$height))) }
     }
-    $script:board = New-Object Windows.Forms.CheckBox
-    $board.Appearance = 'Button'
+    $script:board = New-Object OfficeChatRecipient
     $board.Tag = 'board'
     $board.Text = 'Табло'
+    $styleRecipient = {
+        param($control)
+        Set-ChatButtonStyle $control
+        $control.Font = Get-ChatFont Label
+        $control.DetailFont = Get-ChatFont Caption
+        $control.AccentColor = $chatColors.Accent
+        $control.MutedColor = $chatColors.Muted
+        $control.DisabledFill = $chatColors.Canvas
+        $control.FlatAppearance.CheckedBackColor = $chatColors.Soft
+    }
+    & $styleRecipient $board
     $board.Add_CheckedChanged({ Update-Send })
     $board.Dock = 'None'
     $board.Anchor = 'None'
-    $board.Size = New-Object Drawing.Size(176,30)
+    $board.Size = New-Object Drawing.Size(176,38)
     $board.TextAlign = 'MiddleCenter'
-    $main.Controls.Add($board,0,0)
+    $header = New-ChatGrid
+    $header.ColumnCount = 3
+    foreach ($width in 35,30,35) {
+        [void]$header.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent',$width))
+    }
+    $title = New-ChatLabel $form.Text
+    $title.Font = Get-ChatFont Title
+    $header.Controls.Add($title,0,0)
+    $header.Controls.Add($board,1,0)
+    $main.Controls.Add($header,0,0)
     $script:presence = New-ChatLabel ''
+    $presence.Font = Get-ChatFont Heading
     $presenceRow = New-ChatGrid
     [void]$presenceRow.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent',100))
-    [void]$presenceRow.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Absolute',174))
+    [void]$presenceRow.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('AutoSize'))
+    [void]$presenceRow.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('AutoSize'))
     [void]$presenceRow.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Absolute',174))
     $presenceRow.Controls.Add($presence,0,0)
+    $journalLink = [Windows.Forms.LinkLabel]::new()
+    $journalLink.Name = 'JournalLink'
+    $journalLink.Text = 'Журнал повідомлень'
+    $journalLink.AutoSize = $true
+    $journalLink.Anchor = 'Right'
+    $journalLink.Add_LinkClicked({ Show-History })
+    $presenceRow.Controls.Add($journalLink,1,0)
     $script:deliveryLink = New-Object Windows.Forms.LinkLabel
     $deliveryLink.Text = 'Результати надсилання'
     $deliveryLink.TextAlign = 'MiddleRight'
-    $deliveryLink.Dock = 'Fill'
+    $deliveryLink.AutoSize = $true
+    $deliveryLink.Anchor = 'Right'
     $deliveryLink.Add_LinkClicked({ Show-DeliveryResults })
     $deliveryLink.Visible = $false
-    $presenceRow.Controls.Add($deliveryLink,1,0)
+    $presenceRow.Controls.Add($deliveryLink,2,0)
     $verifyLink = New-Object Windows.Forms.LinkLabel
     $verifyLink.Text = "Комп’ютери мережі"
     $verifyLink.Dock = 'Fill'
     $verifyLink.TextAlign = 'MiddleRight'
     $verifyLink.Add_LinkClicked({ Show-PeerTrust })
-    $presenceRow.Controls.Add($verifyLink,2,0)
+    $presenceRow.Controls.Add($verifyLink,3,0)
+    foreach ($link in $journalLink,$deliveryLink,$verifyLink) {
+        $link.Font = Get-ChatFont Label
+        $link.LinkBehavior = 'HoverUnderline'
+        $link.Padding = [Windows.Forms.Padding]::new(4)
+        $link.LinkColor = $chatColors.Accent
+        $link.ActiveLinkColor = $chatColors.Ink
+        $link.VisitedLinkColor = $chatColors.Accent
+    }
     $main.Controls.Add($presenceRow,0,1)
     $script:grid = New-ChatGrid
+    $grid.BackColor = $chatColors.Surface
+    $grid.Padding = [Windows.Forms.Padding]::new(8)
     $main.Controls.Add($grid,0,2)
     foreach ($width in 20,20,0,20,20,0,20) {
         if ($width) { [void]$grid.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent',$width))) }
@@ -571,7 +1034,7 @@ function New-ChatWindow {
     foreach ($row in 0,1) { [void]$grid.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent',50))) }
     foreach ($col in 0,1) {
         $empty = New-Object Windows.Forms.Panel
-        $empty.BorderStyle = 'FixedSingle'
+        $empty.BackColor = $chatColors.Canvas
         $empty.Dock = 'Fill'
         $empty.AccessibleName = 'Вільне місце'
         $grid.Controls.Add($empty,$col,0)
@@ -579,8 +1042,8 @@ function New-ChatWindow {
     $script:seatFingerprints = @{}
     $script:buttons = @{board=$board}
     foreach ($seat in $seats) {
-        $button = New-Object Windows.Forms.CheckBox
-        $button.Appearance = 'Button'
+        $button = New-Object OfficeChatRecipient
+        & $styleRecipient $button
         $button.Dock = 'Fill'
         $button.TextAlign = 'MiddleCenter'
         $button.Add_CheckedChanged({ Update-Send })
@@ -591,13 +1054,21 @@ function New-ChatWindow {
     $script:caption = New-ChatGrid
     [void]$caption.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent',100)))
     [void]$caption.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Absolute',112)))
-    $caption.Controls.Add((New-ChatLabel 'Повідомлення'),0,0)
+    $draftLabel = New-ChatLabel 'Повідомлення'
+    $draftLabel.Font = $presence.Font
+    $caption.Controls.Add($draftLabel,0,0)
     $script:counter = New-ChatLabel ''
     $counter.TextAlign = 'MiddleRight'
+    $counter.ForeColor = $chatColors.Muted
+    $counter.Font = Get-ChatFont Caption
     $caption.Controls.Add($counter,1,0)
     $main.Controls.Add($caption,0,3)
     $script:draft = New-Object Windows.Forms.TextBox
     $draft.Multiline = $true
+    $draft.Font = Get-ChatFont Body
+    $draft.BorderStyle = 'None'
+    $draft.BackColor = $chatColors.Surface
+    $draft.ForeColor = $chatColors.Ink
     $draft.AcceptsReturn = $true
     $draft.ScrollBars = 'Vertical'
     $draft.Dock = 'Fill'
@@ -610,56 +1081,126 @@ function New-ChatWindow {
             if ($send.Enabled) { Submit-Draft }
         }
     })
-    $main.Controls.Add($draft,0,4)
+    $editor = [Windows.Forms.Panel]::new()
+    $editor.Dock = 'Fill'
+    $editor.Padding = [Windows.Forms.Padding]::new(12,10,12,8)
+    $editor.BackColor = $chatColors.Surface
+    $editor.Controls.Add($draft)
+    $fieldLine = [Windows.Forms.Panel]::new()
+    $fieldLine.BackColor = $chatColors.Line
+    $fieldLine.Height = 1
+    $fieldLine.Dock = 'Bottom'
+    $editor.Controls.Add($fieldLine)
+    $draft.Add_GotFocus({
+        $line = $draft.Parent.Controls['FieldIndicator']
+        $line.BackColor = $chatColors.Accent
+        $line.Height = [int](2 * $form.CurrentAutoScaleDimensions.Width / 96)
+    })
+    $draft.Add_LostFocus({
+        $line = $draft.Parent.Controls['FieldIndicator']
+        $line.BackColor = $chatColors.Line
+        $line.Height = [int]($form.CurrentAutoScaleDimensions.Width / 96)
+    })
+    $fieldLine.Name = 'FieldIndicator'
+    $main.Controls.Add($editor,0,4)
     $footer = New-ChatGrid
     [void]$footer.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent',100)))
     [void]$footer.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent',100)))
+    [void]$footer.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Absolute',84)))
+    [void]$footer.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Absolute',212)))
     [void]$footer.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Absolute',140)))
     $main.Controls.Add($footer,0,5)
     $script:status = New-ChatLabel ''
+    $status.ForeColor = $chatColors.Muted
+    $status.Font = Get-ChatFont Caption
     $footer.Controls.Add($status,0,0)
-    $script:send = New-Object Windows.Forms.Button
+    $script:emojiButton = New-Object OfficeChatButton
+    $emojiButton.Text = 'Емодзі'
+    Set-ChatButtonStyle $emojiButton
+    $emojiButton.Dock = 'Fill'
+    $emojiMenu = New-ChatMenu
+    foreach ($choice in @(
+        @('🙂','Усмішка'), @('👍','Подобається'), @('✅','Готово'),
+        @('👋','Привіт'), @('❤️','Серце'), @('🎉','Святкування')
+    )) {
+        $item = $emojiMenu.Items.Add(($choice -join '  '))
+        $item.Tag = $choice[0]
+        $item.Add_Click({
+            param($source,$eventArgs)
+            $draft.SelectedText = $source.Tag
+            [void]$draft.Focus()
+        })
+    }
+    $emojiButton.ContextMenuStrip = $emojiMenu
+    $emojiButton.Add_Click({
+        $emojiButton.ContextMenuStrip.Show($emojiButton,[Drawing.Point]::Empty,[Windows.Forms.ToolStripDropDownDirection]::AboveRight)
+    })
+    $emojiButton.Add_Disposed({ param($source,$eventArgs) if ($source.Tag) { $source.Tag.Dispose() } })
+    $emojiButton.Tag = $emojiMenu
+    $footer.Controls.Add($emojiButton,1,0)
+    $script:writeAll = New-Object OfficeChatButton
+    $writeAll.Text = 'Написати всім і на табло'
+    Set-ChatButtonStyle $writeAll
+    $writeAll.Dock = 'Fill'
+    $writeAll.Add_Click({
+        Update-Seats
+        foreach ($button in $buttons.Values) { $button.Checked = $button.Enabled }
+        if ($write.Enabled) { Set-ComposerMode $true }
+    })
+    $footer.Controls.Add($writeAll,2,0)
+    $script:send = New-Object OfficeChatButton
     $send.Text = 'Надіслати'
+    Set-ChatButtonStyle $send -Primary
     $send.Dock = 'Fill'
     $send.Add_Click({ Submit-Draft })
     $actions = New-Object Windows.Forms.Panel
     $actions.Dock = 'Fill'
-    $actions.Margin = 0
-    $footer.Controls.Add($actions,1,0)
+    $actions.Margin = $writeAll.Margin
+    $footer.Controls.Add($actions,3,0)
     $actions.Controls.Add($send)
-    $script:write = New-Object Windows.Forms.Button
+    $script:write = New-Object OfficeChatButton
     $write.Text = 'Написати'
+    Set-ChatButtonStyle $write -Primary
     $write.Dock = 'Fill'
     $write.Add_Click({ Set-ComposerMode $true })
     $actions.Controls.Add($write)
     $script:deliveryText = New-Object Windows.Forms.TextBox
+    $deliveryText.Font = Get-ChatFont Body
     $deliveryText.AccessibleName = 'Результати за отримувачами'
     $deliveryText.Multiline = $true
     $deliveryText.ReadOnly = $true
+    $deliveryText.BackColor = $chatColors.Soft
+    $deliveryText.ForeColor = $chatColors.Ink
+    $deliveryText.BorderStyle = 'FixedSingle'
     $deliveryText.ScrollBars = 'Vertical'
     $deliveryText.Dock = 'Fill'
     $main.Controls.Add($deliveryText,0,6)
     $form.Add_FormClosing({ param($src,$e)
         if ($e.CloseReason -eq 'UserClosing') { $e.Cancel = $true; $src.Hide() }
     })
+    Add-ChatWindowCaption $form -TitleInContent
     Set-ComposerMode $false
     Update-Seats
 }
 
 function Show-Incoming($message) {
     $toast = New-Object OfficeChatToast
-    $toast.Font = $form.Font
+    $toast.Font = Get-ChatFont Body
+    $toast.Text = 'Офісний чат'
+    $toast.BackColor = $chatColors.Soft
+    $toast.ForeColor = $chatColors.Ink
+    $toast.AccessibleName = 'Вхідне повідомлення'
     $toast.FormBorderStyle = 'FixedSingle'
     $toast.ControlBox = $false
     $toast.ShowInTaskbar = $false
     $toast.TopMost = $true
     $toast.StartPosition = 'Manual'
     $area = [Windows.Forms.Screen]::FromPoint([Windows.Forms.Cursor]::Position).WorkingArea
-    $toast.Size = New-Object Drawing.Size(360,152)
-    $toast.Location = New-Object Drawing.Point(($area.Right-$toast.Width-12),($area.Bottom-$toast.Height-12))
-    $toast.Padding = 12
+    $toast.Size = New-Object Drawing.Size(384,160)
+    $toast.Padding = [Windows.Forms.Padding]::new(16,12,16,12)
     $body = New-Object Windows.Forms.TextBox
     $body.Name = 'MessageBody'
+    $body.AccessibleName = 'Текст повідомлення'
     $body.Dock = 'Fill'
     $body.Multiline = $true
     $body.ReadOnly = $true
@@ -671,18 +1212,45 @@ function Show-Incoming($message) {
     $body.Text = [regex]::Replace([string]$message.text, '\r\n|\r|\n', [Environment]::NewLine)
     $body.Add_MouseUp({ $script:hideAt = [datetime]::UtcNow.AddSeconds(8) })
     $heading = New-ChatLabel ([string]$message.sender_name)
-    $heading.Dock = 'Top'
-    $heading.Height = 28
+    $heading.ForeColor = $chatColors.Ink
+    $heading.Font = Get-ChatFont Heading
+    $heading.AutoEllipsis = $true
+    $header = [Windows.Forms.Panel]::new()
+    $header.Dock = 'Top'
+    $header.Height = 44
+    $header.Padding = [Windows.Forms.Padding]::new(0,0,0,8)
+    $copy = [OfficeChatButton]::new()
+    $copy.Name = 'CopyMessage'
+    $copy.Text = 'Копіювати'
+    $copy.Dock = 'Right'
+    $copy.Width = 100
+    Set-ChatButtonStyle $copy
+    $copy.Enabled = $body.TextLength -gt 0
+    $copy.Add_Click({
+        param($button,$eventArgs)
+        $source = $button.FindForm().Controls['MessageBody']
+        $text = if ($source.SelectionLength) { $source.SelectedText } else { $source.Text }
+        try { Copy-ChatText $text; $button.Text = 'Копіювати' }
+        catch { $button.Text = 'Повторити' }
+        $script:hideAt = [datetime]::UtcNow.AddSeconds(8)
+    })
+    $header.Controls.Add($heading)
+    $header.Controls.Add($copy)
     $toast.Controls.Add($body)
-    $toast.Controls.Add($heading)
+    $toast.Controls.Add($header)
+    Add-ChatWindowCaption $toast
+    $toast.Height += $toast.CaptionStrip.Height
+    Place-ChatWindow $toast $area
     $toast.Show()
+    Place-ChatWindow $toast $area
     $toast
 }
 
 function Receive-Incoming {
+    if ($script:popup -and $script:popup.IsDisposed) { $script:popup = $null }
     if ($script:popup) {
         $body = $script:popup.Controls['MessageBody']
-        if ($body.Capture -or ($body.SelectionLength -gt 0 -and $script:popup.Bounds.Contains([Windows.Forms.Cursor]::Position))) {
+        if ($script:popup.MovingOrSizing -or $body.Capture -or ($body.SelectionLength -gt 0 -and $script:popup.Bounds.Contains([Windows.Forms.Cursor]::Position))) {
             $script:hideAt = [datetime]::UtcNow.AddSeconds(8)
             return
         }
@@ -700,9 +1268,10 @@ function Receive-Incoming {
             if ([IO.File]::Exists($seen)) { continue }
             $script:popup = Show-Incoming $message
             $script:hideAt = [datetime]::UtcNow.AddSeconds(8)
+            $receivedAt = $file.LastWriteTime
             [IO.File]::Move($file.FullName,$seen)
             if ($historyWindow -and -not $historyWindow.IsDisposed) {
-                Add-HistoryMessage $message $file.LastWriteTime $true
+                Add-HistoryMessage $message $receivedAt $true
             }
             return
         } catch { if ($script:popup) { return } }
@@ -720,59 +1289,115 @@ function Add-HistoryMessage($message,[datetime]$received,[bool]$prepend) {
     if ($historyList.Items.Count -eq 1) { $row.Selected = $true }
 }
 
+function New-JournalMenuItem {
+    $item = [Windows.Forms.ToolStripMenuItem]::new('Журнал повідомлень')
+    $item.Add_Click({ Show-History })
+    $item
+}
+
 function Show-History {
     if ($historyWindow -and -not $historyWindow.IsDisposed) {
         if ($historyWindow.WindowState -eq 'Minimized') { $historyWindow.WindowState = 'Normal' }
         $historyWindow.Activate()
         return
     }
-    $script:historyWindow = [Windows.Forms.Form]::new()
-    $historyWindow.Text = 'Архів отриманих повідомлень'
-    $historyWindow.Font = $form.Font
+    $script:historyWindow = [OfficeChatWindow]::new()
+    $historyWindow.Text = 'Журнал повідомлень'
+    $historyWindow.Font = Get-ChatFont Body
     $historyWindow.ClientSize = [Drawing.Size]::new(600,420)
     $historyWindow.MinimumSize = [Drawing.Size]::new(410,300)
-    $historyWindow.Padding = 10
+    $historyWindow.Padding = 16
+    $historyWindow.BackColor = $chatColors.Canvas
+    $historyWindow.ForeColor = $chatColors.Ink
 
     $layout = [Windows.Forms.TableLayoutPanel]::new()
     $layout.Dock = 'Fill'
     $layout.ColumnCount = 1
-    $layout.RowCount = 3
+    $layout.RowCount = 4
+    [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'))
     [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent',55))
     [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent',45))
     [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'))
     $historyWindow.Controls.Add($layout)
+    $title = New-ChatLabel 'Отримані повідомлення'
+    $title.AutoSize = $true
+    $title.Font = Get-ChatFont Title
+    $title.Margin = [Windows.Forms.Padding]::new(0,0,0,12)
+    $layout.Controls.Add($title,0,0)
     $script:historyList = [Windows.Forms.ListView]::new()
     $historyList.AccessibleName = 'Отримані повідомлення'
     $historyList.View = 'Details'
+    $historyList.OwnerDraw = -not [Windows.Forms.SystemInformation]::HighContrast
+    $historyList.Add_DrawColumnHeader({ param($list,$e)
+        $brush = [Drawing.SolidBrush]::new($chatColors.Soft)
+        try { $e.Graphics.FillRectangle($brush,$e.Bounds) } finally { $brush.Dispose() }
+        $bounds = $e.Bounds
+        $bounds.Inflate(-5,0)
+        [Windows.Forms.TextRenderer]::DrawText($e.Graphics,$e.Header.Text,(Get-ChatFont Caption),$bounds,$chatColors.Ink,
+            [Windows.Forms.TextFormatFlags]'VerticalCenter,SingleLine,EndEllipsis,NoPrefix')
+    })
+    $historyList.Add_DrawItem({ param($list,$e) $e.DrawDefault = $true })
+    $historyList.Add_DrawSubItem({ param($list,$e) $e.DrawDefault = $true })
     $historyList.FullRowSelect = $true
     $historyList.MultiSelect = $false
     $historyList.HideSelection = $false
     $historyList.Dock = 'Fill'
+    $historyList.BackColor = $chatColors.Surface
+    $historyList.ForeColor = $chatColors.Ink
+    $historyList.BorderStyle = 'None'
+    $historyList.Margin = 0
+    $historyList.TabIndex = 0
     [void]$historyList.Columns.Add('Отримано',140)
     [void]$historyList.Columns.Add('Від кого',100)
     [void]$historyList.Columns.Add('Повідомлення',260)
-    $historyList.Add_Resize({ $historyList.Columns[2].Width = [Math]::Max(72,$historyList.ClientSize.Width - $historyList.Columns[0].Width - $historyList.Columns[1].Width - 20) })
-    $layout.Controls.Add($historyList,0,0)
+    $historyList.Add_Resize({ param($list,$e)
+        if ($list.Columns.Count -eq 3) {
+            $list.Columns[2].Width = [Math]::Max(72,$list.ClientSize.Width - $list.Columns[0].Width - $list.Columns[1].Width)
+        }
+    })
+    $layout.Controls.Add($historyList,0,1)
+    $preview = [Windows.Forms.Panel]::new()
+    $preview.Dock = 'Fill'
+    $preview.BackColor = $chatColors.Soft
+    $preview.Padding = [Windows.Forms.Padding]::new(16,12,16,12)
+    $preview.Margin = [Windows.Forms.Padding]::new(0,12,0,0)
+    $preview.TabIndex = 1
+    $layout.Controls.Add($preview,0,2)
+    $detailTitle = New-ChatLabel 'Текст повідомлення'
+    $detailTitle.Dock = 'Top'
+    $detailTitle.Font = Get-ChatFont Label
+    $detailTitle.Height = $detailTitle.Font.Height + 8
+    $detailTitle.TextAlign = 'TopLeft'
+    $detailTitle.ForeColor = $chatColors.Muted
     $script:historyBody = [Windows.Forms.TextBox]::new()
     $historyBody.AccessibleName = 'Текст повідомлення'
     $historyBody.Multiline = $true
     $historyBody.ReadOnly = $true
+    $historyBody.BorderStyle = 'None'
+    $historyBody.BackColor = $preview.BackColor
+    $historyBody.ForeColor = $chatColors.Ink
+    $historyBody.HideSelection = $false
     $historyBody.ScrollBars = 'Vertical'
     $historyBody.Dock = 'Fill'
     $historyBody.Text = 'Отриманих повідомлень ще немає.'
-    $layout.Controls.Add($historyBody,0,1)
-    $script:historyCopy = [Windows.Forms.Button]::new()
+    $preview.Controls.Add($historyBody)
+    $preview.Controls.Add($detailTitle)
+    $script:historyCopy = [OfficeChatButton]::new()
     $historyCopy.Text = 'Копіювати'
     $historyCopy.AutoSize = $true
+    $historyCopy.MinimumSize = [Drawing.Size]::new(112,36)
     $historyCopy.Anchor = 'Right'
+    $historyCopy.Margin = [Windows.Forms.Padding]::new(0,8,0,0)
+    $historyCopy.TabIndex = 2
+    Set-ChatButtonStyle $historyCopy -Primary
     $historyCopy.Enabled = $false
     $historyCopy.Add_Click({
         $text = if ($historyBody.SelectionLength) { $historyBody.SelectedText } else { $historyBody.Text }
         try { Copy-ChatText $text } catch {
-            [void][Windows.Forms.MessageBox]::Show($historyWindow,'Буфер обміну зайнятий. Спробуйте ще раз.')
+            Show-ChatNotice 'Буфер обміну зайнятий. Спробуйте ще раз.' $historyWindow
         }
     })
-    $layout.Controls.Add($historyCopy,0,2)
+    $layout.Controls.Add($historyCopy,0,3)
     $historyList.Add_SelectedIndexChanged({
         $historyCopy.Enabled = $historyList.SelectedItems.Count -gt 0
         if ($historyCopy.Enabled) { $historyBody.Text = $historyList.SelectedItems[0].Tag -replace '\r?\n', [Environment]::NewLine }
@@ -784,6 +1409,8 @@ function Show-History {
         $script:historyBody = $null
         $script:historyCopy = $null
     })
+    Add-ChatWindowCaption $historyWindow
+    $historyWindow.Height += $historyWindow.CaptionStrip.Height
     $historyWindow.Show()
     $historyList.BeginUpdate()
     try {
@@ -884,9 +1511,17 @@ function Format-ConnectionDiagnostics($report) {
 }
 
 function Show-ConnectionDiagnostics {
-    if ($script:diagnosticWindow -and -not $script:diagnosticWindow.IsDisposed) { $script:diagnosticWindow.Activate(); return }
-    $window = New-Object Windows.Forms.Form
+    if ($script:diagnosticWindow -and -not $script:diagnosticWindow.IsDisposed) {
+        if ($script:diagnosticWindow.WindowState -eq 'Minimized') { $script:diagnosticWindow.WindowState = 'Normal' }
+        $script:diagnosticWindow.Activate()
+        return
+    }
+    $window = New-Object OfficeChatWindow
     $window.Text = "Стан зв’язку"
+    $window.Font = Get-ChatFont Body
+    $window.BackColor = $chatColors.Canvas
+    $window.ForeColor = $chatColors.Ink
+    $window.Padding = 12
     $window.Size = New-Object Drawing.Size(860,560)
     $window.StartPosition = 'CenterScreen'
     $view = New-Object Windows.Forms.TextBox
@@ -894,27 +1529,43 @@ function Show-ConnectionDiagnostics {
     $view.ReadOnly = $true
     $view.ScrollBars = 'Vertical'
     $view.WordWrap = $true
-    $view.Font = New-Object Drawing.Font('Consolas',9.5)
+    $view.Font = Get-ChatFont Body
+    $view.BorderStyle = 'None'
+    $view.HideSelection = $false
     $view.Dock = 'Fill'
     $view.AccessibleName = "Звіт про стан зв’язку"
+    $view.BackColor = $chatColors.Surface
+    $view.ForeColor = $chatColors.Ink
     $panel = New-Object Windows.Forms.FlowLayoutPanel
     $panel.Dock = 'Bottom'
-    $panel.Height = 44
-    $panel.Padding = New-Object Windows.Forms.Padding(8,6,8,6)
-    $refresh = New-Object Windows.Forms.Button
+    $panel.Height = 54
+    $panel.Padding = New-Object Windows.Forms.Padding(0,6,0,0)
+    $refresh = New-Object OfficeChatButton
     $refresh.Text = 'Оновити'
-    $refresh.Size = New-Object Drawing.Size(120,30)
+    $refresh.Size = New-Object Drawing.Size(120,36)
     $refresh.Add_Click({ Update-ConnectionDiagnosticsView })
-    $copy = New-Object Windows.Forms.Button
+    $copy = New-Object OfficeChatButton
     $copy.Text = 'Копіювати'
-    $copy.Size = New-Object Drawing.Size(120,30)
+    $copy.Size = New-Object Drawing.Size(120,36)
     $copy.Add_Click({ if ($script:diagnosticText) { [Windows.Forms.Clipboard]::SetText($script:diagnosticText) } })
-    $save = New-Object Windows.Forms.Button
+    $save = New-Object OfficeChatButton
     $save.Text = 'Зберегти звіт…'
-    $save.Size = New-Object Drawing.Size(150,30)
+    $save.Size = New-Object Drawing.Size(150,36)
     $save.Add_Click({ Save-ConnectionDiagnostics })
     $panel.Controls.AddRange(@($refresh,$copy,$save))
-    $window.Controls.Add($view)
+    foreach ($action in $panel.Controls) { Set-ChatButtonStyle $action }
+    $heading = New-ChatLabel "Звіт про стан зв’язку"
+    $heading.Font = Get-ChatFont Heading
+    $heading.Dock = 'Top'
+    $heading.Height = $heading.Font.Height + 16
+    $reportSurface = [Windows.Forms.Panel]::new()
+    $reportSurface.Dock = 'Fill'
+    $reportSurface.BackColor = $chatColors.Surface
+    $reportSurface.Padding = 12
+    $reportSurface.Controls.Add($view)
+    $window.MinimumSize = [Drawing.Size]::new(460,300)
+    $window.Controls.Add($reportSurface)
+    $window.Controls.Add($heading)
     $window.Controls.Add($panel)
     $timer = New-Object Windows.Forms.Timer
     $timer.Interval = 3000
@@ -925,6 +1576,7 @@ function Show-ConnectionDiagnostics {
     $script:diagnosticView = $view
     $script:diagnosticText = ''
     Update-ConnectionDiagnosticsView
+    Add-ChatWindowCaption $window
     $window.Show()
     $timer.Start()
 }
@@ -966,7 +1618,7 @@ function Save-ConnectionDiagnostics {
         $raw = if ([IO.File]::Exists($file)) { [IO.File]::ReadAllText($file,[Text.Encoding]::UTF8) } else { '' }
         [IO.File]::WriteAllText($dialog.FileName, $script:diagnosticText + [Environment]::NewLine + [Environment]::NewLine +
             '--- JSON ---' + [Environment]::NewLine + $raw, [Text.UTF8Encoding]::new($true))
-    } catch { [void][Windows.Forms.MessageBox]::Show('Не вдалося зберегти звіт.') }
+    } catch { Show-ChatNotice 'Не вдалося зберегти звіт.' $script:diagnosticWindow }
     finally { $dialog.Dispose() }
 }
 
@@ -985,10 +1637,10 @@ if ($MyInvocation.InvocationName -ne '.') {
         Initialize-Mailbox
         [Windows.Forms.Application]::EnableVisualStyles()
         New-ChatWindow
-        $menu = New-Object Windows.Forms.ContextMenuStrip
+        $menu = New-ChatMenu
         $open = { Open-ChatWindow }
         [void]$menu.Items.Add('Написати повідомлення',$null,$open)
-        [void]$menu.Items.Add('Архів повідомлень',$null,{ Show-History })
+        [void]$menu.Items.Add((New-JournalMenuItem))
         $recover = $menu.Items.Add('Відновити непідтверджене повідомлення',$null,{ Restore-ChatDraft })
         $menu.Add_Opening({
             $failed = Join-Path $MailboxRoot 'failed'
@@ -999,7 +1651,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                 if (Request-LocalAgentRestart) { $item.Enabled = $false }
             })
         }
-        [void]$menu.Items.Add('Вийти',$null,{ [Windows.Forms.Application]::ExitThread() })
+        [void]$menu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
         [void]$menu.Items.Add("Комп’ютери мережі",$null,{ Show-PeerTrust })
         [void]$menu.Items.Add("Стан зв’язку",$null,{ Show-ConnectionDiagnostics })
         [void]$menu.Items.Add('Підключити табло',$null,{
@@ -1007,11 +1659,14 @@ if ($MyInvocation.InvocationName -ne '.') {
                 . (Join-Path $PSScriptRoot 'agent_update.ps1')
                 . (Join-Path $PSScriptRoot 'agent_chat_ipc.ps1')
                 Show-AgentChatPairing $MailboxRoot (Join-Path $PSScriptRoot 'controller-endpoint.json')
-            } catch { [void][Windows.Forms.MessageBox]::Show('Не вдалося відкрити форму підключення табло.') }
+            } catch { Show-ChatNotice 'Не вдалося відкрити форму підключення табло.' $form }
         })
+        [void]$menu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
+        [void]$menu.Items.Add('Вийти',$null,{ [Windows.Forms.Application]::ExitThread() })
         $tray = New-Object Windows.Forms.NotifyIcon
         $tray.Text = 'Офісний чат'
-        $tray.Icon = [Drawing.SystemIcons]::Information
+        $chatIcon = [OfficeChatIcon]::Create($chatColors.Accent,$chatColors.Surface)
+        $tray.Icon = $chatIcon
         $tray.ContextMenuStrip = $menu
         $tray.Add_MouseClick({ param($src,$e)
             if ($e.Button -eq 'Left') { & $open }
@@ -1023,7 +1678,9 @@ if ($MyInvocation.InvocationName -ne '.') {
         $timer.Start()
         [Windows.Forms.Application]::Run()
     } finally {
-        foreach ($item in $timer,$tray,$menu,$popup,$trustWindow,$historyWindow,$form) { if ($item) { $item.Dispose() } }
+        foreach ($item in $timer,$tray,$menu,$popup,$trustWindow,$historyWindow,$form,$chatIcon) { if ($item) { $item.Dispose() } }
+        foreach ($font in $script:chatFonts.Values) { $font.Dispose() }
+        $script:chatFonts.Clear()
         if ($owner) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
     }

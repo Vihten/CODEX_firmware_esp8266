@@ -990,7 +990,9 @@ function Invoke-ChatCycle($Root,$EndpointPath,$Context) {
     try { Publish-ChatDiagnostics $Root $Context } catch { }
 }
 function Show-AgentChatPairing($Root,$EndpointPath) {
-    Add-Type -AssemblyName System.Windows.Forms
+    if (-not (Get-Command Get-ChatFont -CommandType Function -ErrorAction SilentlyContinue)) {
+        . (Join-Path $PSScriptRoot 'agent_chat_ui.ps1') -MailboxRoot $Root
+    }
     $ep = Get-ChatEndpoint $EndpointPath
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
@@ -1000,25 +1002,54 @@ function Show-AgentChatPairing($Root,$EndpointPath) {
         $fingerprint = [BitConverter]::ToString($sha.ComputeHash($key),0,8)
         $hex = [BitConverter]::ToString($key).Replace('-','').ToLowerInvariant()
     } finally { $sha.Dispose() }
-    $dialog = [Windows.Forms.Form]::new()
+    $dialog = [OfficeChatWindow]::new()
     try {
         $dialog.Text = 'Підключення табло'
-        $dialog.Width = 595
-        $dialog.Height = 220
+        $dialog.AutoScaleMode = 'Dpi'
+        $dialog.Font = Get-ChatFont Body
+        $dialog.BackColor = $chatColors.Canvas
+        $dialog.ForeColor = $chatColors.Ink
+        $dialog.Padding = 20
         $dialog.StartPosition = 'CenterScreen'
-        $label = [Windows.Forms.Label]::new()
-        $label.SetBounds(14,12,550,66)
-        $label.Text = "ПК $client   Контролер $($ep.Device)   $($ep.Base)" + [Environment]::NewLine +
-            "Відбиток ключа: $fingerprint" + [Environment]::NewLine + 'Скопіюйте ключ у форму контролера та підтвердьте підключення.'
-        $field = [Windows.Forms.TextBox]::new()
-        $field.SetBounds(14,84,545,24)
-        $field.ReadOnly = $true
+        $layout = New-ChatGrid
+        $layout.ColumnCount = 1
+        $layout.RowCount = 7
+        foreach ($height in 32,32,42,30,36,40) {
+            [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute',$height))
+        }
+        [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent',100))
+        $dialog.Controls.Add($layout)
+        $heading = New-ChatLabel "ПК $client   ·   Контролер $($ep.Device)"
+        $heading.Font = Get-ChatFont Heading
+        $layout.Controls.Add($heading,0,0)
+        $address = New-ChatLabel $ep.Base
+        $address.ForeColor = $chatColors.Muted
+        $layout.Controls.Add($address,0,1)
+        $fingerprintLabel = New-ChatLabel "Відбиток ключа: $fingerprint"
+        $layout.Controls.Add($fingerprintLabel,0,2)
+        $keyLabel = New-ChatLabel 'Ключ чату'
+        $keyLabel.Font = Get-ChatFont Label
+        $layout.Controls.Add($keyLabel,0,3)
+        $field = New-FingerprintField $true 'Ключ чату'
         $field.Text = $hex
-        $open = [Windows.Forms.Button]::new()
+        $layout.Controls.Add($field,0,4)
+        $help = New-ChatLabel 'Скопіюйте ключ у форму контролера та підтвердьте підключення.'
+        $help.Font = Get-ChatFont Caption
+        $help.ForeColor = $chatColors.Muted
+        $layout.Controls.Add($help,0,5)
+        $open = [OfficeChatButton]::new()
         $open.Text = 'Відкрити форму контролера'
-        $open.SetBounds(14,122,255,32)
+        $open.Size = [Drawing.Size]::new(260,36)
+        $open.Anchor = 'Top,Right'
+        Set-ChatButtonStyle $open -Primary
         $open.Add_Click({ Start-Process -FilePath ($ep.Base + '/chat/pair?client=' + $client) })
-        $dialog.Controls.AddRange(@($label,$field,$open))
+        $layout.Controls.Add($open,0,6)
+        Add-ChatWindowCaption $dialog
+        $captionHeight = $dialog.CaptionStrip.Height
+        $dialog.ClientSize = [Drawing.Size]::new(640,(300 + $captionHeight))
+        $dialog.MinimumSize = [Drawing.Size]::new(490,(300 + $captionHeight))
+        $dialog.ActiveControl = $field
+        $field.SelectAll()
         [void]$dialog.ShowDialog()
     } finally { $dialog.Dispose() }
 }

@@ -71,7 +71,7 @@ void checkScroll(int width) {
   relay = {};
   const uint8_t key[32]{1};
   const std::string name = std::string(44, 'a') + u8"Їя";
-  const std::string tail = std::string(u8"ЯяЇї@中😀\ufe0f\t\ne\u0301\U0010abcd") + "\xff!";
+  const std::string tail = std::string(u8"ЯяЇї@中😀☃\ufe0f😂😉🙂👍✅👋❤\ufe0f🎉\t\ne\u0301\U0010abcd") + "\xff!";
   std::string prefix;
   while (prefix.size() + tail.size() < chat::textLimit)
     prefix.push_back(char('!' + prefix.size() % 94));  // Every printable ASCII glyph.
@@ -87,7 +87,7 @@ void checkScroll(int width) {
   for (int i = 0; i < 44; ++i) append('a', true);
   for (char32_t cp : std::u32string(U"Їя: ")) append(cp, true);
   for (char cp : prefix) append(cp, false);
-  for (char32_t cp : std::u32string(U"ЯяЇї@中😀  ")) append(cp, false);
+  for (char32_t cp : std::u32string(U"ЯяЇї@中😀☃😂😉🙂👍✅👋❤🎉  ")) append(cp, false);
   Frame accented = glyphColumns('e', false);
   const Frame acute = glyphColumns(0x301, false);
   assert(board_unicode_font::nonspacing(0x301) && acute.size() == accented.size());
@@ -205,6 +205,25 @@ int main() {
   assert(std::equal(rows, rows + 16, middle));
   assert(board_unicode_font::lookup(U'😀', rows, width) && width == 16);
   assert(std::equal(rows, rows + 16, grin));
+  // Raw picker bitmaps from the vendored Unifont HEX files, in picker order.
+  const struct { char32_t cp; uint16_t rows[16]; } picker[] = {
+    {U'🙂', {0x0000,0x03e0,0x0c18,0x1004,0x2002,0x2632,0x4631,0x4001,
+             0x4001,0x4001,0x2222,0x21c2,0x1004,0x0c18,0x03e0,0x0000}},
+    {U'👍', {0x0000,0x0000,0x0000,0x0080,0x0140,0x0140,0x0140,0x0f20,
+             0x1118,0x1e80,0x1100,0x1e00,0x1178,0x0f80,0x0000,0x0000}},
+    {U'✅', {0x0000,0x0000,0x0000,0x0000,0x0004,0x000a,0x0012,0x0024,
+             0x2048,0x5090,0x5120,0x2a40,0x2480,0x1100,0x0e00,0x0000}},
+    {U'👋', {0x9012,0x9012,0x4542,0x1aa4,0x2aa0,0x2aa0,0x2aa0,0x2aa6,
+             0x2aa9,0x2032,0x2044,0x1008,0x0810,0x07e0,0x0000,0x0000}},
+    {U'❤', {0x0000,0x0000,0x3c78,0x7efc,0xfffe,0xfffe,0xfffe,0x7ffc,
+             0x7ffc,0x3ff8,0x1ff0,0x0fe0,0x07c0,0x0380,0x0100,0x0000}},
+    {U'🎉', {0x0000,0x0000,0x0220,0x0140,0x0008,0x0390,0x064c,0x0a20,
+             0x0928,0x10e4,0x1040,0x2180,0x2600,0x3800,0x0000,0x0000}}
+  };
+  for (const auto &item : picker) {
+    assert(board_unicode_font::lookup(item.cp, rows, width) && width == 16);
+    assert(std::equal(rows, rows + 16, item.rows));
+  }
   assert(glyphColumns('A', false) != glyphColumns('a', false));
   assert(glyphColumns(U'Я', false) != glyphColumns(U'я', false));
   for (char32_t cp : std::u32string(U"@中😀")) {

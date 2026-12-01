@@ -17,7 +17,19 @@ function Assert-VisibleLayout($parent) {
 }
 function Save-ChatPreview($path,$window=$form) {
     $bitmap = New-Object Drawing.Bitmap($window.Width,$window.Height)
-    try { $window.DrawToBitmap($bitmap,[Drawing.Rectangle]::new(0,0,$bitmap.Width,$bitmap.Height)); $bitmap.Save($path) } finally { $bitmap.Dispose() }
+    try {
+        $bounds = [Drawing.Rectangle]::new(0,0,$bitmap.Width,$bitmap.Height)
+        $window.DrawToBitmap($bitmap,$bounds)
+        if ($window.Region) {
+            $graphics = [Drawing.Graphics]::FromImage($bitmap)
+            try {
+                $graphics.ExcludeClip($window.Region)
+                $graphics.CompositingMode = 'SourceCopy'
+                $graphics.FillRectangle([Drawing.Brushes]::Transparent,$bounds)
+            } finally { $graphics.Dispose() }
+        }
+        $bitmap.Save($path)
+    } finally { $bitmap.Dispose() }
 }
 function Write-Fixture($name,$object) {
     [IO.File]::WriteAllText((Join-Path $testRoot $name),($object | ConvertTo-Json -Depth 5))
@@ -176,6 +188,8 @@ try {
     Check (-not $draft.Visible -and -not $send.Visible) 'Composer visible on initial map'
     $area = [Windows.Forms.Screen]::FromControl($form).WorkingArea
     Check ($form.Right -eq $area.Right-12 -and $form.Bottom -eq $area.Bottom-12) 'Compact map corner placement'
+    Check ($form.CaptionStrip.Text -eq '' -and $form.CaptionStrip.AccessibleName -ceq $form.Text) 'Main caption duplicates the title or lost its accessible name'
+    Check ($form.Region -and -not $form.Region.IsVisible(0,0)) 'Main window corner is square'
     Assert-VisibleLayout $form
     if ($PreviewPath) {
         $compactPath = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($PreviewPath))) ([IO.Path]::GetFileNameWithoutExtension($PreviewPath) + '-compact.png')
@@ -247,14 +261,25 @@ try {
     $screen = [Windows.Forms.Screen]::FromControl($popup).WorkingArea
     Check ($popup.Right -eq $screen.Right-12 -and $popup.Bottom -eq $screen.Bottom-12) 'Popup corner placement'
     Check ([IO.File]::Exists((Join-Path $testRoot "seen\$id.json"))) 'Inbox consumption'
+    $toastBody = $popup.Controls['MessageBody']
+    $toastCopy = $popup.Controls.Find('CopyMessage',$true)[0]
+    Check ($toastCopy.Visible -and $toastCopy.Text -ceq 'Копіювати') 'Missing toast Copy action'
+    $toastCopy.PerformClick()
+    Check ($copiedIdentity -ceq 'Вхідне 👋') 'Toast Copy lost the full message'
+    $toastBody.Select(0,6)
+    $toastCopy.PerformClick()
+    Check ($copiedIdentity -ceq 'Вхідне') 'Toast Copy ignored the selection'
+    $toastBody.Select(0,0)
     $script:hideAt = [datetime]::MinValue
     Receive-Incoming
     Check (-not $popup) 'Popup did not expire'
     $queuedId = [guid]::NewGuid().ToString()
     Write-Fixture "inbox/$queuedId.json" @{id=$queuedId;sender_id='00000005';sender_name='Дімасік';text="Рядок 1`nРядок 2"}
-    Show-History
+    $journalItem = New-JournalMenuItem
+    try { $journalItem.PerformClick() } finally { $journalItem.Dispose() }
     [Windows.Forms.Application]::DoEvents()
-    Check ($historyList.Items.Count -eq 2 -and $historyList.Items[0].Name -eq $queuedId) 'Archive should include unread and previously seen messages'
+    Check ($historyWindow.Visible -and $historyWindow.Text -ceq 'Журнал повідомлень' -and -not $form.Visible) 'Tray action did not open the journal independently'
+    Check ($historyList.Items.Count -eq 2 -and $historyList.Items[0].Name -eq $queuedId) 'Journal should include unread and previously seen messages'
     $historyCopy.PerformClick()
     Check ($copiedIdentity -ceq "Рядок 1`r`nРядок 2") 'Copy whole multiline message'
     $historyBody.Select(0,5)
@@ -263,10 +288,28 @@ try {
     Receive-Incoming
     Check ($historyList.Items.Count -eq 2 -and $historyBody.SelectedText -ceq 'Рядок') 'Showing a notification disturbed archive selection'
     $historyWindow.Close()
-    Show-History
+    Open-ChatWindow
+    $journalLink = $form.Controls.Find('JournalLink',$true)[0]
+    Check ($journalLink.Visible -and $journalLink.Text -ceq 'Журнал повідомлень') 'Compact header missing journal'
+    ([Windows.Forms.IButtonControl]$journalLink).PerformClick()
     [Windows.Forms.Application]::DoEvents()
     Check ($historyList.Items.Count -eq 2) 'Reopening lost history'
-    $historyWindow.Close()
+    $firstJournal = $historyWindow
+    Set-ComposerMode $true
+    Check $journalLink.Visible 'Expanded header missing journal'
+    ([Windows.Forms.IButtonControl]$journalLink).PerformClick()
+    Check ([object]::ReferenceEquals($firstJournal,$historyWindow)) 'Header opened a duplicate journal'
+    $historyWindow.CaptionStrip.Controls['WindowMaximize'].PerformClick()
+    Check ($historyWindow.WindowState -eq 'Maximized' -and $null -eq $historyWindow.Region) 'Journal maximize'
+    $historyWindow.CaptionStrip.Controls['WindowMaximize'].PerformClick()
+    Check ($historyWindow.WindowState -eq 'Normal' -and $historyWindow.Region) 'Journal restore'
+    $historyWindow.CaptionStrip.Controls['WindowMinimize'].PerformClick()
+    Check ($historyWindow.WindowState -eq 'Minimized') 'Journal minimize'
+    Show-History
+    Check ($historyWindow.WindowState -eq 'Normal') 'Reopening minimized journal'
+    $historyWindow.CaptionStrip.Controls['WindowClose'].PerformClick()
+    Check ($null -eq $historyWindow) 'Journal close action'
+    $form.Hide()
     [void][IO.Directory]::CreateDirectory((Join-Path $testRoot 'failed'))
     $failedId = [guid]::NewGuid().ToString()
     Write-Fixture "failed/$failedId.json" @{id=$failedId;recipient_ids=@('00000005','board');text='recover me'}

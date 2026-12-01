@@ -6,8 +6,10 @@ function Check($condition,$label) { if (-not $condition) { throw $label } }
 function Reject([scriptblock]$action) { try { & $action } catch { return }; throw 'Expected failure' }
 $root = Join-Path ([IO.Path]::GetTempPath()) ('chat-fixture-' + [guid]::NewGuid())
 function Mode($value) { [IO.File]::WriteAllText("$root/mode",$value) }
+$pickerText = -join (0x1f642,0x1f44d,0x2705,0x1f44b,0x2764,0xfe0f,0x1f389 | ForEach-Object { [char]::ConvertFromUtf32($_) })
+$fixtureText = "test" + [char]10 + [char]0x2603 + [char]0xfe0f + [char]::ConvertFromUtf32(0x1f602) + $pickerText
 function Queue($id,$targets) {
-    Write-ChatObject "$root/outbox/$id.json" @{id=$id;recipient_ids=$targets;text=("test" + [char]10 + [char]0x2603)}
+    Write-ChatObject "$root/outbox/$id.json" @{id=$id;recipient_ids=$targets;text=$fixtureText}
 }
 try {
     # A blocked transport must not prevent board/tray shutdown or release a live mailbox lock.
@@ -61,7 +63,7 @@ try {
     function Set-ChatPeerTrust($runtime,$id,$name,$fingerprint) { Check ($fingerprint -ceq $pin) 'Wrong applied pin' }
     function Remove-ChatPeerTrust($runtime,$id) {}
     function Send-ChatPeerMessage($runtime,$to,$uuid,$text) {
-        Check ($to -ceq $peerId -and $text -ceq ("test" + [char]10 + [char]0x2603)) 'Wrong peer or body'
+        Check ($to -ceq $peerId -and [string]::Equals($text,$fixtureText,[StringComparison]::Ordinal)) 'Wrong peer or body'
         $sent[$uuid] = 1 + [int]$sent[$uuid]
         if ($script:loseReceipt) { throw 'Lost receipt' }
         $uuid

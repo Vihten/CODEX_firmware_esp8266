@@ -69,7 +69,7 @@ class Relay(BaseHTTPRequestHandler):
                 self.send_error(503)
                 return
         elif op == "send":
-            if body != "test\n\u2603" or to != "board":
+            if body != "test\n\u2603\ufe0f\U0001f602\U0001f642\U0001f44d\u2705\U0001f44b\u2764\ufe0f\U0001f389" or to != "board":
                 self.send_error(400)
                 return
             if mode == "uncertain":

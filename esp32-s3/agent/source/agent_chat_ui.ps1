@@ -281,6 +281,10 @@ public sealed class OfficeChatDraft : TextBox {
     public Color HintColor { get; set; }
     public const string Hint = "Повідомлення…";
     private int wheelDelta;
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct EditRect { public int Left, Top, Right, Bottom; }
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint="SendMessageW")]
+    private static extern IntPtr GetEditRect(IntPtr hwnd, int msg, IntPtr unused, out EditRect rect);
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
     public int VisualLines {
@@ -304,8 +308,10 @@ public sealed class OfficeChatDraft : TextBox {
         }
         base.WndProc(ref m);
         if ((m.Msg == 0xF || m.Msg == 0x318 || m.Msg == 0x317) && TextLength == 0) {
+            EditRect rect;
+            GetEditRect(Handle, 0xB2, IntPtr.Zero, out rect); // EM_GETRECT: empty line's native text origin and bounds
             using (var g = m.WParam != IntPtr.Zero ? Graphics.FromHdc(m.WParam) : CreateGraphics()) {
-                TextRenderer.DrawText(g,Hint,Font,ClientRectangle,HintColor,
+                TextRenderer.DrawText(g,Hint,Font,Rectangle.FromLTRB(rect.Left,rect.Top,rect.Right,rect.Bottom),HintColor,
                     TextFormatFlags.Top | TextFormatFlags.Left | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
             }
         }
@@ -555,6 +561,17 @@ public class OfficeChatWindow : Form {
                     MaximizeAction.Bounds.Contains(CaptionStrip.PointToClient(PointToScreen(point)));
                 m.Result = (IntPtr)(overMax ? 9 : 2);
             }
+        }
+    }
+}
+
+// Present the composer and its native child windows together during layout changes.
+public sealed class OfficeChatComposerWindow : OfficeChatWindow {
+    protected override CreateParams CreateParams {
+        get {
+            var cp = base.CreateParams;
+            cp.ExStyle |= 0x02000000; // WS_EX_COMPOSITED
+            return cp;
         }
     }
 }
@@ -1244,10 +1261,17 @@ function Submit-Draft {
             [IO.File]::Delete($script:recoveredPath)
             $script:recoveredPath = $null
         }
-        Set-DeliveryView $id $ids $false
-        Set-ComposerMode $true
-        $draft.Clear()
-        $status.Text = ''
+        # Receipt and draft changes form a single visible transition, even for a five-line draft.
+        $main.SuspendLayout()
+        try {
+            $script:deferComposerSize = $true
+            Set-DeliveryView $id $ids $false
+            $draft.Clear()
+            $status.Text = ''
+        } finally {
+            $script:deferComposerSize = $false
+            try { Set-ComposerMode $true } finally { $main.ResumeLayout($true) }
+        }
     } catch {
         $status.Text = 'Запис не вдався. Спробуйте ще раз.'
     } finally {
@@ -1307,7 +1331,7 @@ function Place-ChatWindow($window,$area) {
 }
 
 function Update-ComposerSize {
-    if ($script:resizingComposer -or -not $form.CaptionStrip) { return }
+    if ($script:deferComposerSize -or $script:resizingComposer -or -not $form.CaptionStrip) { return }
     $script:resizingComposer = $true
     try {
         $scale = $form.CurrentAutoScaleDimensions.Width / 96.0
@@ -1317,20 +1341,25 @@ function Update-ComposerSize {
             $height = $draft.Parent.Padding.Vertical + $draft.Parent.Margin.Vertical +
                 $draft.Parent.Controls['FieldIndicator'].Height + [Math]::Max($emojiButton.Height,$lines * $draft.LinePixels + 2)
         }
-        $main.RowStyles[2].Height = $height
-        $main.RowStyles[4].Height = if ($composerExpanded -and $lastDelivery) {
+        $receiptHeight = if ($composerExpanded -and $lastDelivery) {
             $width = [Math]::Max(1,$main.ClientSize.Width - $deliveryResults.Margin.Horizontal)
             $deliveryResults.GetPreferredSize([Drawing.Size]::new($width,0)).Height + $deliveryResults.Margin.Vertical
         } else { 0 }
-        $size = [Drawing.Size]::new([int](768 * $scale),[int](268 * $scale) + $form.CaptionStrip.Height + $height + $main.RowStyles[4].Height)
-        if ($form.ClientSize -eq $size) { return }
-        $form.ClientSize = $size
-        $form.Invalidate($true)
+        $size = [Drawing.Size]::new([int](768 * $scale),[int](268 * $scale) + $form.CaptionStrip.Height + $height + $receiptHeight)
+        if ($form.ClientSize -eq $size -and $main.RowStyles[2].Height -eq $height -and
+            $main.RowStyles[4].Height -eq $receiptHeight) { return }
+        $main.SuspendLayout()
+        try {
+            $main.RowStyles[2].Height = $height
+            $main.RowStyles[4].Height = $receiptHeight
+            if ($form.ClientSize -ne $size) { $form.ClientSize = $size }
+        } finally { $main.ResumeLayout($true) }
     } finally { $script:resizingComposer = $false }
 }
 
 function Set-ComposerMode([bool]$expanded) {
     $form.SuspendLayout()
+    $main.SuspendLayout()
     try {
         $script:composerExpanded = $expanded
         $draft.Parent.Visible = $expanded
@@ -1340,8 +1369,11 @@ function Set-ComposerMode([bool]$expanded) {
         $send.Visible = $expanded
         $deliveryResults.Visible = $expanded -and $null -ne $lastDelivery
         Update-Send
-    } finally { $form.ResumeLayout($true) }
-    Update-ComposerSize
+        Update-ComposerSize
+    } finally {
+        $form.ResumeLayout($true)
+        $main.ResumeLayout($true)
+    }
     if ($expanded) { [void]$draft.Focus() }
 }
 
@@ -1366,7 +1398,7 @@ function Open-ChatWindow {
 
 function New-ChatWindow {
     $script:chatPositioned = $false
-    $script:form = New-Object OfficeChatWindow
+    $script:form = New-Object OfficeChatComposerWindow
     $form.Text = 'Офісний чат'
     $form.Font = New-Object Drawing.Font('Segoe UI',10)
     $form.AutoScaleMode = 'Dpi'

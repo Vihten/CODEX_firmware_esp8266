@@ -230,7 +230,12 @@ try {
     Assert-VisibleLayout $form
     Check ($send.Visible -and $send.Text -ceq 'Надіслати' -and $form.Location -eq $initialLocation) 'Composer action or position'
     if ($PreviewPath) { Save-ChatPreview $PreviewPath }
-    $send.PerformClick()
+    $script:sendResizes = 0
+    $resizeProbe = [EventHandler]{ $script:sendResizes++ }
+    $form.add_SizeChanged($resizeProbe)
+    try { $send.PerformClick(); [Windows.Forms.Application]::DoEvents() }
+    finally { $form.remove_SizeChanged($resizeProbe) }
+    Check ($script:sendResizes -le 1) 'Sending a multiline draft resized the window in multiple visible steps'
     $queued = @(Get-ChildItem -LiteralPath (Join-Path $testRoot 'outbox') -File)
     Check ($queued.Count -eq 1) 'Expected exactly one committed envelope'
     $envelope = Read-ChatJson $queued[0].FullName

@@ -128,7 +128,7 @@ function Get-PeerComparisonCode($localPin,$remotePin) {
     return ($hex -replace '(.{4})(?=.)','$1 ')
 }
 
-function Copy-ChatIdentity([string]$value) {
+function Copy-ChatText([string]$value) {
     [Windows.Forms.Clipboard]::SetText($value)
 }
 
@@ -246,7 +246,7 @@ function Show-PeerTrust {
     $copyIdentity.Text = 'Скопіювати ID та відбиток'
     $copyIdentity.Add_Click({
         try {
-            Copy-ChatIdentity ("ID " + $trustSnapshot.self_id + "  " + $ownFingerprint.Text)
+            Copy-ChatText ("ID " + $trustSnapshot.self_id + "  " + $ownFingerprint.Text)
             $trustStatus.Text = 'ID та відбиток цього ПК скопійовано.'
         } catch { $trustStatus.Text = 'Буфер обміну зайнято. Виділіть відбиток і скопіюйте його вручну.' }
     })
@@ -658,9 +658,18 @@ function Show-Incoming($message) {
     $toast.Size = New-Object Drawing.Size(360,152)
     $toast.Location = New-Object Drawing.Point(($area.Right-$toast.Width-12),($area.Bottom-$toast.Height-12))
     $toast.Padding = 12
-    $body = New-ChatLabel ([string]$message.text)
-    $body.TextAlign = 'TopLeft'
-    $body.AutoEllipsis = $true
+    $body = New-Object Windows.Forms.TextBox
+    $body.Name = 'MessageBody'
+    $body.Dock = 'Fill'
+    $body.Multiline = $true
+    $body.ReadOnly = $true
+    $body.TabStop = $false
+    $body.HideSelection = $false
+    $body.BorderStyle = 'None'
+    $body.BackColor = $toast.BackColor
+    $body.ScrollBars = 'Vertical'
+    $body.Text = [regex]::Replace([string]$message.text, '\r\n|\r|\n', [Environment]::NewLine)
+    $body.Add_MouseUp({ $script:hideAt = [datetime]::UtcNow.AddSeconds(8) })
     $heading = New-ChatLabel ([string]$message.sender_name)
     $heading.Dock = 'Top'
     $heading.Height = 28
@@ -672,6 +681,11 @@ function Show-Incoming($message) {
 
 function Receive-Incoming {
     if ($script:popup) {
+        $body = $script:popup.Controls['MessageBody']
+        if ($body.Capture -or ($body.SelectionLength -gt 0 -and $script:popup.Bounds.Contains([Windows.Forms.Cursor]::Position))) {
+            $script:hideAt = [datetime]::UtcNow.AddSeconds(8)
+            return
+        }
         if ([datetime]::UtcNow -lt $script:hideAt) { return }
         $script:popup.Dispose()
         $script:popup = $null
@@ -687,30 +701,100 @@ function Receive-Incoming {
             $script:popup = Show-Incoming $message
             $script:hideAt = [datetime]::UtcNow.AddSeconds(8)
             [IO.File]::Move($file.FullName,$seen)
+            if ($historyWindow -and -not $historyWindow.IsDisposed) {
+                Add-HistoryMessage $message $file.LastWriteTime $true
+            }
             return
         } catch { if ($script:popup) { return } }
     }
 }
 
+function Add-HistoryMessage($message,[datetime]$received,[bool]$prepend) {
+    if (-not $message.sender_name -or $message.text -isnot [string] -or $historyList.Items.ContainsKey($message.id)) { return }
+    $row = [Windows.Forms.ListViewItem]::new($received.ToString('dd.MM.yyyy HH:mm'))
+    $row.Name = $message.id
+    $row.Tag = $message.text
+    [void]$row.SubItems.Add([string]$message.sender_name)
+    [void]$row.SubItems.Add(($message.text -replace '\s+',' '))
+    if ($prepend) { [void]$historyList.Items.Insert(0,$row) } else { [void]$historyList.Items.Add($row) }
+    if ($historyList.Items.Count -eq 1) { $row.Selected = $true }
+}
+
 function Show-History {
-    $history = New-Object Windows.Forms.Form
-    $history.Text = 'Отримані повідомлення'
-    $history.Size = New-Object Drawing.Size(540,420)
-    $view = New-Object Windows.Forms.TextBox
-    $view.Font = $form.Font
-    $view.Multiline = $true
-    $view.ReadOnly = $true
-    $view.Dock = 'Fill'
-    $view.ScrollBars = 'Vertical'
-    $items = foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $MailboxRoot 'seen') -Filter '*.json' -File | Sort-Object LastWriteTimeUtc -Descending)) {
-        try {
-            $message = Read-ChatJson $file.FullName
-            "$($message.sender_name)`r`n$($message.text)"
-        } catch {}
+    if ($historyWindow -and -not $historyWindow.IsDisposed) {
+        if ($historyWindow.WindowState -eq 'Minimized') { $historyWindow.WindowState = 'Normal' }
+        $historyWindow.Activate()
+        return
     }
-    $view.Text = if ($items) { $items -join "`r`n`r`n" } else { 'Отриманих повідомлень ще немає.' }
-    $history.Controls.Add($view)
-    $history.Show()
+    $script:historyWindow = [Windows.Forms.Form]::new()
+    $historyWindow.Text = 'Архів отриманих повідомлень'
+    $historyWindow.Font = $form.Font
+    $historyWindow.ClientSize = [Drawing.Size]::new(600,420)
+    $historyWindow.MinimumSize = [Drawing.Size]::new(410,300)
+    $historyWindow.Padding = 10
+
+    $layout = [Windows.Forms.TableLayoutPanel]::new()
+    $layout.Dock = 'Fill'
+    $layout.ColumnCount = 1
+    $layout.RowCount = 3
+    [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent',55))
+    [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent',45))
+    [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'))
+    $historyWindow.Controls.Add($layout)
+    $script:historyList = [Windows.Forms.ListView]::new()
+    $historyList.AccessibleName = 'Отримані повідомлення'
+    $historyList.View = 'Details'
+    $historyList.FullRowSelect = $true
+    $historyList.MultiSelect = $false
+    $historyList.HideSelection = $false
+    $historyList.Dock = 'Fill'
+    [void]$historyList.Columns.Add('Отримано',140)
+    [void]$historyList.Columns.Add('Від кого',100)
+    [void]$historyList.Columns.Add('Повідомлення',260)
+    $historyList.Add_Resize({ $historyList.Columns[2].Width = [Math]::Max(72,$historyList.ClientSize.Width - $historyList.Columns[0].Width - $historyList.Columns[1].Width - 20) })
+    $layout.Controls.Add($historyList,0,0)
+    $script:historyBody = [Windows.Forms.TextBox]::new()
+    $historyBody.AccessibleName = 'Текст повідомлення'
+    $historyBody.Multiline = $true
+    $historyBody.ReadOnly = $true
+    $historyBody.ScrollBars = 'Vertical'
+    $historyBody.Dock = 'Fill'
+    $historyBody.Text = 'Отриманих повідомлень ще немає.'
+    $layout.Controls.Add($historyBody,0,1)
+    $script:historyCopy = [Windows.Forms.Button]::new()
+    $historyCopy.Text = 'Копіювати'
+    $historyCopy.AutoSize = $true
+    $historyCopy.Anchor = 'Right'
+    $historyCopy.Enabled = $false
+    $historyCopy.Add_Click({
+        $text = if ($historyBody.SelectionLength) { $historyBody.SelectedText } else { $historyBody.Text }
+        try { Copy-ChatText $text } catch {
+            [void][Windows.Forms.MessageBox]::Show($historyWindow,'Буфер обміну зайнятий. Спробуйте ще раз.')
+        }
+    })
+    $layout.Controls.Add($historyCopy,0,2)
+    $historyList.Add_SelectedIndexChanged({
+        $historyCopy.Enabled = $historyList.SelectedItems.Count -gt 0
+        if ($historyCopy.Enabled) { $historyBody.Text = $historyList.SelectedItems[0].Tag -replace '\r?\n', [Environment]::NewLine }
+        else { $historyBody.Clear() }
+    })
+    $historyWindow.Add_FormClosed({
+        $script:historyWindow = $null
+        $script:historyList = $null
+        $script:historyBody = $null
+        $script:historyCopy = $null
+    })
+    $historyWindow.Show()
+    $historyList.BeginUpdate()
+    try {
+        $folders = @('inbox','seen') | ForEach-Object { Join-Path $MailboxRoot $_ }
+        foreach ($file in (Get-ChildItem -LiteralPath $folders -Filter '*.json' -File | Sort-Object LastWriteTimeUtc,Name -Descending)) {
+            try {
+                $message = Read-ChatJson $file.FullName
+                if ($file.BaseName -ceq $message.id) { Add-HistoryMessage $message $file.LastWriteTime $false }
+            } catch { continue }
+        }
+    } finally { $historyList.EndUpdate() }
 }
 
 function Format-ConnectionDiagnostics($report) {
@@ -904,7 +988,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         $menu = New-Object Windows.Forms.ContextMenuStrip
         $open = { Open-ChatWindow }
         [void]$menu.Items.Add('Написати повідомлення',$null,$open)
-        [void]$menu.Items.Add('Отримані повідомлення',$null,{ Show-History })
+        [void]$menu.Items.Add('Архів повідомлень',$null,{ Show-History })
         $recover = $menu.Items.Add('Відновити непідтверджене повідомлення',$null,{ Restore-ChatDraft })
         $menu.Add_Opening({
             $failed = Join-Path $MailboxRoot 'failed'
@@ -939,7 +1023,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         $timer.Start()
         [Windows.Forms.Application]::Run()
     } finally {
-        foreach ($item in $timer,$tray,$menu,$popup,$trustWindow,$form) { if ($item) { $item.Dispose() } }
+        foreach ($item in $timer,$tray,$menu,$popup,$trustWindow,$historyWindow,$form) { if ($item) { $item.Dispose() } }
         if ($owner) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
     }

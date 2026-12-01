@@ -35,7 +35,7 @@ try {
         @{id='board';name='Board';online=$true}
     )
     $pin = 'A1' * 32
-    function Copy-ChatIdentity([string]$value) { $script:copiedIdentity = $value }
+    function Copy-ChatText([string]$value) { $script:copiedIdentity = $value }
     $ownPin = 'C3' * 32
     $peer = @{id='00000002';name='Dimasik';fingerprint=$pin}
     $snapshot = @{self_id='00000001';self_fingerprint=$ownPin;agents=$agents;candidates=@($peer)}
@@ -250,6 +250,23 @@ try {
     $script:hideAt = [datetime]::MinValue
     Receive-Incoming
     Check (-not $popup) 'Popup did not expire'
+    $queuedId = [guid]::NewGuid().ToString()
+    Write-Fixture "inbox/$queuedId.json" @{id=$queuedId;sender_id='00000005';sender_name='Дімасік';text="Рядок 1`nРядок 2"}
+    Show-History
+    [Windows.Forms.Application]::DoEvents()
+    Check ($historyList.Items.Count -eq 2 -and $historyList.Items[0].Name -eq $queuedId) 'Archive should include unread and previously seen messages'
+    $historyCopy.PerformClick()
+    Check ($copiedIdentity -ceq "Рядок 1`r`nРядок 2") 'Copy whole multiline message'
+    $historyBody.Select(0,5)
+    $historyCopy.PerformClick()
+    Check ($copiedIdentity -ceq 'Рядок') 'Copy selected fragment'
+    Receive-Incoming
+    Check ($historyList.Items.Count -eq 2 -and $historyBody.SelectedText -ceq 'Рядок') 'Showing a notification disturbed archive selection'
+    $historyWindow.Close()
+    Show-History
+    [Windows.Forms.Application]::DoEvents()
+    Check ($historyList.Items.Count -eq 2) 'Reopening lost history'
+    $historyWindow.Close()
     [void][IO.Directory]::CreateDirectory((Join-Path $testRoot 'failed'))
     $failedId = [guid]::NewGuid().ToString()
     Write-Fixture "failed/$failedId.json" @{id=$failedId;recipient_ids=@('00000005','board');text='recover me'}

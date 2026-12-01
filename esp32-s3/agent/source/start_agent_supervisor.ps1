@@ -12,29 +12,32 @@ param(
     [string]$InstanceName = 'LEDForgeCodexLanAgentSupervisor'
 )
 
-function Start-AgentUpdateDownloader([string]$Root) {
+function Start-AgentUpdateDownloader([string]$Root, [bool]$Direct = $false) {
     # ConsoleHost can allocate conhost even with CREATE_NO_WINDOW and redirected
     # handles. Run the unchanged signed-update helper in an isolated runspace.
+    $receipt = [guid]::NewGuid().ToString('N')
     $worker = [PowerShell]::Create()
     try {
         [void]$worker.AddScript({
-            param($Root)
+            param($Root,$Direct,$Receipt)
             $ErrorActionPreference = 'Stop'
             try {
                 . (Join-Path $Root 'agent_update.ps1')
-                if (Save-AgentRemoteUpdate $Root (Join-Path $Root '.agent-update-stage')) { return 42 }
+                $requested = $false
+                if (Save-AgentRemoteUpdate $Root (Join-Path $Root '.agent-update-stage') -Direct:$Direct -Receipt $Receipt -CheckRequested ([ref]$requested)) { return 42 }
+                if ($requested) { return 43 }
                 return 0
             } catch { return 1 }
-        }).AddArgument($Root)
+        }).AddArgument($Root).AddArgument($Direct).AddArgument($receipt)
         $task = [pscustomobject]@{ Worker = $worker; Pending = $worker.BeginInvoke(); Received = $false;
-            Code = 1; Closed = $false; Stopping = $null }
+            Receipt = $receipt; Code = 1; Closed = $false; Stopping = $null }
         $task | Add-Member ScriptProperty HasExited { $this.Pending.IsCompleted -and (!$this.Stopping -or $this.Stopping.IsCompleted) }
         $task | Add-Member ScriptProperty ExitCode {
             if (-not $this.Pending.IsCompleted) { return $null }
             if (-not $this.Received) {
                 try {
                     $result = $this.Worker.EndInvoke($this.Pending)
-                    if (-not $this.Worker.HadErrors -and $result.Count -eq 1 -and $result[0] -in @(0, 1, 42)) {
+                    if (-not $this.Worker.HadErrors -and $result.Count -eq 1 -and $result[0] -in @(0, 1, 42, 43)) {
                         $this.Code = [int]$result[0]
                     }
                 } catch { $this.Code = 1 }
@@ -87,6 +90,11 @@ $pendingHealth = $false
 $reloadRequired = $false
 $healthySince = $null
 $nextUpdatePoll = [DateTime]::MinValue
+$directClock = [Diagnostics.Stopwatch]::StartNew()
+$directDue = 0
+$directRetry = 0
+$directPoll = $false
+$managementFirst = $true
 $stopRetrySeconds = 0
 $stallRetrySeconds = 0
 $loadedHelper = ''
@@ -130,7 +138,7 @@ try {
                 try {
                     $state = Read-AgentActionState $PSScriptRoot
                     if ($null -ne $state) {
-                        $currentEndpoint = Get-AgentManagementEndpoint $PSScriptRoot
+                        try { $currentEndpoint = Get-AgentManagementEndpoint $PSScriptRoot } catch { $currentEndpoint = $null }
                         if ($state.device -ine $currentEndpoint.Device -or "$($state.scope)" -cne "$($currentEndpoint.Scope)") { $state = $null }
                     }
                     if ($null -ne $state -and $state.action -eq 'uninstall' -and -not $state.confirmed) {
@@ -230,12 +238,24 @@ try {
                     $restartDelay = $stallRetrySeconds
                     break
                 }
-                if ($download -and -not $discardPoll -and -not $download.HasExited -and $downloadTimer.Elapsed.TotalSeconds -ge 30) {
+                if ($download -and -not $discardPoll -and -not $download.HasExited -and
+                    ($downloadTimer.Elapsed.TotalSeconds -ge 30 -or ($restartEvent -and $restartEvent.WaitOne(0)))) {
                     $discardPoll = $true
                     $download.Kill()
                 }
                 if ($null -ne $download -and $download.HasExited) {
-                    $ready = -not $discardPoll -and $download.ExitCode -eq 42
+                    $pollCode = if ($discardPoll) { 1 } else { $download.ExitCode }
+                    $ready = $pollCode -eq 42
+                    $receipt = $download.Receipt
+                    if ($directPoll) {
+                        if ($pollCode -eq 1) {
+                            $directRetry = [Math]::Min(1800, [Math]::Max(60, 2 * $directRetry))
+                            $directDue = $directClock.Elapsed.TotalSeconds + $directRetry
+                        } else {
+                            $directRetry = 0
+                            $directDue = $directClock.Elapsed.TotalSeconds + 1800
+                        }
+                    } elseif ($pollCode -eq 43) { $directDue = 0 }
                     $download.Dispose(); $download = $null
                     if ($discardPoll) {
                         $discardPoll = $false
@@ -245,6 +265,8 @@ try {
                     try {
                         $state = Read-AgentActionState $PSScriptRoot
                         if ($null -ne $state -and $state.result -eq 'pending') {
+                            try { $endpoint = Get-AgentManagementEndpoint $PSScriptRoot } catch { continue }
+                            if ($state.device -ine $endpoint.Device -or "$($state.scope)" -cne "$($endpoint.Scope)") { continue }
                             if ($state.action -eq 'uninstall') {
                                 $managementContext = Get-AgentRemovalContext $PSScriptRoot $state
                                 $installedVersion = $managementContext.Version
@@ -265,14 +287,22 @@ try {
                             $state = Read-AgentActionState $PSScriptRoot
                             if (($state -and -not $state.confirmed) -or ($restartEvent -and $restartEvent.WaitOne(0))) { continue }
                             $stage = Join-Path $PSScriptRoot '.agent-update-stage'
+                            if ($receipt) {
+                                $stamp = Join-Path $stage '.poll-receipt'
+                                Assert-AgentPlainPath $stamp
+                                if ([IO.File]::ReadAllText($stamp) -cne $receipt) { continue }
+                            }
                             $hub = Get-AgentHubBinding $PSScriptRoot
                             $scopePath = Join-Path $stage '.management-scope'
                             Assert-AgentPlainPath $scopePath
+                            if ($receipt -and -not [IO.File]::Exists($scopePath)) { throw 'Missing staged management scope' }
                             $scope = if ([IO.File]::Exists($scopePath)) { [IO.File]::ReadAllText($scopePath) }
                             if ("$($hub.Scope)" -cne "$($scope)") { throw 'Staged update belongs to a different binding' }
-                            $candidate = Test-AgentPackage $PSScriptRoot $stage (Get-AgentInstalledVersion $PSScriptRoot)
+                            $floor = [Math]::Max((Get-AgentInstalledVersion $PSScriptRoot), (Get-AgentFailedVersion $PSScriptRoot))
+                            $candidate = Test-AgentPackage $PSScriptRoot $stage $floor
+                            try { [IO.File]::Open("$control.stop", [IO.FileMode]::CreateNew).Dispose() }
+                            catch [IO.IOException] { if ([IO.File]::Exists("$control.stop")) { return }; throw }
                             try {
-                                Write-AgentDurable "$control.stop" ([byte[]]@(1))
                                 $stopStarted = $watch.Elapsed.TotalSeconds
                                 $stopped = $child.WaitForExit(15000) -or $child.WaitForExit(15000)
                                 if (-not $stopped) {
@@ -296,8 +326,10 @@ try {
                                 }
                                 $stopRetrySeconds = $delay
                                 $nextUpdatePoll = [DateTime]::UtcNow.AddSeconds($delay)
+                                if ($directPoll) { $directDue = $directClock.Elapsed.TotalSeconds + $delay }
                                 continue
                             }
+                            if ($restartEvent -and $restartEvent.WaitOne(0)) { $trayRestart = $true; break }
                             Install-AgentStagedUpdate $PSScriptRoot $stage
                             $stopRetrySeconds = 0
                             $pendingHealth = $true
@@ -311,22 +343,40 @@ try {
                     } finally { $guard.Dispose() }
                 }
                 if ($restartEvent -and $restartEvent.WaitOne(0) -and $null -eq $download) {
-                    Write-AgentDurable "$control.stop" ([byte[]]@(1))
+                    try { [IO.File]::Open("$control.stop", [IO.FileMode]::CreateNew).Dispose() }
+                    catch [IO.IOException] { if ([IO.File]::Exists("$control.stop")) { return }; throw }
                     $ownsStop = $true
                     [void]$child.WaitForExit(15000)
                     $trayRestart = $true
                     break
                 }
-                if ($null -eq $download -and [DateTime]::UtcNow -ge $nextUpdatePoll) {
-                    $nextUpdatePoll = [DateTime]::UtcNow.AddSeconds(15)
+                if ($null -eq $download -and ([DateTime]::UtcNow -ge $nextUpdatePoll -or $directClock.Elapsed.TotalSeconds -ge $directDue)) {
                     if (Test-Path -LiteralPath $updateHelper) {
                         try { $updatesEnabled = Test-AgentUpdateReady $PSScriptRoot } catch { $updatesEnabled = $false }
                     }
-                    if (-not $updatesEnabled) { continue }
+                    if (-not $updatesEnabled) {
+                        $directDue = $directClock.Elapsed.TotalSeconds + 15
+                        $nextUpdatePoll = [DateTime]::UtcNow.AddSeconds(15)
+                        continue
+                    }
                     try {
-                        $download = Start-AgentUpdateDownloader $PSScriptRoot
+                        $directPoll = $directClock.Elapsed.TotalSeconds -ge $directDue
+                        if ($directPoll -and ((Get-AgentInstalledVersion $PSScriptRoot) -lt 20261201130000 -or (Get-AgentHubBinding $PSScriptRoot))) {
+                            $directPoll = $false
+                            $directDue = $directClock.Elapsed.TotalSeconds + 1800
+                        }
+                        # Give a known board one chance to deliver queued actions. A failed or
+                        # timed-out management turn cannot defer an overdue release check again.
+                        if ($directPoll -and $managementFirst -and [DateTime]::UtcNow -ge $nextUpdatePoll -and
+                            [IO.File]::Exists((Join-Path $PSScriptRoot 'controller-endpoint.json'))) { $directPoll = $false }
+                        $managementFirst = $directPoll
+                        if ($directPoll) { $directDue = $directClock.Elapsed.TotalSeconds + 60 }
+                        else { $nextUpdatePoll = [DateTime]::UtcNow.AddSeconds(15) }
+                        $download = Start-AgentUpdateDownloader $PSScriptRoot $directPoll
                         $downloadTimer = [Diagnostics.Stopwatch]::StartNew()
                     } catch {
+                        if ($directPoll) { $directDue = $directClock.Elapsed.TotalSeconds + 60 }
+                        $nextUpdatePoll = [DateTime]::UtcNow.AddSeconds(15)
                         try { Add-Content -LiteralPath $LogPath -Value "Update download launch failed: $($_.Exception.Message)" } catch { }
                     }
                 }
@@ -361,6 +411,11 @@ try {
         }
         catch { $message = "worker launch failed: $($_.Exception.Message); retrying in 10 seconds" }
         finally {
+            # A ready notification belongs to the worker generation that launched the poll.
+            if ($download -and -not $discardPoll) {
+                $discardPoll = $true
+                if (-not $download.HasExited) { $download.Kill() }
+            }
             if ($restartEvent) { $restartEvent.Dispose() }
             if ($null -ne $child) {
                 if (-not $child.HasExited) {

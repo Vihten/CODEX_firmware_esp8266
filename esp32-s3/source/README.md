@@ -543,12 +543,18 @@ partition when updating the app without erasing flash.
 
 ## Local Agent Updates
 
-Remote updates are separate from controller OTA. The local publisher
-builds a signed release using `tool/build_agent_release.ps1`. Export firmware
-with `CLOCK_AGENT_RELEASE_DIR` pointing to that release directory to embed its
-manifest and ZIP in the verified LittleFS web tree. No agent package means the
-update controls remain disabled. The controller never downloads executable
-code from a user-supplied URL and never runs Windows commands.
+Windows agents and ESP32-S3 firmware have independent release channels in the
+same GitHub repository. The controller follows the ESP32-S3 OTA manifest.
+Beginning with Windows agent 20261201130000, controller-managed PCs check
+`windows/agent/manifest.json` themselves and verify the publisher signature
+and package digest before installation. A Windows-only release can update
+`windows/agent/` without rebuilding the ESP32-S3 image. The portal button
+requests an immediate agent-side check on the next authenticated poll.
+
+Older PCs can migrate using the embedded signed bootstrap package. To include
+that package when exporting firmware, set `CLOCK_AGENT_RELEASE_DIR` to the
+signed release directory. Alternatively, extract the Windows bootstrap ZIP
+on the PC and run `update_codex_lan_agent.cmd` as its existing Windows user.
 
 Each controller keeps an internal 128-bit channel seed in NVS, generated before
 rendering or Wi-Fi starts using an explicitly enabled hardware entropy source.
@@ -562,9 +568,9 @@ controller identity and matching account. No setup helper or operator key is
 needed. Its per-agent credential is cached privately. The agent needs no inbound
 listening port. Request an update with the visible button under that agent's
 portal section. Only known online agents with a recent authenticated poll are
-eligible. Requests expire after ten minutes and are not persisted across a
-controller restart. Queued is not installed: the portal waits for a committed
-new version to be reported.
+eligible. Requests are held in controller memory. An acknowledged check request
+means the PC received the instruction. The reported agent version is the
+indicator of a completed installation.
 
 Browser requests for a signed agent update require the portal's password session.
 Automatic machine enrollment has no operator authentication. HTTP does not encrypt
@@ -579,7 +585,7 @@ Windows updater. The publisher private key stays on the publishing PC, outside
 the workspace, firmware and archives. Never lose it without planning a manual
 trust-key replacement on every enrolled agent.
 
-After an authenticated poll, the controller serves the appropriate signed
+For the embedded migration path, the controller serves the appropriate signed
 manifest and ZIP at the installed updater's original `/agent-update/` URLs.
 Eight-file updaters install the migration release first. That release then
 requests the ten-file package at `/agent-update-final/`. One operator request

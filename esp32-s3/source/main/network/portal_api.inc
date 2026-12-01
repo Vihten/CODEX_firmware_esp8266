@@ -345,15 +345,18 @@ esp_err_t portalStatus(httpd_req_t *request) {
     number(item, "remaining", agent.present ? agent.remaining : -1);
     boolean(item, "quota_source", agent.present && agent.quotaForPairedAccount);
     const auto *update = view.agentUpdates.find(agent.clientId);
-    const uint64_t next = update ? agent_update::agentUpdateTarget(update->version, agent_release::version) : 0;
+    const bool github = update && update->githubChecks();
+    const uint64_t next = update && !github ? agent_update::agentUpdateTarget(update->version, agent_release::version) : 0;
     number(item, "agent_version", update ? double(update->version) : 0);
-    boolean(item, "update_capable", update && view.agentUpdateKeyReady && agent_release::version &&
+    boolean(item, "update_capable", update && view.agentUpdateKeyReady && (github || agent_release::version) &&
         uptimeMs() - update->polledAt < agent_update::freshMs);
     boolean(item, "update_pending", view.agentUpdates.target(agent.clientId, uptimeMs()) != 0);
+    boolean(item, "github_check", github);
+    boolean(item, "check_issued", github && update->checkCounter);
     number(item, "update_target", double(next));
-    boolean(item, "update_expired", update && next && update->updateExpired);
+    boolean(item, "update_expired", update && (github || next) && update->updateExpired);
     boolean(item, "update_failed", update && next && update->failed >= next);
-    boolean(item, "update_available", update && next > update->failed);
+    boolean(item, "update_available", update && update->canRequest(agent_release::version));
     boolean(item, "management_capable", update && update->management && view.agentUpdateKeyReady &&
         uptimeMs() - update->polledAt < agent_update::freshMs);
     number(item, "management_state", update ? update->actionState : 0);
@@ -881,7 +884,7 @@ esp_err_t agentUpdatePost(httpd_req_t *request, bool (*grantArtifact)(httpd_req_
   } else {
     command.kind = CommandKind::AgentUpgrade;
     const auto *entry = view.agentUpdates.find(command.clientId);
-    if (!entry || agent_update::agentUpdateTarget(entry->version, agent_release::version) <= entry->failed ||
+    if (!entry || !entry->canRequest(agent_release::version) ||
         uptimeMs() - entry->polledAt >= agent_update::freshMs || entry->actionState == 1)
       return error(request, "409 Conflict", "Agent update channel is not ready.");
   }
@@ -891,9 +894,23 @@ esp_err_t agentUpdatePost(httpd_req_t *request, bool (*grantArtifact)(httpd_req_
   xSemaphoreGive(viewMutex);
   if (!queued) return error(request, "503 Service Unavailable", "Update queue unavailable.");
   if (poll) {
-    // Apply the queued poll to the snapshot to answer the first authenticated poll immediately.
+    // Legacy artifact offers can be calculated from the snapshot.
     uint64_t target = 0;
-    if (knownAgent(view.control, client))
+    if (command.agentVersion >= agent_update::githubCheckVersion) {
+      // The owner consumes a one-shot request. Sign only its decision for this nonce.
+      const uint32_t started = uptimeMs();
+      for (;;) {
+        if (snapshot(view)) {
+          const auto *entry = view.agentUpdates.find(client);
+          if (entry && entry->version == command.agentVersion && entry->lastCounter == command.agentNonceCounter) {
+            target = !command.agentActionAck && entry->checkCounter == command.agentNonceCounter ? agent_update::checkNow : 0;
+            break;
+          }
+        }
+        if (uptimeMs() - started >= 500) return error(request, "503 Service Unavailable", "Agent poll busy; retry.");
+        vTaskDelay(1);
+      }
+    } else if (knownAgent(view.control, client))
       target = view.agentUpdates.poll(command.clientId, command.agentVersion, uptimeMs(), command.agentNonceCounter,
           command.agentFailedVersion, command.agentManagement, command.agentActionAck, command.agentActionResult,
           agent_release::version);

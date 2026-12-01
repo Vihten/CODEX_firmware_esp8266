@@ -82,7 +82,31 @@ void checkSleepingAgent(uint32_t start) {
   assert(poll(3, retry + 1, 3) == 0 && !table.request(3, release, retry + 1));
 }
 
+void checkGithubRequests(uint64_t version, uint64_t release) {
+  using namespace agent_update;
+  Table table;
+  auto poll = [&](uint64_t nonce, uint32_t time) {
+    return table.poll(1, version, time, nonce, version + 100, true, 0, 0, release);
+  };
+  assert(!poll(10, 100) && !table.target(1, 100));
+  assert(table.request(1, release, 101) && table.request(1, release, 102));
+  assert(table.find(1)->requestedAt == 101 && table.target(1, 102) == checkNow);
+  assert(!table.requestAction(1, Action::Rename, 5, "PC", 102));
+  assert(!poll(10, 103) && table.target(1, 103) == checkNow);
+  assert(poll(11, 104) == checkNow && !table.target(1, 104));
+  assert(!poll(11, 105) && !poll(12, 106) && table.find(1)->version == version);
+  assert(table.request(1, release, 107));
+  assert(!poll(13, 107 + requestMs) && table.find(1)->updateExpired);
+  assert(table.request(1, release, 108 + requestMs));
+  assert(poll(14, 109 + requestMs) == checkNow && !table.find(1)->updateExpired);
+  assert(!table.request(1, release, 109 + requestMs + freshMs));
+  httpd_req_t req{"/agent-update-poll", 0, {}};
+  assert(downloadTarget(&req, version, checkNow, release, grantAgentArtifact) == checkNow);
+}
+
 int main() {
+  checkGithubRequests(agent_update::githubCheckVersion, 0);
+  checkGithubRequests(agent_update::githubCheckVersion + 1, agent_update::githubCheckVersion + 2);
   checkSleepingAgent(100);
   checkSleepingAgent(UINT32_MAX - agent_update::requestMs / 2);
   checkSleepingAgent(UINT32_MAX - agent_update::requestMs - 100);

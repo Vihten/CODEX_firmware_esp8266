@@ -74,10 +74,17 @@ public:
 void writeAgentUpgrade(Html &html, const View &view, uint32_t id, bool online) {
   const auto *entry = view.agentUpdates.find(id);
   const uint64_t next = entry ? agent_update::agentUpdateTarget(entry->version, agent_release::version) : 0;
-  const bool ready = online && view.agentUpdateKeyReady && agent_release::version && entry &&
+  const bool github = entry && entry->githubChecks();
+  const bool ready = online && view.agentUpdateKeyReady && (github || agent_release::version) && entry &&
       uptimeMs() - entry->polledAt < agent_update::freshMs;
   html.file("templates/agent/update-open.html");
   if (!entry) html.text("Очікування агента з підтримкою оновлень");
+  else if (github) {
+    if (view.agentUpdates.target(id, uptimeMs())) html.text("Запит у черзі. Агент перевірить GitHub під час наступного опитування.");
+    else if (entry->updateExpired) html.text("Час очікування минув. Можна повторити перевірку GitHub.");
+    else if (entry->checkCounter) html.text("Контролер видав запит на перевірку GitHub.");
+    else html.format("Версія агента %llu", (unsigned long long)entry->version);
+  }
   else if (next && entry->failed >= next) html.text("Агент заблокував повтор після помилки. Запустіть підписаний інсталятор (bootstrap) вручну на цьому ПК.");
   else if (view.agentUpdates.target(id, uptimeMs())) html.format("Установлено %llu. Очікуємо підтвердження версії %llu від ПК.",
       (unsigned long long)entry->version, (unsigned long long)next);
@@ -88,8 +95,9 @@ void writeAgentUpgrade(Html &html, const View &view, uint32_t id, bool online) {
   else html.format("Версія %llu · доступна %llu", (unsigned long long)entry->version, (unsigned long long)agent_release::version);
   html.render("templates/agent/update-form.html", [&](unsigned token) {
     if (!token) html.format("%08lX", (unsigned long)id);
-    else if (token == 1) html.attribute(ready && next > entry->failed && entry->actionState != 1 &&
+    else if (token == 1) html.attribute(ready && entry->canRequest(agent_release::version) && entry->actionState != 1 &&
         !view.agentUpdates.target(id, uptimeMs()) ? "" : "@disabled");
+    else if (token == 2) html.text(github ? "Перевірити GitHub" : "Оновити");
   });
   const bool managementReady = ready && entry->management && entry->actionState != 1 && !view.agentUpdates.target(id, uptimeMs());
   html.file("templates/agent/manage-open.html");

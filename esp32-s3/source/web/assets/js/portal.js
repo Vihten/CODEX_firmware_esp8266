@@ -1037,7 +1037,12 @@
         const updates = agent && agent.update_capable === true;
         const pending = agent && agent.update_pending === true;
         const available = agent && agent.update_available === true;
+        const github = agent && agent.github_check === true;
+        text('.agent-upgrade button[type=submit]', github ? 'Перевірити GitHub' : 'Оновити', row);
         text('[data-agent-update-state]', !agent || !agent.agent_version ? 'Очікування агента з підтримкою оновлень' :
+          github ? (pending ? 'Запит у черзі. Агент перевірить GitHub під час наступного опитування.' :
+            agent.update_expired ? 'Час очікування минув. Можна повторити перевірку GitHub.' :
+            agent.check_issued ? 'Контролер видав запит на перевірку GitHub.' : `Версія агента ${agent.agent_version}`) :
           agent.update_failed === true ? 'Агент заблокував повтор після помилки. Запустіть підписаний інсталятор (bootstrap) вручну на цьому ПК.' :
           pending ? (Number.isSafeInteger(agent.update_target) && agent.update_target > agent.agent_version ?
             `Установлено ${agent.agent_version}. Очікуємо підтвердження версії ${agent.update_target} від ПК.` :
@@ -1056,7 +1061,7 @@
         all('.agent-rename button,.agent-rename input[name=name],.agent-uninstall button,.agent-uninstall input[type=checkbox]', row).forEach(control => { control.disabled = !canManage; });
         text('[data-agent-tools-label]', managing || pending ? 'Керування · команда в черзі' :
           agent && (agent.update_failed || managementState === 3 || managementState === 4) ? 'Керування · потрібна увага' :
-          available ? 'Керування · доступне оновлення' : 'Керування агентом', row);
+          available && !github ? 'Керування · доступне оновлення' : 'Керування агентом', row);
         if (agent && typeof agent.name === 'string') all('form.agent-uninstall', row).forEach(form => {
           form.dataset.confirm = `Видалити агента «${agent.name}» (${id}) з його ПК та вимкнути автозапуск? Ім’я, налаштування та статистика залишаться для повторного встановлення.`;
         });

@@ -467,7 +467,7 @@ Concrete manual bootstrap directory layout:
   Do not copy any existing installed agent state into this bootstrap directory.
   Install/update manually once. The extracted agent-version.txt must be kept
   beside the matching extracted release scripts, never replaced with a source
-  version file. The default repository source version is 1.
+  version file. The first direct-check release is 20261201130000.
 
 The source directory deliberately contains no public XML. The installer also
 looks for ../../build/agent-release/agent-update-public.xml when run from source,
@@ -479,8 +479,16 @@ name/color/controller changes retain their existing manual semantics.
 Before enrollment, controller-endpoint.json must already pin Host, HttpPort,
 Account 53197668 and Device through ordinary controller discovery/binding.
 Telemetry discovery and pinning retain their existing behavior, including DHCP
-host refresh for the pinned device. Update readiness requires helpers, public key,
-version and pinned endpoint; it does not require a cached enrollment identity.
+host refresh for the pinned device. From version 20261201130000, agents with the
+update helpers, installed version and trusted public key check GitHub at supervisor
+startup, even before discovery or enrollment. A successful check schedules the
+next check 30 minutes later. Errors retry after 1, 2, 4, 8, 16 and then 30 minutes.
+Management and release checks take separate turns. Each runspace has a 30-second
+watchdog and must exit before another starts. Unconfirmed management actions
+take priority over staging and installation.
+
+An explicitly imported Windows hub controls release selection and delivery for
+its bound agents. An invalid or missing required hub pin suspends polling.
 
 After installing the bootstrap once, use the controller web update button.
 No operator key, enrollment command, or additional setup step is required.
@@ -498,7 +506,7 @@ agent comes online. No controller discovery or binding changes are required.
 The identity is never distributed, packaged, backed up or rolled back by updates.
 The installer preserves existing identity state, metadata and configuration.
 
-Every 15 seconds a separate downloader process first POSTs /agent-update-challenge:
+A background runspace normally polls management every 15 seconds. It first POSTs /agent-update-challenge:
   client=<8HEX>&account=53197668
 The response {device,nonce} must match the pinned device and contain exactly
 32 lowercase hex nonce characters. This opaque controller-issued challenge binds
@@ -525,8 +533,14 @@ Response MAC uses UTF8 exact:
 Nonce echo, device pin and constant-time MAC comparison are mandatory before action.
 Polls never transmit a secret and never report a provisional version. Network
 redirects, proxy routing, URLs/commands supplied by a response are not supported.
-Downloads use only /agent-update/manifest.json and /agent-update/package.zip at
-the same pinned host/port captured for that poll.
+For board-managed agents starting at 20261201130000, numeric target 1 in an
+authenticated poll reply requests one immediate GitHub check. Target 0 is idle.
+The board must consume the trigger once and offer older clients an explicit
+embedded release version. Removal acknowledgments never schedule release work.
+Capable agents fetch only manifest.json and package.zip from
+https://raw.githubusercontent.com/Vihten/CODEX_firmware_esp8266/main/windows/agent/
+with an 8192-byte manifest cap and a package cap equal to the signed size.
+Hub offers and legacy board offers use the pinned host's /agent-update/ paths.
 
 Manifest: {schema:1,version:<safe integer>,size:<ZIP bytes>,sha256:<lowerhex>,signature:<base64>}.
 Signature: RSA-SHA256/PKCS#1 v1.5 over UTF8 exact:
@@ -579,6 +593,7 @@ Ordinary failures retry after 15 seconds with bounded exponential backoff;
 server rate-limit delays are respected. Unknown or stale quota is never 100%.
 
 Isolated updater tests (no installed-agent access or upgrade payload execution):
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\test_direct_release.ps1
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\test_remote_update.ps1
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\test_update_supervisor.ps1
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\test_update_supervisor.ps1 -Scenario Healthy

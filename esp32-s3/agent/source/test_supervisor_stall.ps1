@@ -25,6 +25,7 @@ function Open-AgentPollLock { [IO.MemoryStream]::new() }
 function Get-AgentHubBinding {}
 function Assert-AgentPlainPath {}
 function Get-AgentInstalledVersion { 1 }
+function Get-AgentFailedVersion { 0 }
 function Test-AgentPackage { [pscustomobject]@{Version=2} }
 function Install-AgentStagedUpdate { `$fixture.Installs++ }
 function Write-AgentDurable(`$Path, `$Bytes) { [IO.File]::WriteAllBytes(`$Path, `$Bytes) }

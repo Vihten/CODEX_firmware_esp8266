@@ -6,9 +6,8 @@ function Get-AgentCodeFiles {
 }
 
 function Test-AgentUpdateReady([string]$Root) {
-    try { $hub = Get-AgentHubBinding $Root } catch { return $false }
-    $endpointFile = if ($hub) { 'hub-management.json' } else { 'controller-endpoint.json' }
-    foreach ($name in @('agent_update.ps1', 'agent_update_download.ps1', 'agent_update_restart.ps1', 'agent-update-public.xml', 'agent-version.txt', $endpointFile)) {
+    try { [void](Get-AgentHubBinding $Root) } catch { return $false }
+    foreach ($name in @('agent_update.ps1', 'agent_update_download.ps1', 'agent_update_restart.ps1', 'agent-update-public.xml', 'agent-version.txt')) {
         $path = Join-Path $Root $name
         Assert-AgentPlainPath $path
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
@@ -72,16 +71,24 @@ function Get-AgentInstalledVersion([string]$Root) {
     ConvertTo-AgentVersion ([decimal]$raw)
 }
 
-function Test-AgentPackage([string]$Root, [string]$Stage, [long]$InstalledVersion) {
-    foreach ($path in @($Root, $Stage, (Join-Path $Root 'agent-update-public.xml'), (Join-Path $Stage 'manifest.json'), (Join-Path $Stage 'package.zip'))) { Assert-AgentPlainPath $path }
-    $manifestPath = Join-Path $Stage 'manifest.json'
-    if ((Get-Item -LiteralPath $manifestPath).Length -gt 8192) { throw 'Manifest too large' }
-    $m = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
-    if ($m.schema -is [string] -or $m.schema -is [bool] -or $m.schema -ne 1 -or (($m.PSObject.Properties.Name | Sort-Object) -join ',') -cne 'schema,sha256,signature,size,version') { throw 'Manifest schema' }
+function Get-AgentFailedVersion([string]$Root) {
+    $path = Join-Path $Root '.agent-update-failed-version.txt'
+    Assert-AgentPlainPath $path
+    if (-not [IO.File]::Exists($path)) { return 0L }
+    $raw = [IO.File]::ReadAllText($path).Trim()
+    if ($raw -cnotmatch '\A[0-9]+\z') { throw 'Invalid failed release state' }
+    ConvertTo-AgentVersion ([decimal]$raw)
+}
+
+function Read-AgentSignedManifest([string]$Root, [byte[]]$Bytes) {
+    if ($Bytes.Length -gt 8192) { throw 'Manifest too large' }
+    Assert-AgentPlainPath (Join-Path $Root 'agent-update-public.xml')
+    $m = [Text.Encoding]::UTF8.GetString($Bytes) | ConvertFrom-Json
+    if (($m.schema -isnot [int] -and $m.schema -isnot [long]) -or $m.schema -ne 1 -or (($m.PSObject.Properties.Name | Sort-Object) -join ',') -cne 'schema,sha256,signature,size,version') { throw 'Manifest schema' }
+    if ($m.version -isnot [int] -and $m.version -isnot [long]) { throw 'Manifest version' }
     $version = ConvertTo-AgentVersion $m.version
-    if ($version -le $InstalledVersion) { throw 'Downgrade or replay' }
-    if ($m.size -is [string] -or $m.size -is [bool] -or [string]$m.size -cnotmatch '\A[0-9]+\z' -or $m.size -lt 1 -or $m.size -gt 524288) { throw 'Package size bound' }
-    if ($m.sha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Invalid digest' }
+    if (($m.size -isnot [int] -and $m.size -isnot [long]) -or $m.size -lt 1 -or $m.size -gt 524288) { throw 'Package size bound' }
+    if ($m.signature -isnot [string] -or $m.sha256 -isnot [string] -or $m.sha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Invalid digest' }
     $rsa = [Security.Cryptography.RSACryptoServiceProvider]::new()
     $rsa.PersistKeyInCsp = $false
     try {
@@ -90,6 +97,16 @@ function Test-AgentPackage([string]$Root, [string]$Stage, [long]$InstalledVersio
         $signed = [Text.Encoding]::UTF8.GetBytes("LFAU1`n$version`n$($m.size)`n$($m.sha256)`n")
         if (-not $rsa.VerifyData($signed, 'SHA256', [Convert]::FromBase64String($m.signature))) { throw 'Invalid signature' }
     } finally { $rsa.Dispose() }
+    return $m
+}
+
+function Test-AgentPackage([string]$Root, [string]$Stage, [long]$InstalledVersion) {
+    foreach ($path in @($Root, $Stage, (Join-Path $Root 'agent-update-public.xml'), (Join-Path $Stage 'manifest.json'), (Join-Path $Stage 'package.zip'))) { Assert-AgentPlainPath $path }
+    $manifestPath = Join-Path $Stage 'manifest.json'
+    if ((Get-Item -LiteralPath $manifestPath).Length -gt 8192) { throw 'Manifest too large' }
+    $m = Read-AgentSignedManifest $Root ([IO.File]::ReadAllBytes($manifestPath))
+    $version = $m.version
+    if ($version -le $InstalledVersion) { throw 'Downgrade or replay' }
     $zipPath = Join-Path $Stage 'package.zip'
     if ((Get-Item -LiteralPath $zipPath).Length -ne $m.size -or (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $m.sha256) { throw 'Package digest/size mismatch' }
     Add-Type -AssemblyName System.IO.Compression
@@ -144,7 +161,8 @@ function Restore-AgentUpdate([string]$Root) {
 
 function Install-AgentStagedUpdate([string]$Root, [string]$Stage) {
     if (Test-Path -LiteralPath (Join-Path $Root '.agent-update-journal.json')) { throw 'Recovery required' }
-    $package = Test-AgentPackage $Root $Stage (Get-AgentInstalledVersion $Root)
+    $floor = [Math]::Max((Get-AgentInstalledVersion $Root), (Get-AgentFailedVersion $Root))
+    $package = Test-AgentPackage $Root $Stage $floor
     $backup = Join-Path $Root '.agent-update-backup'
     Assert-AgentPlainPath $backup
     [void][IO.Directory]::CreateDirectory($backup)
@@ -303,15 +321,47 @@ function Get-AgentRemovalContext([string]$Root,$State) {
     [pscustomobject]@{Version=$version;Endpoint=$endpoint;Identity=$identity}
 }
 
-function Save-AgentRemoteUpdate([string]$Root, [string]$Stage, $Context = $null) {
+function Save-AgentReleaseFiles([string]$Root, [string]$Stage, [string]$Base, [long]$Version,
+    [long]$Target, [string]$Scope, [string]$Receipt) {
+    $bytes = Invoke-AgentUpdateRequest "$Base/manifest.json" '' 8192
+    $manifest = Read-AgentSignedManifest $Root $bytes
+    if ($Target -and $Target -ne $manifest.version) { throw 'Target version mismatch' }
+    if ($manifest.version -le [Math]::Max($Version, (Get-AgentFailedVersion $Root))) { return $false }
+    $zip = Invoke-AgentUpdateRequest "$Base/package.zip" '' $manifest.size
+    Assert-AgentPlainPath $Stage
+    [void][IO.Directory]::CreateDirectory($Stage)
+    $stamp = Join-Path $Stage '.poll-receipt'
+    Assert-AgentPlainPath $stamp
+    [IO.File]::Delete($stamp)
+    Write-AgentDurable (Join-Path $Stage 'manifest.json') $bytes
+    Write-AgentDurable (Join-Path $Stage 'package.zip') $zip
+    [void](Test-AgentPackage $Root $Stage $Version)
+    Write-AgentDurable (Join-Path $Stage '.management-scope') ([Text.Encoding]::ASCII.GetBytes($Scope))
+    Write-AgentDurable $stamp ([Text.Encoding]::ASCII.GetBytes($Receipt))
+    return $true
+}
+
+function Save-AgentRemoteUpdate([string]$Root, [string]$Stage, $Context = $null,
+    [switch]$Direct, [ref]$CheckRequested, [string]$Receipt = '') {
+    if ($null -ne $CheckRequested) { $CheckRequested.Value = $false }
     $guard = Open-AgentManagementGuard $Root
     try {
         $pollLock = Open-AgentPollLock $Root
-        try { Invoke-AgentBoundPoll $Root $Stage $Context } finally { $pollLock.Dispose() }
+        try {
+            if ($Direct) {
+                if ($null -ne $Context -or (Get-AgentHubBinding $Root)) { return $false }
+                $version = Get-AgentInstalledVersion $Root
+                if ($version -lt 20261201130000) { return $false }
+                $state = Read-AgentActionState $Root
+                if (($state -and -not $state.confirmed) -or [IO.File]::Exists((Join-Path $Root '.agent-update-journal.json'))) { return $false }
+                return Save-AgentReleaseFiles $Root $Stage 'https://raw.githubusercontent.com/Vihten/CODEX_firmware_esp8266/main/windows/agent' $version 0 '' $Receipt
+            }
+            Invoke-AgentBoundPoll $Root $Stage $Context $CheckRequested $Receipt
+        } finally { $pollLock.Dispose() }
     } finally { $guard.Dispose() }
 }
 
-function Invoke-AgentBoundPoll([string]$Root, [string]$Stage, $Context) {
+function Invoke-AgentBoundPoll([string]$Root, [string]$Stage, $Context, $CheckRequested, [string]$Receipt) {
     $random = [byte[]]::new(16)
     $rng = [Security.Cryptography.RNGCryptoServiceProvider]::new()
     try { $rng.GetBytes($random) } finally { $rng.Dispose() }
@@ -334,16 +384,8 @@ function Invoke-AgentBoundPoll([string]$Root, [string]$Stage, $Context) {
             $challenge = [Text.Encoding]::UTF8.GetString($challengeBytes) | ConvertFrom-Json
             if ($challenge.device -ine $endpoint.Device -or $challenge.nonce -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Controller challenge rejected' }
             $nonce = $challenge.nonce + $clientNonce
-            $failedPath = Join-Path $Root '.agent-update-failed-version.txt'
-            Assert-AgentPlainPath $failedPath
-            $failed = 0L
-            if (Test-Path -LiteralPath $failedPath) {
-                $failedText = [IO.File]::ReadAllText($failedPath).Trim()
-                if ($failedText -cnotmatch '\A[0-9]+\z') { throw 'Invalid failed release state' }
-                $recorded = ConvertTo-AgentVersion ([decimal]$failedText)
-                # A successful committed release is not a failure report.
-                if ($recorded -gt $version) { $failed = $recorded }
-            }
+            $failed = Get-AgentFailedVersion $Root
+            if ($failed -le $version) { $failed = 0L }
             $failureMessage = if ($failed -gt 0) { "FAILED`n$failed`n" } else { '' }
             $failureField = if ($failed -gt 0) { "&failed=$failed" } else { '' }
             $actionState = Read-AgentActionState $Root
@@ -384,16 +426,12 @@ function Invoke-AgentBoundPoll([string]$Root, [string]$Stage, $Context) {
     if ($null -ne $pendingAction -and -not $pendingAction.confirmed) { return $false }
     if ($reply.version -eq 0) { return $false }
     $target = ConvertTo-AgentVersion $reply.version
-    if ($target -le $version) { return $false }
-    if ($failed -gt 0 -and $target -le $failed) { return $false }
-    Assert-AgentPlainPath $Stage
-    [void][IO.Directory]::CreateDirectory($Stage)
-    Write-AgentDurable (Join-Path $Stage 'manifest.json') (Invoke-AgentUpdateRequest "$base/agent-update/manifest.json" '' 8192)
-    Write-AgentDurable (Join-Path $Stage 'package.zip') (Invoke-AgentUpdateRequest "$base/agent-update/package.zip" '' 524288)
-    $package = Test-AgentPackage $Root $Stage $version
-    if ($package.Version -ne $target) { throw 'Target version mismatch' }
-    Write-AgentDurable (Join-Path $Stage '.management-scope') ([Text.Encoding]::ASCII.GetBytes([string]$hub.Scope))
-    $true
+    if (-not $hub -and $version -ge 20261201130000) {
+        if ($target -eq 1 -and $null -ne $CheckRequested) { $CheckRequested.Value = $true }
+        return $false
+    }
+    if ($target -le $version -or $target -le $failed) { return $false }
+    return Save-AgentReleaseFiles $Root $Stage "$base/agent-update" $version $target ([string]$hub.Scope) $Receipt
 }
 
 function ConvertFrom-AgentHex([string]$Hex) {
@@ -405,7 +443,7 @@ function ConvertFrom-AgentHex([string]$Hex) {
 
 function Test-AgentPollAuthentication($Reply, [string]$Device, [string]$Client, [string]$Nonce, [string]$Secret) {
     if ($Reply.device -ine $Device -or $Reply.nonce -cne $Nonce -or $Reply.mac -cnotmatch '\A[0-9a-f]{64}\z' -or
-        $Reply.version -is [string] -or $Reply.version -is [bool] -or [string]$Reply.version -cnotmatch '\A[0-9]+\z' -or
+        ($Reply.version -isnot [int] -and $Reply.version -isnot [long]) -or [string]$Reply.version -cnotmatch '\A[0-9]+\z' -or
         [decimal]$Reply.version -gt 9007199254740991) { throw 'Unauthenticated poll response' }
     $hmac = [Security.Cryptography.HMACSHA256]::new((ConvertFrom-AgentHex $Secret))
     $actionMessage = Get-AgentActionMessage $Reply

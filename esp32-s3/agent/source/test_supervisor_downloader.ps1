@@ -94,12 +94,13 @@ try {
     # Real production adapter, harmless helper fixture: no network, signing or
     # installed updater actions. Preserve staged/no-update/error result semantics.
     $fixture = @'
-function Save-AgentRemoteUpdate([string]$Root, [string]$Stage) {
+function Save-AgentRemoteUpdate([string]$Root, [string]$Stage, [ref]$CheckRequested) {
     if ($Stage -cne (Join-Path $Root '.agent-update-stage')) { throw 'Wrong staging directory' }
     [IO.File]::WriteAllText((Join-Path $Root 'probe.json'), (@{
         Root = $Root; Pid = $PID; Version = $PSVersionTable.PSVersion.ToString()
     } | ConvertTo-Json -Compress))
     $scenario = [IO.File]::ReadAllText((Join-Path $Root 'scenario.txt'))
+    if ($scenario -eq '43') { $CheckRequested.Value = $true; return $false }
     if ($scenario -eq '42') { return $true }
     if ($scenario -eq '0') { return $false }
     if ($scenario -eq '1') { throw 'Simulated download failure' }
@@ -114,7 +115,7 @@ function Save-AgentRemoteUpdate([string]$Root, [string]$Stage) {
 '@
     [IO.File]::WriteAllText((Join-Path $root 'agent_update.ps1'), $fixture)
     $baselineHosts = @($monitor.HostsFor($PID))
-    foreach ($expectedExit in @(42, 0, 1)) {
+    foreach ($expectedExit in @(42, 43, 0, 1)) {
         [IO.File]::WriteAllText((Join-Path $root 'scenario.txt'), [string]$expectedExit)
         $process = Start-AgentUpdateDownloader $root
         if ($process -is [Diagnostics.Process]) { throw 'Updater still launches an OS process' }
@@ -150,7 +151,7 @@ function Save-AgentRemoteUpdate([string]$Root, [string]$Stage) {
     $process.Dispose(); $process = $null
     $newHosts = @($monitor.HostsFor($PID) | Where-Object { $_ -notin $baselineHosts })
     if ($newHosts.Count) { throw "Runspace update allocated conhost PID(s): $newHosts" }
-    Write-Host "PASS: native old-subprocess positive control creates conhost; production runspace creates zero conhosts; same PID=$PID PowerShell=$($PSVersionTable.PSVersion); exit codes 42/0/1; asynchronous cancellation; idempotent cleanup; literal spaced root. No installed agent/network/update actions."
+    Write-Host "PASS: native old-subprocess positive control creates conhost; production runspace creates zero conhosts; same PID=$PID PowerShell=$($PSVersionTable.PSVersion); exit codes 42/43/0/1; asynchronous cancellation; idempotent cleanup; literal spaced root. No installed agent/network/update actions."
 } finally {
     if ($null -ne $control) {
         if (-not $control.HasExited) { $control.Kill(); $control.WaitForExit() }

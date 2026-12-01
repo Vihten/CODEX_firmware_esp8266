@@ -84,6 +84,8 @@ try {
         $expected = if ($name -eq 'agent-version.txt') { '1' } else { "ORIGINAL $name" }
         Assert ([IO.File]::ReadAllText((Join-Path $root $name)) -ceq $expected) 'Original code restored'
     }
+    Reject { Install-AgentStagedUpdate $root $stage } 'Retry of a failed version rejected at install'
+    [IO.File]::Delete($failurePath)  # Begin independent fault-injection scenario.
     # Inject an I/O fault after the durable journal exists, then allow recovery writes.
     $originalWriter = ${function:Write-AgentDurable}
     $script:injected = $false
@@ -93,6 +95,8 @@ try {
     }
     Reject { Install-AgentStagedUpdate $root $stage } 'Partial install failure'
     Set-Item Function:Write-AgentDurable $originalWriter
+    Assert $script:injected 'Partial-write fault reached'
+    [IO.File]::Delete($failurePath)
     Assert ((Get-AgentInstalledVersion $root) -eq 1) 'Partial failure recovered'
     foreach ($name in $state.Keys) { Assert ($state[$name] -ceq (Get-FileHash -LiteralPath (Join-Path $root $name)).Hash) "Preserved bytes $name" }
     Install-AgentStagedUpdate $root $stage

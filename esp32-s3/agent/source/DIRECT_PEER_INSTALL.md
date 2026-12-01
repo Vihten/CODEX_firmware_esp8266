@@ -1,5 +1,18 @@
 # Direct peer chat on Windows
 
+## Незалежні оновлення Windows-агента
+
+Для переходу з попередньої версії один раз оновіть агент через вебсторінку
+табло з перехідною прошивкою або розпакуйте [Windows-архів](https://github.com/Vihten/CODEX_firmware_esp8266/raw/refs/heads/main/windows/agent/bootstrap.zip)
+і запустіть `update_codex_lan_agent.cmd` під користувачем Windows, який
+встановив агент.
+
+Починаючи з версії `20261201130000`, агент, прив’язаний до табло, сам
+перевіряє підписані оновлення в `windows/agent/` на GitHub. Для цього ПК
+потрібен доступ до GitHub через HTTPS. Кнопка на оновленому табло дозволяє
+запросити позачергову перевірку. Після встановлення новий номер версії
+з’явиться в картці агента, коли ПК знову зв’яжеться з табло.
+
 ## For PCs updated from the controller web page
 
 Download the matching published agent bootstrap archive and extract it. In an

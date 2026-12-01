@@ -52,6 +52,8 @@ try {
         throw $e
     }
     $script:paths = @()
+    [IO.File]::WriteAllText("$root/agent-version.txt",'20261201130000')
+    Check (-not (Save-AgentRemoteUpdate $root '' -Direct)) 'Imported hub allowed autonomous public check'
     Reject { Save-AgentRemoteUpdate $root '' $ctx }
     Check ($paths.Count -eq 0) 'Stale removal context contacted the network'
     Reject { Save-AgentRemoteUpdate $root '' }

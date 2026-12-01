@@ -11,7 +11,7 @@ function Invoke-ChatRest($Context,$Operation) {
     ++$script:polls
     return $script:reply
 }
-function Invoke-ChatDisplayChime($Peer,$Id) { $script:played.Add($Id) }
+function Invoke-ChatDisplayChime($Peer,$Id) { $script:played.Add($Id); return 'BD1A6B88' }
 function Expect-Display {
     $ctx.PendingDisplay[$id] = @{Device=$ctx.Device; Boot=$ctx.Boot; Clock=[Diagnostics.Stopwatch]::StartNew()}
 }

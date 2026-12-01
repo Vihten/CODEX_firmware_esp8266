@@ -845,7 +845,7 @@ function Invoke-ChatDisplayChime($Peer,$Id,[string]$Device) {
     Send-ChatBoardChime $Peer $Device $Id
 }
 
-function Update-ChatPeerChime($Peer) {
+function Update-ChatPeerChime($Peer,$WorkerContext) {
     if (-not $Peer) { return }
     if (-not $script:chatChimeState -or $script:chatChimeState.Peer -ne $Peer) {
         $script:chatChimeState = @{Peer=$Peer; Root=$Peer.MailboxRoot}
@@ -855,8 +855,13 @@ function Update-ChatPeerChime($Peer) {
         $Context.ChimeProbe = [Diagnostics.Stopwatch]::StartNew()
         $Peer.PruneChimeRecords()
         try {
-            $speaker = Get-HarmanKardonSpeaker | Sort-Object EndpointId | Select-Object -First 1
+            $speaker = Get-HarmanKardonSpeaker | Select-Object -First 1
+            if ($Context.ChimeEndpoint -cne $speaker.EndpointId -or -not $Context.ContainsKey('ChimeEndpoint')) {
+                $notice = if ($speaker) { "speaker selected: $($speaker.Name)" } else { 'no matching active Harman Kardon output' }
+                Write-ChatDiagnosticLog $WorkerContext $notice
+            }
             $Context.ChimeEndpoint = $speaker.EndpointId
+            $Context.ChimeAudioActive = [bool]$speaker.Active
         } catch {
             $Context.ChimeEndpoint = $null
             $Context.ProbeFailure = $_.Exception.Message
@@ -865,12 +870,13 @@ function Update-ChatPeerChime($Peer) {
         }
         $Context.ProbeFailure = $null
     }
-    Set-ChatPeerChimeEligible $Context.Peer ([bool]$Context.ChimeEndpoint)
+    Set-ChatPeerChimeEligible $Context.Peer ([bool]$Context.ChimeEndpoint) ([bool]$Context.ChimeAudioActive)
     if ($Context.ChimeTask) {
         if (-not $Context.ChimeTask.IsCompleted) { return }
         $task = $Context.ChimeTask
         $Context.ChimeTask = $null
         $null = $task.GetAwaiter().GetResult()
+        Write-ChatDiagnosticLog $WorkerContext 'board chime playback completed'
     }
     $pending = Join-Path $Context.Root 'chime-pending'
     if (-not [IO.Directory]::Exists($pending)) { return }
@@ -894,12 +900,19 @@ function Update-ChatPeerChime($Peer) {
 function Send-ChatDisplayChimes($Context) {
     if ($null -eq $Context.DisplayQueue -or -not $Context.Peer) { return }
     $event = $null
-    while ($Context.DisplayQueue.TryDequeue([ref]$event)) {
-        if ($event.Clock.Elapsed.TotalSeconds -gt 5) { continue }
+    # One pass per tick. A delayed Bluetooth connection may become eligible at the next probe.
+    $count = $Context.DisplayQueue.Count
+    for ($i=0; $i -lt $count -and $Context.DisplayQueue.TryDequeue([ref]$event); $i++) {
+        $age = $event.Clock.Elapsed.TotalSeconds
+        if ($age -gt 10) { Write-ChatDiagnosticLog $Context 'board chime expired'; continue }
+        if ($event.RetryAt -gt $age) { $Context.DisplayQueue.Enqueue($event); continue }
         try {
             $owner = Invoke-ChatDisplayChime $Context.Peer $event.Id $event.Device
             if ($owner) { Write-ChatDiagnosticLog $Context "board chime queued on $owner" }
-            else { Write-ChatDiagnosticLog $Context 'board chime skipped: no available speaker' }
+            elseif (-not $event.RetryAt) {
+                $event.RetryAt = $event.Clock.Elapsed.TotalSeconds + 5
+                $Context.DisplayQueue.Enqueue($event)
+            } else { Write-ChatDiagnosticLog $Context 'board chime skipped: no available speaker after retry' }
         }
         catch { Write-ChatDiagnosticLog $Context "board chime unavailable: $($_.Exception.Message)" }
     }
@@ -1047,7 +1060,7 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                         $ctx.Peer = $chimeTransport.Peer
                         if ($ctx.Peer) {
                             try {
-                                Update-ChatPeerChime $ctx.Peer
+                                Update-ChatPeerChime $ctx.Peer $ctx
                                 Send-ChatDisplayChimes $ctx
                                 if ($ctx.AudioError -and -not $script:chatChimeState.ProbeFailure) {
                                     Write-ChatDiagnosticLog $ctx 'speaker check recovered'

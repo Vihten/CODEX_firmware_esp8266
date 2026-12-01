@@ -155,7 +155,7 @@ function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
             [void]$worker.AddScript({
                 param($listener,$cert,$mode,$pin)
                 $ErrorActionPreference = 'Stop'
-                foreach ($op in 'CHIME_QUERY','CHIME') {
+                foreach ($op in 'CHIME_QUERY_V2','CHIME_QUERY','CHIME') {
                     $tcp = $listener.AcceptTcpClient()
                     try {
                         $tls = [Net.Security.SslStream]::new($tcp.GetStream(),$false,{
@@ -170,6 +170,7 @@ function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
                         $length = 256*$reader.ReadByte()+$reader.ReadByte()
                         $frame = [Text.Encoding]::UTF8.GetString($reader.ReadBytes($length)).Split('|')
                         if ($frame[1] -cne $op) { throw "Unexpected fixture operation $($frame[1])" }
+                        if ($op -ceq 'CHIME_QUERY_V2') { continue } # Legacy receiver closes unknown operations.
                         if ($op -ceq 'CHIME' -and $mode -ceq 'drop') { continue }
                         $status = if ($op -ceq 'CHIME') { 'INELIGIBLE' } else { 'ELIGIBLE' }
                         $answer = 'LFPEER1',($op+'_ACK'),$frame[3],$frame[2],$frame[4],$frame[6],$status
@@ -270,6 +271,24 @@ try {
     Check ((Send-ChatBoardChime $a $device $localChime) -ceq $aId) 'Eligible sender did not win'
     $localFile = "$root/$aId/chime-pending/$device-$aId-$localChime.json"
     Check ([IO.File]::Exists($localFile)) 'Sender did not queue local chime'
+    function Check-ChimeRoute($LocalEligible,$LocalActive,$RemoteEligible,$RemoteActive,$Expected) {
+        Set-ChatPeerChimeEligible $a $LocalEligible $LocalActive
+        Set-ChatPeerChimeEligible $b $RemoteEligible $RemoteActive
+        $eventId = [guid]::NewGuid().ToString()
+        Set-FixtureBoardReceipt $eventId 'delivered'
+        Check ((Send-ChatBoardChime $a $device $eventId) -ceq $Expected) "Wrong owner for active flags $LocalActive/$RemoteActive"
+        $filename = "$device-$aId-$eventId.json"
+        foreach ($peerId in $aId,$bId) {
+            Check ([IO.File]::Exists("$root/$peerId/chime-pending/$filename") -eq ($peerId -ceq $Expected)) 'Wrong queue after election'
+        }
+    }
+    Check-ChimeRoute $true $false $true $true $bId
+    Check-ChimeRoute $true $true $true $true $aId
+    Check-ChimeRoute $true $false $false $true $aId
+    Set-ChatPeerChimeEligible $b $true $true
+    $exchange = $a.GetType().GetMethod('Exchange',[Reflection.BindingFlags]'Instance,NonPublic')
+    $legacy = $exchange.Invoke($a,@($bId,[guid]::NewGuid().ToString(),$null,$null,'CHIME_QUERY',$device,$b.Pin,600))
+    Check ($legacy -ceq 'ELIGIBLE') 'Active receiver changed legacy query response'
     $remoteChime = [guid]::NewGuid().ToString()
     Set-FixtureBoardReceipt $remoteChime 'delivered'
     Set-ChatPeerChimeEligible $a $false
@@ -335,6 +354,11 @@ try {
             $eventId = [guid]::NewGuid().ToString()
             Set-FixtureBoardReceipt $eventId 'delivered'
             Check ((Send-ChatBoardChime $a $device $eventId) -ceq $preferredId) "Preferred $preferredId lost to another eligible peer"
+            Set-ChatPeerChimeEligible $b $true $true
+            $activeId = [guid]::NewGuid().ToString()
+            Set-FixtureBoardReceipt $activeId 'delivered'
+            Check ((Send-ChatBoardChime $a $device $activeId) -ceq $bId) 'Connected preferred PC hid an active remote'
+            Set-ChatPeerChimeEligible $b $true
             for ($n=1; $n -lt 128; $n++) { [IO.File]::WriteAllText("$dir/chime-claimed/$n.json",'{}') }
             $fallbackId = [guid]::NewGuid().ToString()
             Set-FixtureBoardReceipt $fallbackId 'delivered'

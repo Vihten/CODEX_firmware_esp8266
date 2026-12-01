@@ -46,14 +46,33 @@ if ($devices.Length) {
     } finally { if (Test-Path -LiteralPath $wav) { Remove-Item -LiteralPath $wav } }
 } else { Write-Host 'Skipped silent playback: no render endpoint.' }
 
+function New-Endpoint($Id, $Name, $ContainerNames, [bool]$Default = $false) {
+    [pscustomobject]@{ Id = $Id; Name = $Name; ContainerNames = @($ContainerNames); IsDefault = $Default }
+}
 function Get-AgentSpeakerRenderDevice {
-    foreach ($name in 'Speakers (Harman/Kardon)', 'HK Onyx Studio 7', 'HK Onyx Studio 7', 'Onyx Studio7', 'HK_ONYX_STUDIO_7', 'SoundSticks4', 'Other Speaker') {
-        [pscustomobject]@{ Name = $name; Id = [guid]::NewGuid().ToString() }
+    New-Endpoint '1' 'Hands-Free AG Audio' 'Harman/Kardon' $true
+    New-Endpoint '2' 'Bluetooth Stereo' 'Onyx Studio7' $true
+    New-Endpoint '3' 'Bluetooth Stereo' 'HARMAN KARDON'
+    # Localized generic endpoint; identity comes solely from its own container.
+    New-Endpoint '4' (-join [char[]](0x41A,0x43E,0x43B,0x43E,0x43D,0x43A,0x430)) @('Wireless audio','Aura Studio 3')
+    New-Endpoint '5' 'Stereo Headphones' 'Other manufacturer' $true
+    New-Endpoint '6' 'Speakers' @()
+    New-Endpoint '7' 'HK_ONYX_STUDIO_7' @()
+    New-Endpoint '8' 'SoundSticks4' @()
+}
+function Test-AgentSpeakerRendering([string]$EndpointId) {
+    if ($EndpointId -in '5','6') { throw 'Meter queried for unrelated device' }
+    $EndpointId -in '1','3','4'
+}
+$found = @(Get-HarmanKardonSpeaker)
+if (($found.EndpointId -join ',') -ne '3,4,2,7,8,1') { throw "Unexpected ranking: $($found.EndpointId)" }
+foreach ($item in $found) {
+    if ($item.Active -isnot [bool] -or $item.Active -ne ($item.EndpointId -in '1','3','4')) {
+        throw "Incorrect activity for $($item.EndpointId)"
     }
 }
-$matchesFound = @(Get-HarmanKardonSpeaker)
-if ($matchesFound.Count -ne 6 -or $matchesFound[0].Name -ne 'Speakers (Harman/Kardon)' -or
-    $matchesFound[1].EndpointId -eq $matchesFound[2].EndpointId) { throw 'Discovery mismatch' }
+function Get-AgentSpeakerRenderDevice { New-Endpoint '5' 'Stereo Headphones' 'Other manufacturer' $true }
+if (@(Get-HarmanKardonSpeaker).Count) { throw 'Unrelated default endpoint selected' }
 function Get-AgentSpeakerRenderDevice {}
-if (@(Get-HarmanKardonSpeaker).Count -ne 0) { throw 'Expected empty discovery' }
+if (@(Get-HarmanKardonSpeaker).Count) { throw 'Expected empty discovery' }
 Write-Host 'Speaker helper tests passed.'

@@ -12,6 +12,8 @@ function Initialize-AgentSpeaker {
     $source = @"
 using System;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using Windows.Devices.Enumeration;
 using Windows.Media.Devices;
@@ -36,8 +38,76 @@ namespace CodexLan {
         }
 
         public static DeviceInformation[] Devices() {
-            var query = DeviceInformation.FindAllAsync(MediaDevice.GetAudioRenderSelector());
+            var query = DeviceInformation.FindAllAsync(MediaDevice.GetAudioRenderSelector(),
+                new[] { "System.Devices.ContainerId" });
             return Await(query).Where(d => d.IsEnabled).ToArray();
+        }
+
+        public static string DefaultId() {
+            return MediaDevice.GetDefaultAudioRenderId(AudioDeviceRole.Default);
+        }
+
+        public static string[] ContainerNames(DeviceInformation endpoint) {
+            object value;
+            Guid id;
+            if (!endpoint.Properties.TryGetValue("System.Devices.ContainerId", out value) ||
+                !Guid.TryParse(Convert.ToString(value), out id) || id == Guid.Empty ||
+                id == new Guid("00000000-0000-0000-ffff-ffffffffffff"))
+                return new string[0];
+            var keys = new[] { "System.ItemNameDisplay", "System.Devices.FriendlyName", "System.Devices.ModelName", "System.Devices.Manufacturer" };
+            var container = Await(DeviceInformation.CreateFromIdAsync(id.ToString("B"), keys,
+                DeviceInformationKind.DeviceContainer));
+            if (container == null) return new string[0];
+            return keys.Select(key => container.Properties.TryGetValue(key, out value) ? value as string : null)
+                .ToArray();
+        }
+
+        // WinRT render interface IDs wrap the MMDevice ID between a prefix and class GUID.
+        public static bool IsRendering(string interfaceId) {
+            const string prefix = @"\\?\SWD#MMDEVAPI#";
+            int end = interfaceId.LastIndexOf('#');
+            if (!interfaceId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) || end <= prefix.Length)
+                return false;
+            string id = interfaceId.Substring(prefix.Length, end - prefix.Length);
+            var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+            IMMDevice device = null;
+            object meterObject = null;
+            try {
+                enumerator.GetDevice(id, out device);
+                Guid iid = typeof(IAudioMeterInformation).GUID;
+                device.Activate(ref iid, 1, IntPtr.Zero, out meterObject);
+                var meter = (IAudioMeterInformation)meterObject;
+                for (int i = 0; i < 4; ++i) {
+                    float peak;
+                    meter.GetPeakValue(out peak);
+                    if (peak > 0) return true;
+                    if (i < 3) Thread.Sleep(25);
+                }
+                return false;
+            } finally {
+                if (meterObject != null) Marshal.ReleaseComObject(meterObject);
+                if (device != null) Marshal.ReleaseComObject(device);
+                Marshal.ReleaseComObject(enumerator);
+            }
+        }
+
+        [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+        private class MMDeviceEnumerator {}
+        // Unused methods preserve native vtable slot order.
+        [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDeviceEnumerator {
+            void EnumAudioEndpoints(int flow, uint mask, out IntPtr devices);
+            void GetDefaultAudioEndpoint(int flow, int role, out IMMDevice device);
+            void GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IMMDevice device);
+        }
+        [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDevice {
+            void Activate(ref Guid iid, uint context, IntPtr parameters,
+                [MarshalAs(UnmanagedType.IUnknown)] out object result);
+        }
+        [ComImport, Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioMeterInformation {
+            void GetPeakValue(out float peak);
         }
 
         public static Task Start(string endpointId, string path, int timeoutSeconds) {
@@ -54,6 +124,9 @@ namespace CodexLan {
             using (var source = MediaSource.CreateFromStorageFile(file))
             using (var player = new MediaPlayer()) {
                 var finished = new TaskCompletionSource<bool>();
+                // MediaPlayer uses the shared Windows audio engine.
+                player.AudioCategory = MediaPlayerAudioCategory.SoundEffects;
+                player.Volume = 1.0;
                 player.AutoPlay = false;
                 player.AudioDevice = device;
                 player.MediaEnded += (sender, args) => finished.TrySetResult(true);
@@ -83,16 +156,36 @@ namespace CodexLan {
 
 function Get-AgentSpeakerRenderDevice {
     Initialize-AgentSpeaker
-    [CodexLan.SpeakerAudio]::Devices()
+    $defaultId = [CodexLan.SpeakerAudio]::DefaultId()
+    foreach ($device in [CodexLan.SpeakerAudio]::Devices()) {
+        $names = @()
+        try { $names = [CodexLan.SpeakerAudio]::ContainerNames($device) }
+        catch { Write-Verbose "Container unavailable for $($device.Id): $_" }
+        [pscustomobject]@{ Id = $device.Id; Name = $device.Name; ContainerNames = $names; IsDefault = $device.Id -eq $defaultId }
+    }
+}
+
+function Test-AgentSpeakerRendering([string]$EndpointId) {
+    try { [CodexLan.SpeakerAudio]::IsRendering($EndpointId) }
+    catch { Write-Verbose "Meter unavailable for ${EndpointId}: $_"; $false }
 }
 
 function Get-HarmanKardonSpeaker {
-    foreach ($device in Get-AgentSpeakerRenderDevice) {
-        # Some Bluetooth endpoints advertise the model without the manufacturer.
-        if ($device.Name -match '\b(harman[\s/._-]*kardon|(?:HK[\s_-]*)?(?:onyx[\s_-]*studio|aura[\s_-]*studio|go\s*\+\s*play|soundsticks))(?:[ _-]*[0-9]+)?\b') {
-            [pscustomobject]@{ EndpointId = $device.Id; Name = $device.Name }
+    $identity = '\b(harman[\s/._-]*kardon|(?:HK[\s_-]*)?(?:onyx[\s_-]*studio|aura[\s_-]*studio|go\s*\+\s*play|soundsticks))(?:[ _-]*[0-9]+)?\b'
+    $candidates = foreach ($device in Get-AgentSpeakerRenderDevice) {
+        if ($device.Name -notmatch $identity -and -not ($device.ContainerNames -match $identity)) { continue }
+        [pscustomobject]@{
+            EndpointId = $device.Id
+            Name = $device.Name
+            Active = [bool](Test-AgentSpeakerRendering $device.Id)
+            HandsFree = $device.Name -match 'hands[\s_-]*free|\b(?:HFP|HSP|AG Audio|headset)\b'
+            Stereo = $device.Name -match '\b(?:stereo|A2DP)\b'
+            IsDefault = $device.IsDefault
         }
     }
+    $candidates | Sort-Object HandsFree, @{Expression='Active'; Descending=$true},
+        @{Expression='Stereo'; Descending=$true}, @{Expression='IsDefault'; Descending=$true}, EndpointId |
+        Select-Object EndpointId, Name, Active
 }
 
 # Dispatch discovery, file opening and playback to a background thread.

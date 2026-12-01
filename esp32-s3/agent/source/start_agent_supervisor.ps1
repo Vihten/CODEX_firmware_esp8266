@@ -93,6 +93,7 @@ $nextUpdatePoll = [DateTime]::MinValue
 $directClock = [Diagnostics.Stopwatch]::StartNew()
 $directDue = 0
 $directRetry = 0
+$nextTrayCheck = 0
 $directPoll = $false
 $managementFirst = $true
 $stopRetrySeconds = 0
@@ -128,6 +129,8 @@ try {
     while ($true) {
         $startedProvisional = $pendingHealth
         $restartEvent = $null
+        $updateMap = $updateView = $null
+        $trayCheckPending = $false
         $trayRestart = $false
         $ownsStop = $false
         $stalled = $false
@@ -153,8 +156,10 @@ try {
             }
             if ([IO.File]::Exists("$control.stop")) { return }
             $previousRestart = $env:LED_FORGE_TRAY_RESTART
+            $previousUpdate = $env:LED_FORGE_TRAY_UPDATE
             try {
                 $env:LED_FORGE_TRAY_RESTART = $null
+                $env:LED_FORGE_TRAY_UPDATE = $null
                 if ($installedTray -and $loadedHelper) {
                     $name = 'Local\LEDForgeTrayRestart-' + [guid]::NewGuid().ToString('N')
                     $acl = [Security.AccessControl.EventWaitHandleSecurity]::new()
@@ -164,9 +169,24 @@ try {
                     $restartEvent = [Threading.EventWaitHandle]::new($false,'ManualReset',$name,[ref]$created,$acl)
                     if (-not $created) { throw 'Worker restart event already exists' }
                     $env:LED_FORGE_TRAY_RESTART = $name
+                    try {
+                        $updateName = 'Local\LEDForgeTrayUpdate-' + [guid]::NewGuid().ToString('N')
+                        $mapAcl = [IO.MemoryMappedFiles.MemoryMappedFileSecurity]::new()
+                        $mapAcl.SetAccessRuleProtection($true,$false)
+                        $mapAcl.AddAccessRule([Security.AccessControl.AccessRule[IO.MemoryMappedFiles.MemoryMappedFileRights]]::new(
+                            [Security.Principal.WindowsIdentity]::GetCurrent().User,'FullControl','Allow'))
+                        $updateMap = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew($updateName,4,'ReadWrite','None',$mapAcl,'None')
+                        $updateView = $updateMap.CreateViewAccessor(0,4,'ReadWrite')
+                        $env:LED_FORGE_TRAY_UPDATE = $updateName
+                    } catch {
+                        Add-Content -LiteralPath $LogPath -Value "Tray update control unavailable: $($_.Exception.Message)" -ErrorAction SilentlyContinue
+                    }
                 }
                 $child = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $arguments -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -RedirectStandardOutput (Join-Path $PSScriptRoot 'worker-output.log') -RedirectStandardError (Join-Path $PSScriptRoot 'worker-error.log') -PassThru
-            } finally { $env:LED_FORGE_TRAY_RESTART = $previousRestart }
+            } finally {
+                $env:LED_FORGE_TRAY_RESTART = $previousRestart
+                $env:LED_FORGE_TRAY_UPDATE = $previousUpdate
+            }
             $watch = [Diagnostics.Stopwatch]::StartNew()
             $lastCheck = 0
             $updateStopSeconds = 0
@@ -183,6 +203,34 @@ try {
                     return
                 }
                 if ($reloadRequired) { break }
+                if ($trayCheckPending -and $directClock.Elapsed.TotalSeconds -ge $trayCheckDeadline) {
+                    $updateView.Write(0,[int]4)
+                    $trayCheckPending = $false
+                }
+                if ($updateView -and $updateView.ReadInt32(0) -eq 1) {
+                    try {
+                        if ($trayCheckPending) { $updateView.Write(0,[int]2) }
+                        elseif ($directClock.Elapsed.TotalSeconds -lt $nextTrayCheck) { $updateView.Write(0,[int]7) }
+                        else {
+                            $nextTrayCheck = $directClock.Elapsed.TotalSeconds + 60
+                            if (Get-AgentHubBinding $PSScriptRoot) { $updateView.Write(0,[int]6) }
+                            elseif ($pendingHealth -or ($restartEvent -and $restartEvent.WaitOne(0))) { $updateView.Write(0,[int]8) }
+                            elseif (-not (Test-AgentUpdateReady $PSScriptRoot) -or (Get-AgentInstalledVersion $PSScriptRoot) -lt 20261201130000) {
+                                $updateView.Write(0,[int]4)
+                            } else {
+                                $state = Read-AgentActionState $PSScriptRoot
+                                if ($state -and -not $state.confirmed) { $updateView.Write(0,[int]8) }
+                                else {
+                                    $trayCheckPending = $true
+                                    $trayCheckDeadline = $directClock.Elapsed.TotalSeconds + 75
+                                    $updateView.Write(0,[int]2)
+                                    # Join a direct check in flight, or take the next available release turn.
+                                    $directDue = 0
+                                }
+                            }
+                        }
+                    } catch { $updateView.Write(0,[int]4) }
+                }
                 if ($pendingHealth) {
                     $now = [DateTime]::UtcNow
                     if ($now -lt $lastHealthCheck -or ($now - $lastHealthCheck).TotalSeconds -ge 8) {
@@ -246,8 +294,24 @@ try {
                 if ($null -ne $download -and $download.HasExited) {
                     $pollCode = if ($discardPoll) { 1 } else { $download.ExitCode }
                     $ready = $pollCode -eq 42
+                    $trayStage = $trayCheckPending -and $directPoll -and $ready
                     $receipt = $download.Receipt
                     if ($directPoll) {
+                        if ($trayCheckPending) {
+                            if (-not $trayStage) {
+                                $status = if ($pollCode -eq 0) { 3 } else { 4 }
+                                if ($pollCode -eq 0) {
+                                    # A pin or management action may have arrived while the click waited.
+                                    try {
+                                        $action = Read-AgentActionState $PSScriptRoot
+                                        if (Get-AgentHubBinding $PSScriptRoot) { $status = 6 }
+                                        elseif ($action -and -not $action.confirmed) { $status = 8 }
+                                    } catch { $status = 4 }
+                                }
+                                $updateView.Write(0,[int]$status)
+                            }
+                            $trayCheckPending = $false
+                        }
                         if ($pollCode -eq 1) {
                             $directRetry = [Math]::Min(1800, [Math]::Max(60, 2 * $directRetry))
                             $directDue = $directClock.Elapsed.TotalSeconds + $directRetry
@@ -300,6 +364,7 @@ try {
                             if ("$($hub.Scope)" -cne "$($scope)") { throw 'Staged update belongs to a different binding' }
                             $floor = [Math]::Max((Get-AgentInstalledVersion $PSScriptRoot), (Get-AgentFailedVersion $PSScriptRoot))
                             $candidate = Test-AgentPackage $PSScriptRoot $stage $floor
+                            if ($trayStage) { $updateView.Write(0,[int]5); $trayStage = $false }
                             try { [IO.File]::Open("$control.stop", [IO.FileMode]::CreateNew).Dispose() }
                             catch [IO.IOException] { if ([IO.File]::Exists("$control.stop")) { return }; throw }
                             try {
@@ -340,7 +405,10 @@ try {
                             if ($child.HasExited) { break }
                           } finally { if ($installLock) { $installLock.Dispose() } }
                         }
-                    } finally { $guard.Dispose() }
+                    } finally {
+                        $guard.Dispose()
+                        if ($trayStage) { $updateView.Write(0,[int]8) }
+                    }
                 }
                 if ($restartEvent -and $restartEvent.WaitOne(0) -and $null -eq $download) {
                     try { [IO.File]::Open("$control.stop", [IO.FileMode]::CreateNew).Dispose() }
@@ -355,6 +423,7 @@ try {
                         try { $updatesEnabled = Test-AgentUpdateReady $PSScriptRoot } catch { $updatesEnabled = $false }
                     }
                     if (-not $updatesEnabled) {
+                        if ($trayCheckPending) { $updateView.Write(0,[int]4); $trayCheckPending = $false }
                         $directDue = $directClock.Elapsed.TotalSeconds + 15
                         $nextUpdatePoll = [DateTime]::UtcNow.AddSeconds(15)
                         continue
@@ -362,6 +431,7 @@ try {
                     try {
                         $directPoll = $directClock.Elapsed.TotalSeconds -ge $directDue
                         if ($directPoll -and ((Get-AgentInstalledVersion $PSScriptRoot) -lt 20261201130000 -or (Get-AgentHubBinding $PSScriptRoot))) {
+                            if ($trayCheckPending) { $updateView.Write(0,[int]8); $trayCheckPending = $false }
                             $directPoll = $false
                             $directDue = $directClock.Elapsed.TotalSeconds + 1800
                         }
@@ -375,6 +445,7 @@ try {
                         $download = Start-AgentUpdateDownloader $PSScriptRoot $directPoll
                         $downloadTimer = [Diagnostics.Stopwatch]::StartNew()
                     } catch {
+                        if ($trayCheckPending) { $updateView.Write(0,[int]4); $trayCheckPending = $false }
                         if ($directPoll) { $directDue = $directClock.Elapsed.TotalSeconds + 60 }
                         $nextUpdatePoll = [DateTime]::UtcNow.AddSeconds(15)
                         try { Add-Content -LiteralPath $LogPath -Value "Update download launch failed: $($_.Exception.Message)" } catch { }
@@ -417,6 +488,8 @@ try {
                 if (-not $download.HasExited) { $download.Kill() }
             }
             if ($restartEvent) { $restartEvent.Dispose() }
+            if ($updateView) { $updateView.Dispose() }
+            if ($updateMap) { $updateMap.Dispose() }
             if ($null -ne $child) {
                 if (-not $child.HasExited) {
                     $child.Kill()

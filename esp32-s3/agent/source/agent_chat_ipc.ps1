@@ -13,6 +13,28 @@ function Request-LocalAgentRestart {
     } catch [Threading.WaitHandleCannotBeOpenedException] { return $false }
 }
 
+# The supervisor owns a fresh, current-user-only four-byte mapping per worker.
+# 1=requested, 2=checking, 3=no eligible update, 4=error, 5=staged,
+# 6=hub-managed, 7=rate limited, 8=deferred. The tray only writes 1.
+function Get-LocalAgentUpdateStatus([switch]$Request) {
+    $name = $env:LED_FORGE_TRAY_UPDATE
+    if ($name -cnotmatch '\ALocal\\LEDForgeTrayUpdate-[0-9a-f]{32}\z') { return -1 }
+    try {
+        $map = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting($name, 'ReadWrite')
+        try {
+            $view = $map.CreateViewAccessor(0,4,'ReadWrite')
+            try {
+                $status = $view.ReadInt32(0)
+                if ($Request -and $status -notin @(1,2)) {
+                    $view.Write(0,[int]1)
+                    return 1
+                }
+                return $status
+            } finally { $view.Dispose() }
+        } finally { $map.Dispose() }
+    } catch { return -1 }
+}
+
 function Read-ChatObject([string]$Path) {
     Assert-AgentPlainPath $Path
     $stream = [IO.File]::Open($Path,'Open','Read',[IO.FileShare]'Read,Delete')

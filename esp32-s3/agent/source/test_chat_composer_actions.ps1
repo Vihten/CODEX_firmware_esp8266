@@ -16,10 +16,34 @@ try {
     [void][IO.Directory]::CreateDirectory((Join-Path $root trusted))
     [IO.File]::WriteAllText((Get-TrustBindingPath $peer.id),($peer | ConvertTo-Json))
     Update-Seats
+    $seat = $buttons['Дімасік']
+    $click = $seat.GetType().GetMethod('OnClick',[Reflection.BindingFlags]'Instance,NonPublic')
+    $seat.Checked = $true
+    Update-Seats
+    Assert (-not $composerExpanded) 'Programmatic selection or refresh opened composer'
+    $seat.Checked = $false
+    $click.Invoke($seat,@([EventArgs]::Empty))
+    Assert ($seat.Checked -and $draft.Visible -and $draft.Focused) 'First seat activation did not open editor'
     $draft.Text = 'abcd'
+    $draft.Select(1,2)
+    [void]$board.Focus()
+    $click.Invoke($board,@([EventArgs]::Empty))
+    Assert ($seat.Checked -and $board.Checked -and $board.Focused) 'Additional selection replaced a recipient or stole focus'
+    $peer.online = $true
+    Update-Seats
+    Assert ($seat.Checked -and $board.Focused -and $draft.SelectedText -ceq 'bc') 'Online refresh disturbed selection, focus or caret'
+    $click.Invoke($board,@([EventArgs]::Empty))
+    $click.Invoke($seat,@([EventArgs]::Empty))
+    Assert ($draft.Visible -and $draft.Text -ceq 'abcd' -and -not $send.Enabled) 'Last deselection discarded draft or allowed send'
+    Set-ComposerMode $false
+    $click.Invoke($board,@([EventArgs]::Empty))
+    Assert ($draft.Visible -and $board.Checked -and -not $seat.Checked -and $send.Enabled) 'Board-only selection failed to reopen draft'
     $writeAll.PerformClick()
     $chosen = @($buttons.Values | Where-Object Checked | ForEach-Object Tag | Sort-Object)
     Assert (($chosen -join ',') -ceq '00000002,board') 'Wrong broadcast recipients'
+    $writePeers.PerformClick()
+    $chosen = @($buttons.Values | Where-Object Checked | ForEach-Object Tag)
+    Assert (($chosen -join ',') -ceq '00000002') 'Peer-only broadcast retained board or included self'
     Assert ($draft.Visible -and $draft.Text -ceq 'abcd' -and $send.Enabled) 'Broadcast lost draft'
     Assert (-not @(Get-ChildItem (Join-Path $root outbox)).Count) 'Broadcast queued prematurely'
     Assert ($emojiButton.Glyph -ceq 'Emoji' -and $emojiButton.Text -ceq 'Емодзі' -and $emojiButton.AccessibleName -ceq 'Емодзі') 'Emoji trigger accessibility'
@@ -73,6 +97,12 @@ try {
     $snapshot.candidates = @()
     $script:recoveredPath = 'recovery-fixture'
     $script:lastDelivery = @{states=@{board='delivered';'00000002'='pending'}}
+    Update-Seats
+    Assert (-not $board.Enabled -and -not $board.Checked) 'Delivered board remained selectable on retry'
+    $seat.Checked = $false
+    Set-ComposerMode $false
+    $click.Invoke($seat,@([EventArgs]::Empty))
+    Assert ($draft.Visible -and $seat.Checked -and $draft.Text -ceq 'test' -and $send.Enabled) 'Individual retry lost draft or eligible recipient'
     $writeAll.PerformClick()
     Assert (-not $board.Checked -and $buttons['Дімасік'].Checked) 'Recovery included delivered recipient or lost pending recipient'
     Assert ($lastDelivery.states[$peer.id] -ceq 'pending' -and $recoveredPath -ceq 'recovery-fixture') 'Recovery state lost'

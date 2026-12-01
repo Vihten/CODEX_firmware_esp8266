@@ -184,16 +184,17 @@ try {
         Check ($grid.GetControlFromPosition($x,$y) -eq $buttons[$name]) "Seat position $name"
     }
     Check ($grid.GetRowSpan($buttons['Олег']) -eq 2) 'Separate desk span'
-    Check ($grid.GetControlFromPosition(0,0) -eq $writeAll -and $grid.GetColumnSpan($writeAll) -eq 2 -and $writeAll.Text -ceq 'Усім і на табло') 'Broadcast shortcut missing from recipient map'
+    Check ($status.Parent.Parent.GetControlFromPosition(0,0) -eq $writePeers -and $status.Parent.Parent.GetControlFromPosition(1,0) -eq $writeAll) 'Group actions missing from footer'
     $buttons['Дімасік'].Checked = $true
     $board.Checked = $true
     Open-ChatWindow
     [Windows.Forms.Application]::DoEvents()
-    Check ($board.Text -ceq 'Табло' -and $write.Text -ceq 'Написати' -and $write.Visible -and $write.Enabled) 'Compact map action'
+    Check ($board.Text -ceq 'Табло' -and $send.Parent.Controls.Count -eq 1) 'Unexpected compact map action'
     Check (-not $draft.Visible -and -not $send.Visible) 'Composer visible on initial map'
     $area = [Windows.Forms.Screen]::FromControl($form).WorkingArea
-    Check ($form.Right -eq $area.Right-12 -and $form.Bottom -eq $area.Bottom-12) 'Compact map corner placement'
-    Check ($form.CaptionStrip.Text -eq '' -and $form.CaptionStrip.AccessibleName -ceq $form.Text) 'Main caption duplicates the title or lost its accessible name'
+    Check ($area.Contains($form.Bounds)) 'Compact map must open on screen'
+    $initialLocation = $form.Location
+    Check ($form.CaptionStrip.Text -ceq $form.Text -and $form.CaptionStrip.AccessibleName -ceq $form.Text) 'Main caption duplicates the title or lost its accessible name'
     Check ($null -eq $form.Region) 'Main window has a binary clipping region'
     Assert-VisibleLayout $form
     if ($PreviewPath) {
@@ -202,7 +203,7 @@ try {
     }
     $compactHeight = $form.Height
     $writeAll.PerformClick()
-    Check ($draft.Visible -and $send.Visible -and -not $write.Visible) 'Broadcast did not enter compose mode'
+    Check ($draft.Visible -and $send.Visible) 'Broadcast did not enter compose mode'
     Check ($board.Checked -and $buttons['Дімасік'].Checked -and $buttons['Саша'].Checked) 'Broadcast omitted eligible recipients'
     Check (-not $buttons['Олексій'].Checked -and -not @($buttons.Values | Where-Object { $_.Checked -and -not $_.Enabled }).Count) 'Broadcast included self or an ineligible recipient'
     $draft.Text = 'Текст для команди'
@@ -213,8 +214,9 @@ try {
     if ($PreviewPath) { Save-ChatPreview ([IO.Path]::ChangeExtension($PreviewPath,'broadcast.png')) }
     $buttons['Саша'].Checked = $false
     Set-ComposerMode $false
-    $write.PerformClick()
-    Check ($draft.Visible -and $form.Height -gt $compactHeight -and $form.Bottom -eq $area.Bottom-12) 'Write action did not open anchored editor'
+    $board.Checked = $false
+    $board.GetType().GetMethod('OnClick',[Reflection.BindingFlags]'Instance,NonPublic').Invoke($board,@([EventArgs]::Empty))
+    Check ($draft.Visible -and $form.Height -gt $compactHeight -and $form.Location -eq $initialLocation) 'Board selection moved the editor'
     $draft.Text = "A`tB"
     Check (-not $send.Enabled) 'Tab must not enter the transport queue'
     $draft.Text = 'ї' * 257
@@ -224,9 +226,9 @@ try {
     $draft.Text = "Привіт, командо! 👋`r`nДругий рядок."
     $form.Show()
     [Windows.Forms.Application]::DoEvents()
-    Check ([Math]::Abs($board.Left + $board.Width/2 - $board.Parent.ClientSize.Width/2) -le 2) 'Board off center'
+    Check ($grid.GetControlFromPosition(0,0) -eq $board -and $grid.GetColumnSpan($board) -eq 2 -and $board.Capsule) 'Board toggle missing above left desks'
     Assert-VisibleLayout $form
-    Check ($send.Visible -and $send.Text -ceq 'Надіслати' -and $form.Right -eq $area.Right-12) 'Composer action or anchor'
+    Check ($send.Visible -and $send.Text -ceq 'Надіслати' -and $form.Location -eq $initialLocation) 'Composer action or position'
     if ($PreviewPath) { Save-ChatPreview $PreviewPath }
     $send.PerformClick()
     $queued = @(Get-ChildItem -LiteralPath (Join-Path $testRoot 'outbox') -File)
@@ -234,12 +236,12 @@ try {
     $envelope = Read-ChatJson $queued[0].FullName
     Check ($envelope.id -eq $queued[0].BaseName -and $envelope.text -ceq "Привіт, командо! 👋`nДругий рядок.") 'Unicode envelope'
     Check (($envelope.recipient_ids -join ',') -ceq '00000002,board') 'Recipient IDs'
-    Check ($deliveryText.Visible -and $deliveryText.Text.Contains('Дімасік — очікує') -and $deliveryText.Text.Contains('Табло — очікує')) 'Missing queued results'
+    Check ($deliveryResults.Visible -and ($deliveryResults.Controls.Text -join [Environment]::NewLine).Contains('Дімасік — очікує') -and ($deliveryResults.Controls.Text -join [Environment]::NewLine).Contains('Табло — очікує')) 'Missing queued results'
     [void][IO.Directory]::CreateDirectory((Join-Path $testRoot 'deliveries'))
     $targets = @(@{id='00000002';state='delivered'},@{id='board';state='pending'})
     Write-Fixture "deliveries/$($envelope.id).json" @{id=$envelope.id;targets=$targets}
     Update-DeliveryView
-    Check ($deliveryText.Text.Contains('Дімасік — доставлено') -and $deliveryText.Text.Contains('Табло — очікує')) 'Per-recipient status mismatch'
+    Check (($deliveryResults.Controls.Text -join [Environment]::NewLine).Contains('Дімасік — доставлено') -and ($deliveryResults.Controls.Text -join [Environment]::NewLine).Contains('Табло — очікує')) 'Per-recipient status mismatch'
     if ($PreviewPath) {
         $resultPath = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($PreviewPath))) ([IO.Path]::GetFileNameWithoutExtension($PreviewPath) + '-delivery.png')
         Save-ChatPreview $resultPath
@@ -247,12 +249,21 @@ try {
     $targets[1].state = 'failed'
     Write-Fixture "deliveries/$($envelope.id).json" @{id=$envelope.id;targets=$targets}
     Update-DeliveryView
-    Check ($deliveryText.Text.Contains('Дімасік — доставлено') -and $deliveryText.Text.Contains('Табло — не доставлено')) 'Mixed terminal receipt states'
+    Check (($deliveryResults.Controls.Text -join [Environment]::NewLine).Contains('Дімасік — доставлено') -and ($deliveryResults.Controls.Text -join [Environment]::NewLine).Contains('Табло — не доставлено')) 'Mixed terminal receipt states'
     Set-ComposerMode $false
-    Check ($form.Height -eq $compactHeight -and $deliveryLink.Visible -and -not $deliveryText.Visible) 'Results enlarged compact map'
+    Check ($form.Height -eq $compactHeight -and $deliveryLink.Visible -and -not $deliveryResults.Visible) 'Results enlarged compact map'
     Assert-VisibleLayout $form
     Show-DeliveryResults
     Assert-VisibleLayout $form
+    $originalDelivery = $lastDelivery
+    $oneRowHeight = $deliveryResults.Height
+    $group = @(1..8 | ForEach-Object { 'agent' + $_ })
+    Set-DeliveryView ([guid]::NewGuid().ToString()) $group $true
+    Check ($deliveryResults.Controls.Count -eq 8 -and $deliveryResults.Height -gt $oneRowHeight) 'Long receipts did not wrap'
+    Assert-VisibleLayout $deliveryResults
+    $script:lastDelivery = $originalDelivery
+    Update-DeliveryView
+    Check ($deliveryResults.Controls.Count -eq 2 -and $deliveryResults.Height -eq $oneRowHeight) 'Old recipients remained in delivery results'
     $draft.Text = 'Чернетка'
     $agents[1].id = '00000005'
     Write-Fixture 'roster.json' $snapshot
@@ -264,7 +275,7 @@ try {
     $snapshot.agents = @($agents | Where-Object { $_.id -notin '00000001','00000004' })
     Write-Fixture 'roster.json' $snapshot
     Open-ChatWindow
-    Check (-not $draft.Visible -and $draft.Text -ceq 'Чернетка') 'Reopen compact with draft retained'
+    Check ($draft.Visible -and $draft.Text -ceq 'Чернетка') 'Reopen with draft visible'
     Check (-not $buttons['Влад'].Enabled -and $buttons['Влад'].Text.EndsWith('Ви')) 'Self name fallback'
     $form.Hide()
     $id = [guid]::NewGuid().ToString()
@@ -279,6 +290,29 @@ try {
     Check ($popup.Right -eq $screen.Right-12 -and $popup.Bottom -eq $screen.Bottom-12) 'Popup corner placement'
     Check ([IO.File]::Exists((Join-Path $testRoot "seen\$id.json"))) 'Inbox consumption'
     $toastBody = $popup.Controls['MessageBody']
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ToastCaretProbe {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GuiState {
+        public int size, flags;
+        public IntPtr active, focus, capture, menu, move, caret;
+        public int left, top, right, bottom;
+    }
+    [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiState info);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    public static bool HiddenOn(IntPtr handle) {
+        GuiState info = new GuiState();
+        info.size = Marshal.SizeOf(typeof(GuiState));
+        return GetGUIThreadInfo(GetCurrentThreadId(), ref info) && info.focus == handle && (info.flags & 1) == 0;
+    }
+}
+"@
+    [void]$toastBody.Focus()
+    $toastBody.Select(0,2)
+    Check ($toastBody.SelectionLength -eq 2 -and [ToastCaretProbe]::HiddenOn($toastBody.Handle)) 'Toast selection must work with a hidden caret'
+    $toastBody.Select(0,0)
     Check ($toastBody.ScrollBars -eq 'None' -and -not $popup.Controls['OpenJournalMessage']) 'Short toast has scrolling or truncation'
     $shortToastHeight = $popup.Height
     $toastCopy = $popup.Controls.Find('CopyMessage',$true)[0]
@@ -348,9 +382,9 @@ try {
         Check ([OfficeChatToast]::PreviewPrefix("А${emoji}Б",1+$i) -ceq 'А…') 'Truncation split an emoji sequence'
     }
     $wrappedMessage = ('Перевірте оновлену схему та позначення на другому аркуші. ' * 8) + $emoji
-    foreach ($action in 'OpenJournalMessage','SenderName','SenderAvatar') {
+    foreach ($action in 'OpenJournalMessage','SenderName') {
         $messageId = [guid]::NewGuid().ToString()
-        $sample = if ($action -eq 'SenderAvatar') { "Початок" + ("`n" * 512) + 'Кінець' } else { $wrappedMessage }
+        $sample = if ($action -eq 'SenderName') { "Початок" + ("`n" * 512) + 'Кінець' } else { $wrappedMessage }
         Write-Fixture "inbox/$messageId.json" @{id=$messageId;sender_id='00000005';sender_name='Олена Коваль';text=$sample}
         Receive-Incoming
         $previewBody = $popup.Controls['MessageBody']
@@ -373,7 +407,7 @@ try {
     Write-Fixture "deliveries/$failedId.json" @{id=$failedId;targets=@(@{id='00000005';state='uncertain'},@{id='board';state='delivered'})}
     $draft.Clear()
     Restore-ChatDraft
-    Check ($deliveryText.Text.Contains('Табло — доставлено') -and $deliveryText.Text.Contains('доставку не підтверджено') -and -not $board.Enabled) 'Partial recovery hid or allowed resending delivered recipient'
+    Check (($deliveryResults.Controls.Text -join [Environment]::NewLine).Contains('Табло — доставлено') -and ($deliveryResults.Controls.Text -join [Environment]::NewLine).Contains('доставку не підтверджено') -and -not $board.Enabled) 'Partial recovery hid or allowed resending delivered recipient'
     Check ($draft.Text -ceq 'recover me' -and -not $board.Checked -and -not $send.Enabled) 'Failed send recovery'
     Check $writeAll.Enabled 'Recovered draft with eligible peers disabled broadcast'
     $writeAll.PerformClick()

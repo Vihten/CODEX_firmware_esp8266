@@ -6,18 +6,36 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('chat-tray-' + [guid]::NewGuid().T
 function Check($condition,$message) { if (-not $condition) { throw $message } }
 function Show-History { $script:journalOpened = $true }
 $prior = $env:LED_FORGE_TRAY_RESTART
+$priorUpdate = $env:LED_FORGE_TRAY_UPDATE
+function Get-LocalAgentUpdateStatus([switch]$Request) { if ($Request) { return 1 }; return $script:checkResult }
 $menu = $basic = $hostForm = $null
 try {
     [Windows.Forms.Application]::EnableVisualStyles()
     $env:LED_FORGE_TRAY_RESTART = ''
+    $env:LED_FORGE_TRAY_UPDATE = ''
     $basic = New-ChatTrayMenu
     Check (-not $basic.Items.ContainsKey('Restart')) 'Unexpected restart action'
+    Check (-not $basic.Items.ContainsKey('UpdateCheck')) 'Unexpected update action'
     $env:LED_FORGE_TRAY_RESTART = 'fixture'
+    $env:LED_FORGE_TRAY_UPDATE = 'fixture'
     $menu = New-ChatTrayMenu
     $names = foreach ($item in $menu.Items) {
         if ($item -is [Windows.Forms.ToolStripSeparator]) { '/' } else { $item.Name }
     }
-    Check (($names -join ' ') -ceq 'Compose Journal Recover / Computers Connection Pair / Restart Exit') 'Wrong action groups'
+    Check (($names -join ' ') -ceq 'Compose Journal Recover / Computers Connection Pair / UpdateCheck Restart Exit') 'Wrong action groups'
+    $update = $menu.Items['UpdateCheck']
+    foreach ($script:checkResult in @(3,4,5,6,7,8,-1)) {
+        $update.PerformClick()
+        Check (-not $update.Enabled -and $update.Tag) 'Repeated check allowed while pending'
+        Update-TrayCheckFeedback $update $null
+        Check ($update.Enabled -and -not $update.Tag -and $update.ToolTipText -and $update.AccessibleDescription -ceq $update.ToolTipText) 'Missing completion feedback'
+        if ($script:checkResult -eq 6) { Check ($update.ToolTipText.Contains('Windows-хаб')) 'Missing hub policy feedback' }
+    }
+    $update.PerformClick()
+    $script:checkResult = 2
+    $update.Tag = @{Elapsed=@{TotalSeconds=91}}
+    Update-TrayCheckFeedback $update $null
+    Check ($update.Enabled -and -not $update.Tag) 'Unresponsive supervisor left check disabled'
     $hostForm = [Windows.Forms.Form]::new()
     $hostForm.FormBorderStyle = 'None'
     $hostForm.ShowInTaskbar = $false
@@ -50,13 +68,16 @@ try {
             $image.Save($PreviewPath,[Drawing.Imaging.ImageFormat]::Png)
         } finally { $g.Dispose(); $image.Dispose() }
     }
+    # A real mouse move during DoEvents or preview capture can change the selection.
+    $menu.Items['Compose'].Select()
     $null = $key.Invoke($menu,@([Windows.Forms.Keys]::Down))
     Check ($menu.Items['Journal'].Selected) 'Down did not select Journal'
     $null = $key.Invoke($menu,@([Windows.Forms.Keys]::Enter))
     Check ($script:journalOpened -and -not $menu.Visible) 'Enter did not invoke Journal'
-    'PASS: native tray actions, grouping, optional restart, recovery, arrow/Enter/Escape.'
+    'PASS: native tray actions, grouping, update-check feedback, optional restart, recovery, arrow/Enter/Escape.'
 } finally {
     $env:LED_FORGE_TRAY_RESTART = $prior
+    $env:LED_FORGE_TRAY_UPDATE = $priorUpdate
     foreach ($control in $menu,$basic,$hostForm) { if ($control) { $control.Dispose() } }
     if ($draft -and [IO.File]::Exists($draft)) { [IO.File]::Delete($draft) }
     if ($failed -and [IO.Directory]::Exists($failed)) { [IO.Directory]::Delete($failed) }

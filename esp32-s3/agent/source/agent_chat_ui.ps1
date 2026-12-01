@@ -162,6 +162,10 @@ public sealed class OfficeChatTrayRenderer : OfficeChatMenuRenderer {
                     case "Pair":
                         g.DrawRectangle(pen,2,3,16,11); g.DrawLine(pen,7,17,13,17);
                         g.DrawLine(pen,10,6,10,11); g.DrawLine(pen,7.5f,8.5f,12.5f,8.5f); break;
+                    case "UpdateCheck":
+                        g.DrawLine(pen,10,2,10,12);
+                        g.DrawLines(pen,new[]{new Point(6,8),new Point(10,12),new Point(14,8)});
+                        g.DrawLines(pen,new[]{new Point(3,13),new Point(3,17),new Point(17,17),new Point(17,13)}); break;
                     case "Restart":
                         g.DrawArc(pen,3,3,14,14,315,295);
                         g.DrawLines(pen,new[]{new Point(11,6),new Point(16,6),new Point(16,1)}); break;
@@ -259,6 +263,17 @@ public sealed class OfficeChatGlyphButton : Button {
                 g.DrawRectangle(pen,8,7,12,14);
             }
         }
+    }
+}
+
+public sealed class OfficeChatNotificationText : TextBox {
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool HideCaret(IntPtr hwnd);
+
+    protected override void WndProc(ref Message m) {
+        base.WndProc(ref m);
+        // The native EDIT creates a new caret on each focus gain, even when read-only.
+        if (m.Msg == 0x0007) HideCaret(Handle); // WM_SETFOCUS
     }
 }
 
@@ -483,6 +498,7 @@ public sealed class OfficeChatCaption : Label {
 }
 
 public class OfficeChatWindow : Form {
+    public OfficeChatWindow() { SetStyle(ControlStyles.ResizeRedraw, true); }
     public Control CaptionStrip { get; set; }
     public Control MaximizeAction { get; set; }
     public bool MovingOrSizing { get; private set; }
@@ -515,7 +531,12 @@ public class OfficeChatWindow : Form {
     }
     protected override void WndProc(ref Message m) {
         // Keep the native sizing style for keyboard commands and snap, but draw to the edge.
-        if (m.Msg == 0x83 && WindowState == FormWindowState.Normal) { m.Result = IntPtr.Zero; return; }
+        if (m.Msg == 0x83 && WindowState == FormWindowState.Normal) {
+            // Our client area includes the frame. Discard stale client pixels on resize.
+            const int WVR_REDRAW = 0x0300;
+            m.Result = m.WParam == IntPtr.Zero ? IntPtr.Zero : (IntPtr)WVR_REDRAW;
+            return;
+        }
         base.WndProc(ref m);
         if (m.Msg == 0x84 && CaptionStrip != null) {
             long xy = m.LParam.ToInt64();
@@ -720,7 +741,6 @@ function Update-Send {
     $counter.Text = "$bytes / 512 Б"
     $counter.Visible = $composerExpanded -and $bytes -ge 460
     $valid = $bytes -le 512 -and $body -notmatch '[\x00-\x09\x0b-\x1f\x7f]'
-    $write.Enabled = $selected.Count -gt 0
     $writeAll.Enabled = @($buttons.Values | Where-Object Enabled).Count -gt 0
     $writePeers.Enabled = @($buttons.Values | Where-Object { $_.Enabled -and $_ -ne $board }).Count -gt 0
     $send.Enabled = $selected.Count -gt 0 -and $valid -and -not [string]::IsNullOrWhiteSpace($body)
@@ -1286,7 +1306,7 @@ function Place-ChatWindow($window,$area) {
     $window.Location = New-Object Drawing.Point($x,$y)
 }
 
-function Update-ComposerSize([switch]$PlaceWindow) {
+function Update-ComposerSize {
     if ($script:resizingComposer -or -not $form.CaptionStrip) { return }
     $script:resizingComposer = $true
     try {
@@ -1303,11 +1323,9 @@ function Update-ComposerSize([switch]$PlaceWindow) {
             $deliveryResults.GetPreferredSize([Drawing.Size]::new($width,0)).Height + $deliveryResults.Margin.Vertical
         } else { 0 }
         $size = [Drawing.Size]::new([int](768 * $scale),[int](268 * $scale) + $form.CaptionStrip.Height + $height + $main.RowStyles[4].Height)
-        if ($form.ClientSize -eq $size -and -not $PlaceWindow) { return }
+        if ($form.ClientSize -eq $size) { return }
         $form.ClientSize = $size
-        $area = if ($form.Visible) { [Windows.Forms.Screen]::FromControl($form).WorkingArea }
-                else { [Windows.Forms.Screen]::FromPoint([Windows.Forms.Cursor]::Position).WorkingArea }
-        Place-ChatWindow $form $area
+        $form.Invalidate($true)
     } finally { $script:resizingComposer = $false }
 }
 
@@ -1320,11 +1338,10 @@ function Set-ComposerMode([bool]$expanded) {
         if (-not $expanded -and $emojiButton.Tag.Visible) { $emojiButton.Tag.Close() }
         $emojiButton.Visible = $expanded
         $send.Visible = $expanded
-        $write.Visible = -not $expanded
         $deliveryResults.Visible = $expanded -and $null -ne $lastDelivery
         Update-Send
     } finally { $form.ResumeLayout($true) }
-    Update-ComposerSize -PlaceWindow
+    Update-ComposerSize
     if ($expanded) { [void]$draft.Focus() }
 }
 
@@ -1332,14 +1349,23 @@ function Open-ChatWindow {
     if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
     Update-Seats
     if (-not $form.Visible) {
-        Place-ChatWindow $form ([Windows.Forms.Screen]::FromPoint([Windows.Forms.Cursor]::Position).WorkingArea)
+        # Keep a dragged window where the user left it. Recover if its monitor disappeared.
+        $caption = [Drawing.Rectangle]::new($form.Left, $form.Top, $form.Width, $form.CaptionStrip.Height)
+        $reachable = [Windows.Forms.Screen]::AllScreens | Where-Object { $_.WorkingArea.IntersectsWith($caption) }
+        if (-not $script:chatPositioned -or -not $reachable) {
+            $area = [Windows.Forms.Screen]::FromPoint([Windows.Forms.Cursor]::Position).WorkingArea
+            $form.Location = [Drawing.Point]::new($area.Left + [Math]::Max(0, [int](($area.Width - $form.Width)/2)),
+                $area.Top + [Math]::Max(0, [int](($area.Height - $form.Height)/2)))
+            $script:chatPositioned = $true
+        }
     }
     $form.Show()
-    Set-ComposerMode $false
+    Update-ComposerSize
     $form.Activate()
 }
 
 function New-ChatWindow {
+    $script:chatPositioned = $false
     $script:form = New-Object OfficeChatWindow
     $form.Text = 'Офісний чат'
     $form.Font = New-Object Drawing.Font('Segoe UI',10)
@@ -1371,7 +1397,13 @@ function New-ChatWindow {
         $control.FlatAppearance.CheckedBackColor = $chatColors.Soft
     }
     & $styleRecipient $board
+    # Click also covers keyboard activation. Roster and recovery updates only raise CheckedChanged.
+    $openOnSelection = {
+        param($recipient,$eventArgs)
+        if ($recipient.Checked -and $recipient.Enabled -and -not $composerExpanded) { Set-ComposerMode $true }
+    }
     $board.Add_CheckedChanged({ Update-Send })
+    $board.Add_Click($openOnSelection)
     $board.Capsule = $true
     $board.Anchor = 'Left,Right'
     $board.Height = 38
@@ -1440,7 +1472,7 @@ function New-ChatWindow {
         foreach ($button in $buttons.Values) {
             $button.Checked = $button.Enabled -and ($button -ne $board -or $source -eq $writeAll)
         }
-        if ($write.Visible) { Set-ComposerMode $true } else { [void]$draft.Focus() }
+        if (-not $composerExpanded) { Set-ComposerMode $true }
     }
     $writeAll.Add_Click($chooseGroup)
     $writePeers.Add_Click($chooseGroup)
@@ -1456,6 +1488,7 @@ function New-ChatWindow {
         $button.Dock = 'Fill'
         $button.TextAlign = 'MiddleCenter'
         $button.Add_CheckedChanged({ Update-Send })
+        $button.Add_Click($openOnSelection)
         $buttons[$seat.Name] = $button
         $grid.Controls.Add($button,$seat.X,$seat.Y)
         if ($seat.Name -eq 'Олег') { $grid.SetRowSpan($button,2) }
@@ -1565,12 +1598,6 @@ function New-ChatWindow {
     $actions.Margin = $send.Margin
     $footer.Controls.Add($actions,($footer.ColumnStyles.Count - 1),0)
     $actions.Controls.Add($send)
-    $script:write = New-Object OfficeChatButton
-    $write.Text = 'Написати'
-    Set-ChatButtonStyle $write -Primary
-    $write.Dock = 'Fill'
-    $write.Add_Click({ Set-ComposerMode $true })
-    $actions.Controls.Add($write)
     $script:deliveryResults = [Windows.Forms.FlowLayoutPanel]::new()
     $deliveryResults.AccessibleName = 'Результати надсилання'
     $deliveryResults.AccessibleRole = 'Grouping'
@@ -1669,7 +1696,7 @@ function Show-Incoming($message) {
             $notification.Close()
         }
     }
-    $body = New-Object Windows.Forms.TextBox
+    $body = New-Object OfficeChatNotificationText
     $body.Name = 'MessageBody'
     $body.AccessibleName = 'Текст повідомлення'
     $body.Multiline = $true
@@ -2175,6 +2202,34 @@ function Save-ConnectionDiagnostics {
     finally { $dialog.Dispose() }
 }
 
+function Update-TrayCheckFeedback($item,$icon,[switch]$Request) {
+    if (-not $item -or (-not $Request -and -not $item.Tag)) { return }
+    $code = Get-LocalAgentUpdateStatus -Request:$Request
+    if ($Request) { $item.Tag = [Diagnostics.Stopwatch]::StartNew() }
+    if ($code -in @(1,2) -and $item.Tag.Elapsed.TotalSeconds -lt 90) {
+        if (-not $Request) { return }
+        $item.Enabled = $false
+        $item.Text = 'Перевіряємо оновлення…'
+        $message = 'Запит на перевірку оновлень передано агенту.'
+    } else {
+        $item.Tag = $null
+        $item.Enabled = $true
+        $item.Text = 'Перевірити оновлення'
+        $message = switch ($code) {
+            3 { 'Доступних для встановлення оновлень немає.' }
+            4 { 'Перевірка не вдалася. Повторіть спробу за хвилину.' }
+            5 { 'Оновлення перевірено та підготовлено до встановлення.' }
+            6 { 'Оновленнями цього агента керує Windows-хаб. Перевірте оновлення в хабі.' }
+            7 { 'Повторну перевірку можна запустити за хвилину.' }
+            8 { 'Перевірку відкладено. Повторіть спробу після завершення поточної дії.' }
+            default { 'Агент не відповів. Спробуйте ще раз пізніше.' }
+        }
+    }
+    $item.ToolTipText = $message
+    $item.AccessibleDescription = $message
+    if ($icon) { $icon.ShowBalloonTip(4000,'Оновлення агента',$message,[Windows.Forms.ToolTipIcon]::Info) }
+}
+
 function New-ChatTrayMenu {
     $menu = [Windows.Forms.ContextMenuStrip]::new()
     $menu.Font = Get-ChatFont Body
@@ -2196,6 +2251,12 @@ function New-ChatTrayMenu {
         } catch { Show-ChatNotice 'Не вдалося відкрити форму підключення табло.' $form }
     }).Name = 'Pair'
     [void]$menu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
+    if ($env:LED_FORGE_TRAY_UPDATE) {
+        $menu.ShowItemToolTips = $true
+        $menu.Items.Add('Перевірити оновлення',$null,{ param($item,$eventArgs)
+            Update-TrayCheckFeedback $item $tray -Request
+        }).Name = 'UpdateCheck'
+    }
     if ($env:LED_FORGE_TRAY_RESTART) {
         $menu.Items.Add('Перезапустити агента',$null,{ param($item,$eventArgs)
             if (Request-LocalAgentRestart) { $item.Enabled = $false }
@@ -2256,6 +2317,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         $tray.Visible = $true
         $timer = New-Object Windows.Forms.Timer
         $timer.Interval = 1500
+        $timer.Add_Tick({ Update-TrayCheckFeedback $menu.Items['UpdateCheck'] $tray })
         $timer.Add_Tick({ if ($ChatStopEvent -and $ChatStopEvent.WaitOne(0)) { [Windows.Forms.Application]::ExitThread(); return }; if ($form.Visible) { Update-Seats; Update-DeliveryView }; Receive-Incoming })
         $timer.Start()
         [Windows.Forms.Application]::Run()

@@ -28,7 +28,7 @@ try {
         'configure_peer_firewall.cmd','import_agent_hub.ps1','import_agent_hub.cmd','DIRECT_PEER_INSTALL.md','OFFICE_CHAT.md','README.txt','TOKEN_ACCOUNTING_V2.md','CHAT_MAILBOX.md')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $source
     }
-    foreach ($name in @('agent_chat_ipc.ps1','agent_chat_peer.ps1')) {
+    foreach ($name in @('agent_chat_ipc.ps1','agent_chat_peer.ps1','agent_chat_audio.ps1')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $source -Force
     }
     & {

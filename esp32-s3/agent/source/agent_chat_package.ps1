@@ -3,20 +3,21 @@ function Get-AgentChatIpcInstallBytes([string]$SourceDirectory) {
     Assert-AgentPlainPath $ipcPath
     $encoding = [Text.UTF8Encoding]::new($true, $true)
     $source = [IO.File]::ReadAllText($ipcPath, $encoding)
-    $include = ". (Join-Path `$PSScriptRoot 'agent_chat_peer.ps1')"
     $lines = [regex]::Split($source, '\r?\n')
-    $includes = @($lines | Where-Object { $_ -ceq $include })
-    $marker = '# Release-embedded agent_chat_peer.ps1'
-    if ($includes.Count -eq 0 -and $lines -ccontains $marker) {
+    if ($lines -ccontains '# Release-embedded agent_chat_peer.ps1' -and
+        $lines -ccontains '# Release-embedded agent_chat_audio.ps1') {
         return ,([IO.File]::ReadAllBytes($ipcPath))
     }
-    if ($includes.Count -ne 1 -or $lines -ccontains $marker) { throw 'Expected one peer source include in agent_chat_ipc.ps1' }
-    $peerPath = Join-Path $SourceDirectory 'agent_chat_peer.ps1'
-    Assert-AgentPlainPath $peerPath
-    $peer = [IO.File]::ReadAllText($peerPath, $encoding)
-    if ([string]::IsNullOrWhiteSpace($peer)) { throw 'Empty peer source' }
-    $position = [Array]::IndexOf($lines, $include)
-    $lines[$position] = "$marker`n$peer"
+    foreach ($name in 'agent_chat_peer.ps1','agent_chat_audio.ps1') {
+        $include = ". (Join-Path `$PSScriptRoot '$name')"
+        $position = [Array]::IndexOf($lines, $include)
+        if ($position -lt 0 -or $position -ne [Array]::LastIndexOf($lines,$include)) { throw "Expected one include for $name" }
+        $path = Join-Path $SourceDirectory $name
+        Assert-AgentPlainPath $path
+        $module = [IO.File]::ReadAllText($path, $encoding)
+        if ([string]::IsNullOrWhiteSpace($module)) { throw "Empty source: $name" }
+        $lines[$position] = "# Release-embedded $name`n$module"
+    }
     $combined = $lines -join "`n"
     $tokens = $null
     $errors = $null

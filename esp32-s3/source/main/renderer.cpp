@@ -1434,9 +1434,9 @@ void configureOutputCorrection(bool dark) {
   strip.setOutputCorrection(!dark, 0);
 }
 
-bool showFrame(bool dark = false) {
+bool showFrame(bool dark = false, bool waitForOutput = false) {
   configureOutputCorrection(dark);
-  const bool completed = strip.show(dark || control.maintenance != Maintenance::None);
+  const bool completed = strip.show(waitForOutput || dark || control.maintenance != Maintenance::None);
   status.ledError = strip.lastError();
   // Only an explicit, successfully transmitted clear is a closing ACK. Dark
   // artwork, zero brightness, or a failed transfer must not end the sequence.
@@ -1482,6 +1482,8 @@ bool showSceneWithChat(bool &sampled, uint32_t now) {
   // Preserve both corner indicators through the whole blink and fade cycle.
   const bool reserveCorners = airAlertVisual.overlay().amount > 0;
   uint8_t *pixels = strip.getPixels();
+  uint8_t brightestInk = 0;
+  const bool awaiting = chatScroll.awaitingDisplay();
   for (int y = 0; y < height; ++y) {
     const uint16_t mask = uint16_t(1u << (y + crop));
     for (int x = 0; x < MATRIX_WIDTH; ++x) {
@@ -1491,9 +1493,16 @@ bool showSceneWithChat(bool &sampled, uint32_t now) {
       const auto color = (names[x] & mask) ? strip.Color(110, 210, 255) :
                          (ink[x] & mask) ? strip.Color(255, 248, 215) : 0;
       strip.setPixelColor(index, color);
+      if (awaiting && color) {
+        for (unsigned c = 0; c < 3; ++c) {
+          const auto value = pixels[3 * index + c];
+          if (value > brightestInk) brightestInk = value;
+        }
+      }
     }
   }
-  const bool shown = showFrame();
+  const bool shown = showFrame(false, brightestInk != 0);
+  if (shown && brightestInk && strip.submittedChannel(brightestInk)) chatScroll.markDisplayed();
   for (int y = 0; y < height; ++y)
     for (int x = 0; x < MATRIX_WIDTH; ++x)
       std::memcpy(pixels + 3 * physicalIndex(x, y + top), background[y][x], 3);

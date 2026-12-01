@@ -17,7 +17,7 @@ class WorkerShutdown(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="worker-stop-") as tmp:
             root = Path(tmp)
             for name in ("codex_lan_agent.ps1", "agent_metadata.ps1", "agent_update.ps1",
-                         "agent_chat_ipc.ps1", "weekly_tokens.ps1"):
+                         "agent_chat_ipc.ps1", "agent_chat_audio.ps1", "weekly_tokens.ps1"):
                 shutil.copyfile(source / name, root / name)
             # No certificate store, LAN discovery or live user data. The real transport
             # and board runspaces still start and stop via the shared event.
@@ -54,7 +54,7 @@ class WorkerShutdown(unittest.TestCase):
                 (root / "control.stop").write_bytes(b"1")
                 output, _ = process.communicate(timeout=15)
                 self.assertEqual(process.returncode, 0, output)
-                self.assertIn(b"Chat tray missed shutdown deadline", output)
+                self.assertIn(b"Chat shutdown deadline reached (tray)", output)
                 self.assertTrue((mailbox / "worker.lock").exists())
                 (mailbox / "worker.lock").unlink()  # No worker handle survives process exit.
             finally:

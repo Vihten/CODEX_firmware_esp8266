@@ -366,6 +366,7 @@ esp_err_t error(httpd_req_t *request, const char *status, const char *text) {
 
 #include "network/ota.inc"
 
+void chatBoardDisplayed(const ChatBoardMessage &message) { recordBoardDisplay(message); }
 bool chatBoardTake(ChatBoardMessage &message) { return takeBoardMessage(message); }
 
 void startHttpServer(bool retry) {

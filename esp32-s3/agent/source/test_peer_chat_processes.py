@@ -133,7 +133,7 @@ def verify(base, board, children, logs):
     # a tray window or racing a popup that consumes the observable inbox.
     headless = base / "agent"
     headless.mkdir()
-    for script in ("agent_update.ps1", "agent_chat_ipc.ps1", "agent_chat_peer.ps1"):
+    for script in ("agent_update.ps1", "agent_chat_ipc.ps1", "agent_chat_peer.ps1", "agent_chat_audio.ps1"):
         shutil.copyfile(HERE / script, headless / script)
     (headless / "agent_chat_ui.ps1").write_text(
         "param($MailboxRoot,$ChatStopEvent)\n[void]$ChatStopEvent.WaitOne()\n", encoding="ascii")

@@ -3,7 +3,17 @@ struct ChatBinding {
   uint8_t key[32];
   char name[49];
 };
+constexpr unsigned displayHistorySize = 8;
+constexpr uint64_t displayReceiptMs = 12000;
+struct DisplayReceipt {
+  uint32_t sender;
+  char id[37];
+  uint64_t displayedAt;
+};
+portMUX_TYPE displayLock = portMUX_INITIALIZER_UNLOCKED;
 struct ChatService {
+  DisplayReceipt displayed[displayHistorySize]{};
+  unsigned nextDisplay = 0;
   chat::Relay relay;
   ChatBinding bindings[chat::peers]{};
   std::atomic<unsigned> staged{0}, durable{0};
@@ -76,6 +86,19 @@ bool takeBoardMessage(ChatBoardMessage &message) {
   }
   xSemaphoreGive(s->mutex);
   return record != nullptr;
+}
+
+void recordBoardDisplay(const ChatBoardMessage &message) {
+  auto *s = chatState.load();
+  if (!s) return;
+  const auto now = maintenanceClockMs();
+  portENTER_CRITICAL(&displayLock);
+  auto &entry = s->displayed[s->nextDisplay];
+  entry.sender = message.sender;
+  std::memcpy(entry.id, message.id, sizeof(entry.id));
+  entry.displayedAt = now;
+  s->nextDisplay = (s->nextDisplay + 1) % displayHistorySize;
+  portEXIT_CRITICAL(&displayLock);
 }
 
 bool chatMachinePath(const char *uri) {
@@ -301,7 +324,19 @@ esp_err_t chatPost(httpd_req_t *req) {
       n += std::snprintf(s.response+n,sizeof(s.response)-n,"{\"id\":\"%08lX\",\"name\":\"%s\",\"online\":%s},",
           (unsigned long)r.agents[i].id,name,(i == unsigned(index) || (online & (1u<<i))) ? "true" : "false");
     }
-    std::snprintf(s.response+n,sizeof(s.response)-n,"{\"id\":\"board\",\"name\":\"Табло\",\"online\":true}]}");
+    n += std::snprintf(s.response+n,sizeof(s.response)-n,"{\"id\":\"board\",\"name\":\"Табло\",\"online\":true}],\"displayed_ids\":[");
+    DisplayReceipt recent[displayHistorySize];
+    portENTER_CRITICAL(&displayLock);
+    std::memcpy(recent, s.displayed, sizeof(recent));
+    portEXIT_CRITICAL(&displayLock);
+    const auto sampledAt = maintenanceClockMs();
+    bool first = true;
+    for (const auto &entry : recent) {
+      if (entry.sender != sender || sampledAt - entry.displayedAt >= displayReceiptMs) continue;
+      n += std::snprintf(s.response+n,sizeof(s.response)-n,"%s\"%s\"",first ? "" : ",", entry.id);
+      first = false;
+    }
+    std::snprintf(s.response+n,sizeof(s.response)-n,"]}");
   } else {
     if (xSemaphoreTake(s.mutex,pdMS_TO_TICKS(10)) != pdTRUE) return chatFailure(req,503);
     if (send) {

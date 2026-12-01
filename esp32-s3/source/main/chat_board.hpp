@@ -9,3 +9,4 @@ struct ChatBoardMessage {
 };
 
 bool chatBoardTake(ChatBoardMessage &message);
+void chatBoardDisplayed(const ChatBoardMessage &message);

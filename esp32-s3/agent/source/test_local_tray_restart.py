@@ -26,7 +26,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="tray-restart-") as directory:
         root = Path(directory) / "LED Forge/Codex LAN Agent"
         root.mkdir(parents=True)
-        for name in ("start_agent_supervisor.ps1", "agent_chat_ipc.ps1", "agent_chat_peer.ps1"):
+        for name in ("start_agent_supervisor.ps1", "agent_chat_ipc.ps1", "agent_chat_peer.ps1", "agent_chat_audio.ps1"):
             shutil.copyfile(HERE / name, root / name)
         (root / "agent_update.ps1").write_text("""
 function Repair-AgentGuiRecoveryTask {}

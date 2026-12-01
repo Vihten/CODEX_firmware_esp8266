@@ -1,5 +1,6 @@
 ﻿# Windows PowerShell 5.1. Dot-source agent_update.ps1 for durable file operations.
 . (Join-Path $PSScriptRoot 'agent_chat_peer.ps1')
+. (Join-Path $PSScriptRoot 'agent_chat_audio.ps1')
 $chatUtf8 = [Text.UTF8Encoding]::new($false, $true)
 $chatUuid = '\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'
 
@@ -784,6 +785,11 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now) 
                     if ($board) {
                         $reply = Invoke-ChatRest $Context send $Message.id 'board' $Message.text
                         if ($reply.ok -isnot [bool] -or -not $reply.ok) { throw 'Invalid board receipt' }
+                        if ($null -ne $Context.DisplayQueue) {
+                            $Context.PendingDisplay[$Message.id] = @{
+                                Device=$Context.Device; Boot=$Context.Boot; Clock=[Diagnostics.Stopwatch]::StartNew()
+                            }
+                        }
                     } else {
                         $receipt = Send-ChatPeerMessage $Context.Peer $Target.id $Message.id $Message.text
                         if ($receipt -isnot [string] -or $receipt -cne $Message.id) { throw 'Invalid peer receipt' }
@@ -808,6 +814,95 @@ function Send-ChatBoardDraft($Root,$Context,$Message,$Record) {
         $progress = [pscustomobject]@{id=$Record.id;digest=$Record.digest;queued=$Record.queued;targets=@($board)}
     }
     Send-ChatTarget $Root $Context $Message $progress $progress.targets[0] $path ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+}
+
+function Update-ChatDisplayReceipts($Context) {
+    foreach ($id in @($Context.PendingDisplay.Keys)) {
+        $pending = $Context.PendingDisplay[$id]
+        if ($pending.Clock.Elapsed.TotalMinutes -ge 10 -or $pending.Device -cne $Context.Device -or $pending.Boot -cne $Context.Boot) {
+            $Context.PendingDisplay.Remove($id)
+        }
+    }
+    if (-not $Context.PendingDisplay.Count) { return }
+    # Board requests share this runspace so signed sequence numbers stay ordered.
+    $reply = Invoke-ChatRest $Context roster
+    if ($reply.displayed_ids -isnot [array]) {
+        $Context.PendingDisplay.Clear()
+        return
+    }
+    foreach ($id in $reply.displayed_ids) {
+        if ($id -is [string] -and $Context.PendingDisplay.ContainsKey($id)) {
+            $Context.PendingDisplay.Remove($id)
+            if ($Context.DisplayQueue.Count -lt 24) {
+                $Context.DisplayQueue.Enqueue(@{Id=$id; Device=$Context.Device; Clock=[Diagnostics.Stopwatch]::StartNew()})
+            }
+        }
+    }
+}
+
+function Invoke-ChatDisplayChime($Peer,$Id,[string]$Device) {
+    if ($Device -cnotmatch '\A[0-9A-F]{6}\z' -or $Id -cnotmatch $chatUuid) { throw 'Invalid display receipt identity' }
+    Send-ChatBoardChime $Peer $Device $Id
+}
+
+function Update-ChatPeerChime($Peer) {
+    if (-not $Peer) { return }
+    if (-not $script:chatChimeState -or $script:chatChimeState.Peer -ne $Peer) {
+        $script:chatChimeState = @{Peer=$Peer; Root=$Peer.MailboxRoot}
+    }
+    $Context = $script:chatChimeState
+    if (-not $Context.ChimeProbe -or $Context.ChimeProbe.Elapsed.TotalSeconds -ge 5) {
+        $Context.ChimeProbe = [Diagnostics.Stopwatch]::StartNew()
+        $Peer.PruneChimeRecords()
+        try {
+            $speaker = Get-HarmanKardonSpeaker | Sort-Object EndpointId | Select-Object -First 1
+            $Context.ChimeEndpoint = $speaker.EndpointId
+        } catch {
+            $Context.ChimeEndpoint = $null
+            $Context.ProbeFailure = $_.Exception.Message
+            Set-ChatPeerChimeEligible $Peer $false
+            throw
+        }
+        $Context.ProbeFailure = $null
+    }
+    Set-ChatPeerChimeEligible $Context.Peer ([bool]$Context.ChimeEndpoint)
+    if ($Context.ChimeTask) {
+        if (-not $Context.ChimeTask.IsCompleted) { return }
+        $task = $Context.ChimeTask
+        $Context.ChimeTask = $null
+        $null = $task.GetAwaiter().GetResult()
+    }
+    $pending = Join-Path $Context.Root 'chime-pending'
+    if (-not [IO.Directory]::Exists($pending)) { return }
+    Assert-AgentPlainPath $pending
+    $claimed = Join-Path $Context.Root 'chime-claimed'
+    Assert-AgentPlainPath $claimed
+    foreach ($path in [IO.Directory]::EnumerateFiles($pending,'*.json')) {
+        $name = [IO.Path]::GetFileName($path)
+        if ($name -cnotmatch '\A[0-9A-F]{6}-[0-9A-F]{8}-[0-9a-f-]{36}\.json\z') { continue }
+        Assert-AgentPlainPath $path
+        $age = [datetime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($path)
+        # QueueChime creates both directories. Claim before playback so a crash
+        # or duplicate network request cannot produce a second sound.
+        [IO.File]::Move($path,(Join-Path $claimed $name))
+        if ($age.TotalSeconds -lt 0 -or $age.TotalSeconds -gt 12 -or -not $Context.ChimeEndpoint) { continue }
+        $Context.ChimeTask = Start-SpeakerPlayback -EndpointId $Context.ChimeEndpoint -TimeoutSeconds 5
+        break
+    }
+}
+
+function Send-ChatDisplayChimes($Context) {
+    if ($null -eq $Context.DisplayQueue -or -not $Context.Peer) { return }
+    $event = $null
+    while ($Context.DisplayQueue.TryDequeue([ref]$event)) {
+        if ($event.Clock.Elapsed.TotalSeconds -gt 5) { continue }
+        try {
+            $owner = Invoke-ChatDisplayChime $Context.Peer $event.Id $event.Device
+            if ($owner) { Write-ChatDiagnosticLog $Context "board chime queued on $owner" }
+            else { Write-ChatDiagnosticLog $Context 'board chime skipped: no available speaker' }
+        }
+        catch { Write-ChatDiagnosticLog $Context "board chime unavailable: $($_.Exception.Message)" }
+    }
 }
 
 function Invoke-ChatBoardCycle($Root,$EndpointPath,$Context) {
@@ -921,9 +1016,11 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
     Assert-AgentPlainPath $lockPath
     $lock = [IO.File]::Open($lockPath,'OpenOrCreate','ReadWrite','None')
     $session = @{ Lock=$lock; Stop=[Threading.ManualResetEvent]::new($false); Jobs=@() }
+    $displayQueue = [Collections.Concurrent.ConcurrentQueue[object]]::new()
+    $chimeTransport = [hashtable]::Synchronized(@{})
     try {
         Write-ChatObject (Join-Path $Root 'roster.json') @{self_id=$Client;agents=@()}
-        foreach ($role in 'transport','board','tray') {
+        foreach ($role in 'transport','board','tray','speaker') {
             $space = [RunspaceFactory]::CreateRunspace()
             $space.ApartmentState = if ($role -eq 'tray') { 'STA' } else { 'MTA' }
             $space.ThreadOptions = 'ReuseThread'
@@ -933,7 +1030,7 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
             $space.Open()
             $ps.Runspace = $space
             [void]$ps.AddScript({
-                param($role,$directory,$endpoint,$client,$root,$stop,$name,$peerOptions,$logPath)
+                param($role,$directory,$endpoint,$client,$root,$stop,$name,$peerOptions,$logPath,$displayQueue,$chimeTransport)
                 $ErrorActionPreference = 'Stop'
                 . (Join-Path $directory 'agent_update.ps1')
                 . (Join-Path $directory 'agent_chat_ipc.ps1')
@@ -944,13 +1041,37 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                 $version = $null
                 try { $version = ([IO.File]::ReadAllText((Join-Path $directory 'agent-version.txt'))).Trim() } catch { }
                 $ctx = @{Client=$client; Name=$name; Seq=0L; Stop=$stop; Root=$root; SeparateBoard=$true; LogPath=$logPath; AgentVersion=$version}
+                $ctx.DisplayQueue = $displayQueue
+                if ($role -eq 'speaker') {
+                    while (-not $stop.WaitOne(0)) {
+                        $ctx.Peer = $chimeTransport.Peer
+                        if ($ctx.Peer) {
+                            try {
+                                Update-ChatPeerChime $ctx.Peer
+                                Send-ChatDisplayChimes $ctx
+                                if ($ctx.AudioError -and -not $script:chatChimeState.ProbeFailure) {
+                                    Write-ChatDiagnosticLog $ctx 'speaker check recovered'
+                                    $ctx.AudioError = $null
+                                }
+                            } catch {
+                                $reason = $_.Exception.Message
+                                if ($ctx.AudioError -cne $reason) { Write-ChatDiagnosticLog $ctx "speaker unavailable: $reason" }
+                                $ctx.AudioError = $reason
+                            }
+                        }
+                        [void]$stop.WaitOne(400)
+                    }
+                    return
+                }
                 if ($role -eq 'board') {
+                    $ctx.PendingDisplay = @{}
                     # Slow diagnostic checks live here so they never delay peer delivery.
                     # The roster shares the board context: the controller requires one strictly
                     # increasing request sequence per client.
                     $networkClock = $null; $firewallClock = $null
                     while (-not $stop.WaitOne(0)) {
                         Invoke-ChatBoardCycle $root $endpoint $ctx
+                        try { Update-ChatDisplayReceipts $ctx } catch { }
                         $watched = Test-ChatDiagnosticsWatched $root
                         try { Update-ChatBoardConnection $root $endpoint $ctx $directory $watched } catch { }
                         try {
@@ -978,6 +1099,7 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                             $nextStart = [datetime]::UtcNow.AddSeconds(15)
                             try {
                                 $ctx.Peer = Start-ChatPeerRuntime -Root $root -Client $client -Name $name @peerOptions
+                                $chimeTransport.Peer = $ctx.Peer
                                 if ($ctx.PeerError) { Write-ChatDiagnosticLog $ctx 'direct chat started after earlier failure' }
                                 $ctx.PeerError = $null; $ctx.PeerErrorUtc = $null
                             } catch {
@@ -1006,7 +1128,7 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                         [void]$stop.WaitOne(1500)
                     }
                 } finally { if ($ctx.Peer) { Stop-ChatPeerRuntime $ctx.Peer } }
-            }).AddArgument($role).AddArgument($Directory).AddArgument($EndpointPath).AddArgument($Client).AddArgument($Root).AddArgument($session.Stop).AddArgument($Name).AddArgument($PeerOptions).AddArgument($LogPath)
+            }).AddArgument($role).AddArgument($Directory).AddArgument($EndpointPath).AddArgument($Client).AddArgument($Root).AddArgument($session.Stop).AddArgument($Name).AddArgument($PeerOptions).AddArgument($LogPath).AddArgument($displayQueue).AddArgument($chimeTransport)
             $job.Task = $ps.BeginInvoke()
         }
         $session

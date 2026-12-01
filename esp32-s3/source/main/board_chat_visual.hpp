@@ -66,6 +66,13 @@ inline bool invisible(uint32_t cp) {
 template<unsigned MatrixWidth>
 class MatrixScroll {
  public:
+  bool awaitingDisplay() const { return active_ && !displayed_; }
+  void markDisplayed() {
+    if (awaitingDisplay()) {
+      chatBoardDisplayed(message_);
+      displayed_ = true;
+    }
+  }
   void pause() { ticking_ = false; }
   template<class Pixel>
   bool draw(uint32_t now, int width, Pixel pixel) {
@@ -77,6 +84,7 @@ class MatrixScroll {
       senderEnd_ = std::snprintf(line_, sizeof(line_), "%s: ", name);
       std::snprintf(line_ + senderEnd_, sizeof(line_) - senderEnd_, "%s", message_.text);
       active_ = true;
+      displayed_ = false;
       ticking_ = false;
       read_ = head_ = count_ = carryMs_ = 0;
       left_ = width - 1;
@@ -150,7 +158,7 @@ class MatrixScroll {
   unsigned head_ = 0, count_ = 0, carryMs_ = 0;
   int left_ = 0;
   uint32_t previous_ = 0;
-  bool ticking_ = false, active_ = false;
+  bool ticking_ = false, active_ = false, displayed_ = false;
 };
 using Scroll = MatrixScroll<50>;
 }

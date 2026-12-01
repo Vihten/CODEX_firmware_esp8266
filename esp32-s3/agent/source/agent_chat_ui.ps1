@@ -565,14 +565,32 @@ public class OfficeChatWindow : Form {
     }
 }
 
-// Present the composer and its native child windows together during layout changes.
+// A resize can reveal previously uncovered desktop pixels behind native child HWNDs.
 public sealed class OfficeChatComposerWindow : OfficeChatWindow {
-    protected override CreateParams CreateParams {
-        get {
-            var cp = base.CreateParams;
-            cp.ExStyle |= 0x02000000; // WS_EX_COMPOSITED
-            return cp;
-        }
+    private bool paintQueued;
+
+    protected override void OnClientSizeChanged(EventArgs e) {
+        base.OnClientSizeChanged(e);
+        QueueLayoutPaint();
+    }
+
+    protected override void OnVisibleChanged(EventArgs e) {
+        base.OnVisibleChanged(e);
+        QueueLayoutPaint();
+    }
+
+    public void QueueLayoutPaint() {
+        if (!Visible || !IsHandleCreated || IsDisposed || Disposing || paintQueued) return;
+        paintQueued = true;
+        BeginInvoke((MethodInvoker)delegate {
+            paintQueued = false;
+            if (Visible && !IsDisposed && !Disposing) Invalidate(true);
+        });
+    }
+
+    protected override void OnHandleDestroyed(EventArgs e) {
+        paintQueued = false;
+        base.OnHandleDestroyed(e);
     }
 }
 
@@ -1358,6 +1376,7 @@ function Update-ComposerSize {
 }
 
 function Set-ComposerMode([bool]$expanded) {
+    $modeChanged = $script:composerExpanded -ne $expanded
     $form.SuspendLayout()
     $main.SuspendLayout()
     try {
@@ -1374,6 +1393,7 @@ function Set-ComposerMode([bool]$expanded) {
         $form.ResumeLayout($true)
         $main.ResumeLayout($true)
     }
+    if ($modeChanged) { $form.QueueLayoutPaint() }
     if ($expanded) { [void]$draft.Focus() }
 }
 

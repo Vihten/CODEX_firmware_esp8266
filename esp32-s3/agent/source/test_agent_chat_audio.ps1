@@ -75,4 +75,12 @@ function Get-AgentSpeakerRenderDevice { New-Endpoint '5' 'Stereo Headphones' 'Ot
 if (@(Get-HarmanKardonSpeaker).Count) { throw 'Unrelated default endpoint selected' }
 function Get-AgentSpeakerRenderDevice {}
 if (@(Get-HarmanKardonSpeaker).Count) { throw 'Expected empty discovery' }
+function Get-AgentSpeakerRenderDevice {
+    New-Endpoint '3' 'Speakers - HK Aura BT' @()
+    New-Endpoint '6' 'Speakers - Aura BT' 'Other manufacturer'
+}
+$aura = @(Get-HarmanKardonSpeaker)
+if ($aura.Count -ne 1 -or $aura[0].EndpointId -ne '3' -or -not $aura[0].Active) {
+    throw 'Expected active HK Aura BT from its Windows output name'
+}
 Write-Host 'Speaker helper tests passed.'

@@ -171,7 +171,7 @@ function Test-AgentSpeakerRendering([string]$EndpointId) {
 }
 
 function Get-HarmanKardonSpeaker {
-    $identity = '\b(harman[\s/._-]*kardon|(?:HK[\s_-]*)?(?:onyx[\s_-]*studio|aura[\s_-]*studio|go\s*\+\s*play|soundsticks))(?:[ _-]*[0-9]+)?\b'
+    $identity = '\b(harman[\s/._-]*kardon|HK[\s_-]*aura[\s_-]*bt|(?:HK[\s_-]*)?(?:onyx[\s_-]*studio|aura[\s_-]*studio|go\s*\+\s*play|soundsticks))(?:[ _-]*[0-9]+)?\b'
     $candidates = foreach ($device in Get-AgentSpeakerRenderDevice) {
         if ($device.Name -notmatch $identity -and -not ($device.ContainerNames -match $identity)) { continue }
         [pscustomobject]@{

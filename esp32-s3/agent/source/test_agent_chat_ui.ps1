@@ -8,7 +8,9 @@ function Assert-VisibleLayout($parent) {
     foreach ($child in $parent.Controls) {
         if (-not $child.Visible) { continue }
         Check ($child.Width -gt 0 -and $child.Height -gt 0 -and $parent.ClientRectangle.Contains($child.Bounds)) "Clipped $($child.GetType().Name) '$($child.Text)' $($child.Bounds) inside $($parent.ClientRectangle)"
-        if ($child -is [Windows.Forms.Button]) {
+        if ($child -is [OfficeChatGlyphButton]) {
+            Check ($child.Width -ge 28 -and $child.Height -ge 28 -and $child.AccessibleName -and $child.Hint) "Icon action is too small or missing a label: $($child.Text)"
+        } elseif ($child -is [Windows.Forms.Button]) {
             $label = [Windows.Forms.TextRenderer]::MeasureText($child.Text,$child.Font)
             Check ($child.ClientSize.Width -ge $label.Width+8 -and $child.ClientSize.Height -ge $label.Height+4) "Button caption clipped: $($child.Text)"
         }
@@ -47,7 +49,10 @@ try {
         @{id='board';name='Board';online=$true}
     )
     $pin = 'A1' * 32
-    function Copy-ChatText([string]$value) { $script:copiedIdentity = $value }
+    function Copy-ChatText([string]$value) {
+        if ($script:clipboardBusy) { throw 'Clipboard busy' }
+        $script:copiedIdentity = $value
+    }
     $ownPin = 'C3' * 32
     $peer = @{id='00000002';name='Dimasik';fingerprint=$pin}
     $snapshot = @{self_id='00000001';self_fingerprint=$ownPin;agents=$agents;candidates=@($peer)}
@@ -179,7 +184,7 @@ try {
         Check ($grid.GetControlFromPosition($x,$y) -eq $buttons[$name]) "Seat position $name"
     }
     Check ($grid.GetRowSpan($buttons['Олег']) -eq 2) 'Separate desk span'
-    foreach ($x in 0,1) { Check ($grid.GetControlFromPosition($x,0) -is [Windows.Forms.Panel]) 'Upper empty desk' }
+    Check ($grid.GetControlFromPosition(0,0) -eq $writeAll -and $grid.GetColumnSpan($writeAll) -eq 2 -and $writeAll.Text -ceq 'Усім і на табло') 'Broadcast shortcut missing from recipient map'
     $buttons['Дімасік'].Checked = $true
     $board.Checked = $true
     Open-ChatWindow
@@ -189,13 +194,25 @@ try {
     $area = [Windows.Forms.Screen]::FromControl($form).WorkingArea
     Check ($form.Right -eq $area.Right-12 -and $form.Bottom -eq $area.Bottom-12) 'Compact map corner placement'
     Check ($form.CaptionStrip.Text -eq '' -and $form.CaptionStrip.AccessibleName -ceq $form.Text) 'Main caption duplicates the title or lost its accessible name'
-    Check ($form.Region -and -not $form.Region.IsVisible(0,0)) 'Main window corner is square'
+    Check ($null -eq $form.Region) 'Main window has a binary clipping region'
     Assert-VisibleLayout $form
     if ($PreviewPath) {
         $compactPath = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($PreviewPath))) ([IO.Path]::GetFileNameWithoutExtension($PreviewPath) + '-compact.png')
         Save-ChatPreview $compactPath
     }
     $compactHeight = $form.Height
+    $writeAll.PerformClick()
+    Check ($draft.Visible -and $send.Visible -and -not $write.Visible) 'Broadcast did not enter compose mode'
+    Check ($board.Checked -and $buttons['Дімасік'].Checked -and $buttons['Саша'].Checked) 'Broadcast omitted eligible recipients'
+    Check (-not $buttons['Олексій'].Checked -and -not @($buttons.Values | Where-Object { $_.Checked -and -not $_.Enabled }).Count) 'Broadcast included self or an ineligible recipient'
+    $draft.Text = 'Текст для команди'
+    $buttons['Саша'].Checked = $false
+    $writeAll.PerformClick()
+    Check ($buttons['Саша'].Checked -and $draft.Text -ceq 'Текст для команди' -and $send.Enabled) 'Broadcast while editing lost the draft or selection'
+    Check (@(Get-ChildItem -LiteralPath (Join-Path $testRoot 'outbox') -File).Count -eq 0) 'Broadcast queued an unsolicited message'
+    if ($PreviewPath) { Save-ChatPreview ([IO.Path]::ChangeExtension($PreviewPath,'broadcast.png')) }
+    $buttons['Саша'].Checked = $false
+    Set-ComposerMode $false
     $write.PerformClick()
     Check ($draft.Visible -and $form.Height -gt $compactHeight -and $form.Bottom -eq $area.Bottom-12) 'Write action did not open anchored editor'
     $draft.Text = "A`tB"
@@ -262,13 +279,22 @@ try {
     Check ($popup.Right -eq $screen.Right-12 -and $popup.Bottom -eq $screen.Bottom-12) 'Popup corner placement'
     Check ([IO.File]::Exists((Join-Path $testRoot "seen\$id.json"))) 'Inbox consumption'
     $toastBody = $popup.Controls['MessageBody']
+    Check ($toastBody.ScrollBars -eq 'None' -and -not $popup.Controls['OpenJournalMessage']) 'Short toast has scrolling or truncation'
+    $shortToastHeight = $popup.Height
     $toastCopy = $popup.Controls.Find('CopyMessage',$true)[0]
     Check ($toastCopy.Visible -and $toastCopy.Text -ceq 'Копіювати') 'Missing toast Copy action'
+    Check ($toastCopy.Glyph -eq 'Copy' -and $toastCopy.AccessibleDescription.Contains('все повідомлення')) 'Toast copy hint'
     $toastCopy.PerformClick()
     Check ($copiedIdentity -ceq 'Вхідне 👋') 'Toast Copy lost the full message'
+    Check ($toastCopy.Glyph -eq 'Done') 'Toast copy confirmation missing'
     $toastBody.Select(0,6)
     $toastCopy.PerformClick()
     Check ($copiedIdentity -ceq 'Вхідне') 'Toast Copy ignored the selection'
+    $script:clipboardBusy = $true
+    try { $toastCopy.PerformClick() } finally { $script:clipboardBusy = $false }
+    Check ($toastCopy.Glyph -eq 'Copy' -and $toastCopy.Hint.Contains('повторити')) 'Failed copy showed success or omitted retry'
+    $toastCopy.PerformClick()
+    Check ($toastCopy.Glyph -eq 'Done') 'Clipboard retry did not succeed'
     $toastBody.Select(0,0)
     $script:hideAt = [datetime]::MinValue
     Receive-Incoming
@@ -285,6 +311,13 @@ try {
     $historyBody.Select(0,5)
     $historyCopy.PerformClick()
     Check ($copiedIdentity -ceq 'Рядок') 'Copy selected fragment'
+    Check ($historyCopy.Glyph -eq 'Done' -and $historyCopy.AccessibleName -ceq 'Копіювати') 'Journal confirmation changed the action name'
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    while ($historyCopy.Glyph -eq 'Done' -and $wait.ElapsedMilliseconds -lt 3000) {
+        [Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 20
+    }
+    Check ($historyCopy.Glyph -eq 'Copy' -and $historyBody.SelectedText -ceq 'Рядок') 'Journal feedback did not reset cleanly'
     Receive-Incoming
     Check ($historyList.Items.Count -eq 2 -and $historyBody.SelectedText -ceq 'Рядок') 'Showing a notification disturbed archive selection'
     $historyWindow.Close()
@@ -302,13 +335,37 @@ try {
     $historyWindow.CaptionStrip.Controls['WindowMaximize'].PerformClick()
     Check ($historyWindow.WindowState -eq 'Maximized' -and $null -eq $historyWindow.Region) 'Journal maximize'
     $historyWindow.CaptionStrip.Controls['WindowMaximize'].PerformClick()
-    Check ($historyWindow.WindowState -eq 'Normal' -and $historyWindow.Region) 'Journal restore'
+    Check ($historyWindow.WindowState -eq 'Normal' -and $null -eq $historyWindow.Region) 'Journal restore reintroduced a binary clipping region'
     $historyWindow.CaptionStrip.Controls['WindowMinimize'].PerformClick()
     Check ($historyWindow.WindowState -eq 'Minimized') 'Journal minimize'
     Show-History
     Check ($historyWindow.WindowState -eq 'Normal') 'Reopening minimized journal'
     $historyWindow.CaptionStrip.Controls['WindowClose'].PerformClick()
     Check ($null -eq $historyWindow) 'Journal close action'
+    $popup.Close()
+    $emoji = '👩🏽‍💻'
+    for ($i = 1; $i -lt $emoji.Length; $i++) {
+        Check ([OfficeChatToast]::PreviewPrefix("А${emoji}Б",1+$i) -ceq 'А…') 'Truncation split an emoji sequence'
+    }
+    $wrappedMessage = ('Перевірте оновлену схему та позначення на другому аркуші. ' * 8) + $emoji
+    foreach ($action in 'OpenJournalMessage','SenderName','SenderAvatar') {
+        $messageId = [guid]::NewGuid().ToString()
+        $sample = if ($action -eq 'SenderAvatar') { "Початок" + ("`n" * 512) + 'Кінець' } else { $wrappedMessage }
+        Write-Fixture "inbox/$messageId.json" @{id=$messageId;sender_id='00000005';sender_name='Олена Коваль';text=$sample}
+        Receive-Incoming
+        $previewBody = $popup.Controls['MessageBody']
+        Check ($previewBody.ScrollBars -eq 'None' -and $previewBody.Text.EndsWith('…')) 'Long toast must show an explicit shortened preview'
+        Check ($popup.Height -gt $shortToastHeight -and $popup.Height -le $screen.Height / 3) 'Toast did not fit the working area'
+        $popup.Controls.Find('CopyMessage',$true)[0].PerformClick()
+        Check ($copiedIdentity -ceq ($sample -replace '\r?\n',[Environment]::NewLine)) 'Copy lost text beyond the preview'
+        $previewBody.Select(0,4)
+        $popup.Controls.Find('CopyMessage',$true)[0].PerformClick()
+        Check ($copiedIdentity -ceq $previewBody.SelectedText) 'Long toast ignored selected text'
+        if ($historyWindow) { $historyList.Items[$id].Selected = $true }
+        ([Windows.Forms.IButtonControl]$popup.Controls.Find($action,$true)[0]).PerformClick()
+        Check ($popup.IsDisposed -and $historyList.SelectedItems.Count -eq 1 -and $historyList.SelectedItems[0].Name -ceq $messageId) "Wrong journal message via $action"
+    }
+    $historyWindow.Close()
     $form.Hide()
     [void][IO.Directory]::CreateDirectory((Join-Path $testRoot 'failed'))
     $failedId = [guid]::NewGuid().ToString()
@@ -318,6 +375,11 @@ try {
     Restore-ChatDraft
     Check ($deliveryText.Text.Contains('Табло — доставлено') -and $deliveryText.Text.Contains('доставку не підтверджено') -and -not $board.Enabled) 'Partial recovery hid or allowed resending delivered recipient'
     Check ($draft.Text -ceq 'recover me' -and -not $board.Checked -and -not $send.Enabled) 'Failed send recovery'
+    Check $writeAll.Enabled 'Recovered draft with eligible peers disabled broadcast'
+    $writeAll.PerformClick()
+    Check ($buttons['Саша'].Checked -and -not $board.Checked -and -not $buttons['Олексій'].Checked) 'Recovered broadcast selected incorrect recipients'
+    Check ($draft.Text -ceq 'recover me' -and $lastDelivery.id -ceq $failedId -and $lastDelivery.states.board -ceq 'delivered' -and [IO.File]::Exists($recoveredPath)) 'Broadcast lost the recovered draft or delivery state'
+    Check (@(Get-ChildItem -LiteralPath (Join-Path $testRoot 'outbox') -File).Count -eq 1) 'Recovered broadcast queued another envelope'
     $stop = New-Object Threading.ManualResetEvent($true)
     try { & (Join-Path $PSScriptRoot 'agent_chat_ui.ps1') -MailboxRoot $testRoot -ChatStopEvent $stop }
     finally { $stop.Dispose() }

@@ -10,21 +10,65 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 
+public static class OfficeChatDpi {
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr GetThreadDpiAwarenessContext();
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool AreDpiAwarenessContextsEqual(IntPtr first, IntPtr second);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+    public static IntPtr Enter() {
+        try {
+            // Only plain DPI-unaware threads need the GDI text scaling opt-in.
+            if (!AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), new IntPtr(-1)))
+                return IntPtr.Zero;
+            return SetThreadDpiAwarenessContext(new IntPtr(-5)); // UNAWARE_GDISCALED
+        } catch (EntryPointNotFoundException) { return IntPtr.Zero; }
+    }
+    public static void Restore(IntPtr previous) {
+        if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous);
+    }
+}
+
 public static class OfficeChatIcon {
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool DestroyIcon(IntPtr handle);
-    public static Icon Create(Color fill, Color ink) {
-        using (var bmp = new Bitmap(32,32))
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern IntPtr FindWindow(string className, string title);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr window);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern int GetSystemMetricsForDpi(int index, uint dpi);
+
+    private static int ShellIconSize(bool small) {
+        try {
+            uint dpi = GetDpiForWindow(FindWindow("Shell_TrayWnd", null));
+            int px = dpi == 0 ? 0 : GetSystemMetricsForDpi(small ? 49 : 11, dpi);
+            if (px > 0) return px;
+        } catch (EntryPointNotFoundException) { }
+        return small ? Math.Max(16, SystemInformation.SmallIconSize.Width) : SystemInformation.IconSize.Width;
+    }
+    public static Icon Create(Color fill, Color ink, bool small) {
+        int size = ShellIconSize(small);
+        float scale = size / 32f;
+        using (var bmp = new Bitmap(size,size))
         using (var g = Graphics.FromImage(bmp))
         using (var bubble = new GraphicsPath())
         using (var background = new SolidBrush(fill))
-        using (var mark = new Pen(ink, 2)) {
+        using (var mark = new SolidBrush(ink)) {
+            g.ScaleTransform(scale,scale);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             bubble.AddArc(1,2,10,10,180,90); bubble.AddArc(21,2,10,10,270,90);
             bubble.AddArc(21,16,10,10,0,90); bubble.AddLine(14,26,6,31);
             bubble.AddLine(6,31,6,26); bubble.AddArc(1,16,10,10,90,90);
             bubble.CloseFigure(); g.FillPath(background,bubble);
-            g.DrawLine(mark,8,11,24,11); g.DrawLine(mark,8,17,19,17);
+            g.ResetTransform();
+            g.SmoothingMode = SmoothingMode.None;
+            int barHeight = Math.Max(1,(int)Math.Round(2*scale));
+            int x = (int)Math.Round(8*scale);
+            g.FillRectangle(mark,x,(int)Math.Round(10*scale),(int)Math.Round(16*scale),barHeight);
+            g.FillRectangle(mark,x,(int)Math.Round(16*scale),(int)Math.Round(11*scale),barHeight);
             var handle = bmp.GetHicon();
             try { using (var icon = Icon.FromHandle(handle)) return (Icon)icon.Clone(); }
             finally { DestroyIcon(handle); }
@@ -32,14 +76,17 @@ public static class OfficeChatIcon {
     }
 }
 
-public sealed class OfficeChatMenuRenderer : ToolStripProfessionalRenderer {
+public class OfficeChatMenuRenderer : ToolStripProfessionalRenderer {
     private readonly Color state, line;
     public OfficeChatMenuRenderer(Color state, Color line) {
         this.state = state; this.line = line; RoundedEdges = false;
     }
+    protected virtual Rectangle SelectionBounds(ToolStripItemRenderEventArgs e) {
+        return new Rectangle(2, 1, e.Item.Width - 4, e.Item.Height - 2);
+    }
     protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e) {
         if (!e.Item.Selected || !e.Item.Enabled) return;
-        var r = new Rectangle(2, 1, e.Item.Width - 4, e.Item.Height - 2);
+        var r = SelectionBounds(e);
         if (r.Width < 8 || r.Height < 8) return;
         using (var path = new GraphicsPath())
         using (var fill = new SolidBrush(state)) {
@@ -53,6 +100,231 @@ public sealed class OfficeChatMenuRenderer : ToolStripProfessionalRenderer {
     }
     protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e) {
         using (var pen = new Pen(line)) e.Graphics.DrawRectangle(pen,0,0,e.ToolStrip.Width-1,e.ToolStrip.Height-1);
+    }
+}
+
+public sealed class OfficeChatTrayRenderer : OfficeChatMenuRenderer {
+    private readonly Color divider, accent;
+    public OfficeChatTrayRenderer(Color state, Color divider, Color accent) : base(state, divider) {
+        this.divider = divider; this.accent = accent;
+    }
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int bytes);
+    public static void ApplyCorners(IntPtr hwnd, bool highContrast) {
+        // Windows 11 composites the popup edge. Older DWM versions ignore this attribute.
+        int preference = highContrast ? 1 : 3; // DONOTROUND or ROUNDSMALL
+        DwmSetWindowAttribute(hwnd, 33, ref preference, sizeof(int));
+    }
+    protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e) {
+        e.Graphics.Clear(e.ToolStrip.BackColor);
+    }
+    protected override Rectangle SelectionBounds(ToolStripItemRenderEventArgs e) {
+        int width = Math.Min(e.Item.Width, e.ToolStrip.ClientSize.Width - e.Item.Bounds.Left);
+        return new Rectangle(5,1,width-10,e.Item.Height-2);
+    }
+    protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { }
+    protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e) {
+        int inset = (int)Math.Round(12 * e.Graphics.DpiX / 96);
+        using (var pen = new Pen(Color.FromArgb(100,divider)))
+            e.Graphics.DrawLine(pen,inset,e.Item.Height/2,e.Item.Width-inset,e.Item.Height/2);
+    }
+    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) {
+        var g = e.Graphics;
+        var saved = g.Save();
+        try {
+            float scale = g.DpiX / 96f;
+            float x = e.TextRectangle.Left - 21 * scale;
+            g.TranslateTransform(Math.Max(3*scale,x),(e.Item.Height-20*scale)/2);
+            g.ScaleTransform(scale,scale);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var pen = new Pen(!e.Item.Enabled ? SystemColors.GrayText :
+                                      e.Item.Selected ? accent : e.Item.ForeColor,1.6f)) {
+                pen.LineJoin = LineJoin.Round;
+                pen.StartCap = pen.EndCap = LineCap.Round;
+                switch (e.Item.Name) {
+                    case "Compose":
+                        g.DrawLines(pen,new[]{new Point(3,16),new Point(4,12),new Point(14,2),
+                            new Point(17,5),new Point(7,15),new Point(3,16)});
+                        g.DrawLine(pen,12,4,15,7); break;
+                    case "Journal":
+                        g.DrawRectangle(pen,3,3,13,14); g.DrawLine(pen,6,3,6,17);
+                        g.DrawLine(pen,9,7,13,7); g.DrawLine(pen,9,10,13,10); break;
+                    case "Recover":
+                        g.DrawArc(pen,3,3,14,14,200,290);
+                        g.DrawLines(pen,new[]{new Point(2,3),new Point(2,8),new Point(7,8)});
+                        g.DrawLines(pen,new[]{new Point(10,6),new Point(10,10),new Point(13,12)}); break;
+                    case "Computers":
+                        g.DrawRectangle(pen,2,3,11,8); g.DrawRectangle(pen,8,8,10,7);
+                        g.DrawLine(pen,13,15,13,18); g.DrawLine(pen,10,18,16,18); break;
+                    case "Connection":
+                        g.DrawLines(pen,new[]{new Point(1,11),new Point(5,11),new Point(8,4),
+                            new Point(11,16),new Point(14,9),new Point(18,9)}); break;
+                    case "Pair":
+                        g.DrawRectangle(pen,2,3,16,11); g.DrawLine(pen,7,17,13,17);
+                        g.DrawLine(pen,10,6,10,11); g.DrawLine(pen,7.5f,8.5f,12.5f,8.5f); break;
+                    case "Restart":
+                        g.DrawArc(pen,3,3,14,14,315,295);
+                        g.DrawLines(pen,new[]{new Point(11,6),new Point(16,6),new Point(16,1)}); break;
+                    case "Exit":
+                        g.DrawLines(pen,new[]{new Point(9,3),new Point(3,3),new Point(3,17),new Point(9,17)});
+                        g.DrawLine(pen,8,10,18,10);
+                        g.DrawLines(pen,new[]{new Point(14,6),new Point(18,10),new Point(14,14)}); break;
+                }
+            }
+        } finally { g.Restore(saved); }
+        var text = e.TextRectangle;
+        e.TextRectangle = new Rectangle(text.X+4,0,text.Width-4,e.Item.Height);
+        e.TextFormat |= TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine;
+        base.OnRenderItemText(e);
+    }
+}
+
+internal static class OfficeChatPaint {
+    public static float Prepare(Graphics g) {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.Half;
+        // TextRenderer selects its native GDI font quality from the graphics hint.
+        g.TextRenderingHint = !SystemInformation.IsFontSmoothingEnabled
+            ? System.Drawing.Text.TextRenderingHint.SingleBitPerPixelGridFit
+            : SystemInformation.FontSmoothingType == 2
+                ? System.Drawing.Text.TextRenderingHint.ClearTypeGridFit
+                : System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        return g.DpiX / 96f;
+    }
+    public static int Pixels(float dips, float scale) {
+        return Math.Max(1, (int)Math.Round(dips * scale, MidpointRounding.AwayFromZero));
+    }
+    // Anchor the outer stroke edges to device pixels, including at fractional scale.
+    public static RectangleF Bounds(Size size, int margin, int stroke) {
+        float inset = margin + stroke / 2f;
+        return new RectangleF(inset, inset, size.Width - 2*inset, size.Height - 2*inset);
+    }
+}
+
+public sealed class OfficeChatGlyphButton : Button {
+    private readonly ToolTip tip = new ToolTip();
+    private string glyph = "Copy";
+    public string Glyph {
+        get { return glyph; }
+        set { glyph = value; Invalidate(); }
+    }
+    public string Hint {
+        get { return tip.GetToolTip(this); }
+        set { tip.SetToolTip(this,value); }
+    }
+    public OfficeChatGlyphButton() {
+        FlatStyle = FlatStyle.Flat;
+        DoubleBuffered = true;
+        Cursor = Cursors.Hand;
+    }
+    protected override void Dispose(bool disposing) {
+        if (disposing) tip.Dispose();
+        base.Dispose(disposing);
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        var surface = Parent == null ? SystemColors.Control : Parent.BackColor;
+        g.Clear(surface);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float dpi = g.DpiX / 96f;
+        int side = Math.Min(ClientSize.Width,ClientSize.Height) - 4;
+        if (side < 4) return;
+        int left = (Width-side)/2, top = (Height-side)/2;
+        var circle = new Rectangle(left,top,side-1,side-1);
+        bool active = Enabled && (ClientRectangle.Contains(PointToClient(Cursor.Position)) || (Focused && ShowFocusCues));
+        Color ink = Enabled ? ForeColor : SystemColors.GrayText;
+        if (active) {
+            using (var brush = new SolidBrush(SystemInformation.HighContrast ? SystemColors.Highlight : FlatAppearance.MouseOverBackColor))
+                g.FillEllipse(brush,circle);
+            if (SystemInformation.HighContrast) ink = SystemColors.HighlightText;
+        }
+        if (Focused && ShowFocusCues)
+            using (var focus = new Pen(ink,Math.Max(1f,dpi))) g.DrawEllipse(focus,circle);
+        float icon = Math.Min(side-2,Math.Max(12,(float)Math.Round(20*dpi)));
+        g.TranslateTransform((float)Math.Round((Width-icon)/2),(float)Math.Round((Height-icon)/2));
+        g.ScaleTransform(icon/24f,icon/24f);
+        using (var pen = new Pen(ink,1.8f)) {
+            pen.StartCap = pen.EndCap = LineCap.Round;
+            pen.LineJoin = LineJoin.Round;
+            if (glyph == "Emoji") {
+                g.DrawEllipse(pen,2,2,20,20);
+                using (var dot = new SolidBrush(ink)) {
+                    g.FillEllipse(dot,7,8,2.5f,2.5f); g.FillEllipse(dot,14.5f,8,2.5f,2.5f);
+                }
+                g.DrawArc(pen,6,9,12,8,15,150);
+            } else if (glyph == "Done") {
+                g.DrawLines(pen,new PointF[]{ new PointF(3,12),new PointF(9,18),new PointF(21,5) });
+            } else {
+                g.DrawLines(pen,new PointF[]{new PointF(6,16),new PointF(3,16),new PointF(3,3),new PointF(15,3)});
+                g.DrawRectangle(pen,8,7,12,14);
+            }
+        }
+    }
+}
+
+public sealed class OfficeChatEmojiPicker : ToolStripDropDown {
+    const int Columns = 3;
+    readonly TextBox draft;
+    readonly Font emojiFont = new Font("Segoe UI Emoji", 16);
+    int selectionStart, selectionLength;
+
+    public OfficeChatEmojiPicker(TextBox editor) {
+        draft = editor;
+        AccessibleName = "Емодзі";
+        Padding = new Padding(4);
+        AutoSize = false;
+        Size = new Size(Columns * 40 + Padding.Horizontal, 2 * 40 + Padding.Vertical);
+        LayoutStyle = ToolStripLayoutStyle.Flow;
+        var flow = (FlowLayoutSettings)LayoutSettings;
+        flow.FlowDirection = FlowDirection.LeftToRight;
+        flow.WrapContents = true;
+    }
+    public void AddEmoji(string glyph, string label) {
+        var item = new ToolStripMenuItem(glyph);
+        item.AutoSize = false;
+        item.Size = new Size(40, 40);
+        item.Font = emojiFont;
+        item.AccessibleName = label;
+        item.ToolTipText = label;
+        item.Tag = glyph;
+        item.Click += delegate {
+            Close(ToolStripDropDownCloseReason.ItemClicked);
+            draft.Focus();
+            draft.Select(selectionStart, selectionLength);
+            draft.SelectedText = glyph;
+        };
+        item.Margin = Padding.Empty;
+        Items.Add(item);
+    }
+    public void OpenPicker(Control anchor) {
+        selectionStart = draft.SelectionStart;
+        selectionLength = draft.SelectionLength;
+        Show(anchor, new Point(anchor.Width, 0), ToolStripDropDownDirection.AboveLeft);
+        Items[0].Select();
+    }
+    protected override bool ProcessDialogKey(Keys key) {
+        int index = 0;
+        while (index < Items.Count && !Items[index].Selected) index++;
+        if (index == Items.Count) index = 0;
+        switch (key) {
+            case Keys.Left: index = index / Columns * Columns + (index + Columns - 1) % Columns; break;
+            case Keys.Right: index = index / Columns * Columns + (index + 1) % Columns; break;
+            case Keys.Up: index = (index + Items.Count - Columns) % Items.Count; break;
+            case Keys.Down: index = (index + Columns) % Items.Count; break;
+            case Keys.Enter: case Keys.Space: Items[index].PerformClick(); return true;
+            case Keys.Escape:
+                Close(ToolStripDropDownCloseReason.Keyboard);
+                draft.Focus();
+                draft.Select(selectionStart, selectionLength);
+                return true;
+            default: return base.ProcessDialogKey(key);
+        }
+        Items[index].Select();
+        return true;
+    }
+    protected override void Dispose(bool disposing) {
+        base.Dispose(disposing);
+        if (disposing) emojiFont.Dispose();
     }
 }
 
@@ -75,23 +347,24 @@ public sealed class OfficeChatButton : Button {
         var g = e.Graphics;
         var surface = Parent == null ? SystemColors.Control : Parent.BackColor;
         g.Clear(surface);
-        var bounds = new Rectangle(1, 1, Width - 3, Height - 3);
-        int diameter = Math.Min(bounds.Width, bounds.Height);
+        float scale = OfficeChatPaint.Prepare(g);
+        int stroke = OfficeChatPaint.Pixels(1, scale);
+        var bounds = OfficeChatPaint.Bounds(ClientSize, 1, stroke);
+        float diameter = Math.Min(bounds.Width, bounds.Height);
         using (var shape = new GraphicsPath()) {
             shape.AddArc(bounds.Left, bounds.Top, diameter, diameter, 90, 180);
             shape.AddArc(bounds.Right - diameter, bounds.Top, diameter, diameter, 270, 180);
             shape.CloseFigure();
-            g.SmoothingMode = SmoothingMode.AntiAlias;
             using (var fill = new SolidBrush(Enabled ? BackColor : Color.FromArgb(24, 26, 40, 38)))
                 g.FillPath(fill, shape);
             if (Enabled && (hovered || pressed)) {
                 using (var layer = new SolidBrush(Color.FromArgb(pressed ? 32 : 20, ForeColor)))
                     g.FillPath(layer, shape);
             }
-            using (var border = new Pen(Enabled ? FlatAppearance.BorderColor : surface))
+            using (var border = new Pen(Enabled ? FlatAppearance.BorderColor : surface, stroke))
                 g.DrawPath(border, shape);
             if (Focused && ShowFocusCues) {
-                using (var ring = new Pen(ForeColor, 2)) {
+                using (var ring = new Pen(ForeColor, OfficeChatPaint.Pixels(2,scale))) {
                     ring.Alignment = PenAlignment.Inset;
                     g.DrawPath(ring, shape);
                 }
@@ -117,10 +390,11 @@ public sealed class OfficeChatRecipient : CheckBox {
     protected override void OnPaint(PaintEventArgs e) {
         if (SystemInformation.HighContrast || Width < 12 || Height < 12) { base.OnPaint(e); return; }
         var g = e.Graphics;
-        float scale = g.DpiX / 96f;
+        float scale = OfficeChatPaint.Prepare(g);
         g.Clear(Parent == null ? SystemColors.Control : Parent.BackColor);
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        var bounds = new RectangleF(2*scale, 2*scale, Width-4*scale, Height-4*scale);
+        int stroke = OfficeChatPaint.Pixels(Focused ? 3 : Checked ? 2 : 1, scale);
+        var bounds = OfficeChatPaint.Bounds(ClientSize, OfficeChatPaint.Pixels(1,scale), stroke);
+        if (bounds.Width <= 0 || bounds.Height <= 0) { base.OnPaint(e); return; }
         float d = Math.Min(20*scale, Math.Min(bounds.Width, bounds.Height));
         using (var outline = new GraphicsPath()) {
             outline.AddArc(bounds.Left,bounds.Top,d,d,180,90);
@@ -135,29 +409,32 @@ public sealed class OfficeChatRecipient : CheckBox {
                     g.FillPath(layer,outline);
             }
             using (var pen = new Pen(Enabled && (Checked || Focused) ? AccentColor : FlatAppearance.BorderColor,
-                                     (Focused ? 3 : Checked ? 2 : 1)*scale)) g.DrawPath(pen,outline);
+                                     stroke)) g.DrawPath(pen,outline);
         }
         string[] lines = Text.Split(new[] { Environment.NewLine },2,StringSplitOptions.None);
         Font detail = DetailFont ?? Font;
-        int detailHeight = lines.Length == 2 ? detail.Height + (int)(2*scale) : 0;
-        int top = (Height-Font.Height-detailHeight)/2;
         var flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
-                    TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+                    TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
         int mark = Checked ? (int)(19*scale) : 0;
-        int titleWidth = TextRenderer.MeasureText(g,lines[0],Font,Size.Empty,flags).Width;
+        var measure = flags & ~(TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter);
+        Size title = TextRenderer.MeasureText(g,lines[0],Font,Size.Empty,measure);
+        int detailHeight = lines.Length == 2 ? TextRenderer.MeasureText(g,lines[1],detail,Size.Empty,measure).Height : 0;
+        int gap = detailHeight > 0 ? OfficeChatPaint.Pixels(2,scale) : 0;
+        int top = (Height-title.Height-gap-detailHeight)/2;
+        int titleWidth = title.Width;
         int left = Math.Max((int)(4*scale),(Width-titleWidth-mark)/2);
         if (Checked) {
-            float y = top + Font.Height/2f;
-            using (var pen = new Pen(AccentColor,2*scale)) {
+            float y = top + title.Height/2f;
+            using (var pen = new Pen(AccentColor,OfficeChatPaint.Pixels(2,scale))) {
                 pen.StartCap = pen.EndCap = LineCap.Round;
                 g.DrawLines(pen,new[] {new PointF(left,y),new PointF(left+4*scale,y+4*scale),
                                        new PointF(left+11*scale,y-4*scale)});
             }
         }
         Color ink = !Enabled ? MutedColor : Checked ? AccentColor : ForeColor;
-        TextRenderer.DrawText(g,lines[0],Font,new Rectangle(left+mark,top,titleWidth,Font.Height),ink,flags);
+        TextRenderer.DrawText(g,lines[0],Font,new Rectangle(left+mark,top,titleWidth,title.Height),ink,flags);
         if (lines.Length == 2)
-            TextRenderer.DrawText(g,lines[1],detail,new Rectangle(2,top+Font.Height,Width-4,detailHeight),
+            TextRenderer.DrawText(g,lines[1],detail,new Rectangle(2,top+title.Height+gap,Width-4,detailHeight),
                                   MutedColor,flags);
     }
 }
@@ -178,18 +455,27 @@ public class OfficeChatWindow : Form {
     }
     protected override void OnResizeBegin(EventArgs e) { MovingOrSizing = true; base.OnResizeBegin(e); }
     protected override void OnResizeEnd(EventArgs e) { MovingOrSizing = false; base.OnResizeEnd(e); }
-    protected override void OnSizeChanged(EventArgs e) {
-        base.OnSizeChanged(e);
-        if (WindowState != FormWindowState.Normal || Width < 32 || Height < 32) { Region = null; return; }
-        int d = Math.Min(Math.Min(Width, Height), Math.Max(16, Font.Height * 3 / 2));
-        using (var path = new GraphicsPath()) {
-            path.AddArc(0, 0, d, d, 180, 90);
-            path.AddArc(Width-d, 0, d, d, 270, 90);
-            path.AddArc(Width-d, Height-d, d, d, 0, 90);
-            path.AddArc(0, Height-d, d, d, 90, 90);
-            path.CloseFigure();
-            Region = new Region(path);
-        }
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll", ExactSpelling = true)]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", ExactSpelling = true)]
+    private static extern IntPtr GetFocus();
+
+    protected override void SetVisibleCore(bool value) {
+        // WinForms can select a child button even when ShowWithoutActivation is true.
+        Control previous = value && !Visible && ShowWithoutActivation ? Control.FromHandle(GetFocus()) : null;
+        base.SetVisibleCore(value);
+        if (previous != null && previous.CanFocus && ContainsFocus) previous.Focus();
+    }
+
+    protected override void OnHandleCreated(EventArgs e) {
+        base.OnHandleCreated(e);
+        const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        int round = 2; // DWMWCP_ROUND
+        // Unsupported attributes return an HRESULT and leave the rectangular HWND intact.
+        try { DwmSetWindowAttribute(Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref round, sizeof(int)); }
+        catch (DllNotFoundException) { }
+        catch (EntryPointNotFoundException) { }
     }
     protected override void WndProc(ref Message m) {
         // Keep the native sizing style for keyboard commands and snap, but draw to the edge.
@@ -224,6 +510,23 @@ public sealed class OfficeChatMaximizeButton : Button {
 }
 
 public sealed class OfficeChatToast : OfficeChatWindow {
+    // Framework StringInfo groups combining marks but predates modern emoji clusters.
+    public static string PreviewPrefix(string text, int limit) {
+        var elements = System.Globalization.StringInfo.GetTextElementEnumerator(text);
+        int boundary = 0, flags = 0;
+        bool joined = false;
+        while (elements.MoveNext() && elements.ElementIndex <= limit) {
+            int i = elements.ElementIndex;
+            int scalar = char.IsSurrogatePair(text, i) ? char.ConvertToUtf32(text, i) : text[i];
+            bool flag = scalar >= 0x1F1E6 && scalar <= 0x1F1FF;
+            bool continuation = joined || scalar == 0x200D || (flag && flags % 2 == 1) ||
+                (scalar >= 0x1F3FB && scalar <= 0x1F3FF) || (scalar >= 0xE0020 && scalar <= 0xE007F);
+            if (!continuation) boundary = i;
+            flags = flag ? flags + 1 : 0;
+            joined = scalar == 0x200D;
+        }
+        return text.Substring(0, boundary).TrimEnd() + "…";
+    }
     protected override bool ShowWithoutActivation { get { return true; } }
     protected override CreateParams CreateParams {
         get { var cp = base.CreateParams; cp.ExStyle |= 0x08000080; return cp; }
@@ -264,9 +567,13 @@ try {
 
 function Get-ChatFont([ValidateSet('Title','Heading','Body','Label','Caption')]$role) {
     if (-not $script:chatFonts.ContainsKey($role)) {
-        $size = @{Title=18;Heading=13;Body=10.5;Label=10;Caption=9}[$role]
-        $style = if ($role -in 'Heading','Label') { [Drawing.FontStyle]::Bold } else { [Drawing.FontStyle]::Regular }
-        $script:chatFonts[$role] = [Drawing.Font]::new($script:chatFontFamily,$size,$style)
+        $size = @{Title=18;Heading=13;Body=10.5;Label=10.5;Caption=9.75}[$role]
+        $family = $script:chatFontFamily
+        $style = [Drawing.FontStyle]::Regular
+        if ($role -in 'Heading','Label') {
+            if ($family -eq 'Segoe UI') { $family = 'Segoe UI Semibold' } else { $style = [Drawing.FontStyle]::Bold }
+        }
+        $script:chatFonts[$role] = [Drawing.Font]::new($family,$size,$style)
     }
     $script:chatFonts[$role]
 }
@@ -320,6 +627,15 @@ function Show-ChatNotice([string]$message,[Windows.Forms.Form]$owner) {
         $notice.AcceptButton = $notice.CancelButton = $ok
         if ($owner -and $owner.Visible) { [void]$notice.ShowDialog($owner) } else { [void]$notice.ShowDialog() }
     } finally { $notice.Dispose() }
+}
+
+function Set-ChatIconButton([OfficeChatGlyphButton]$button,[string]$glyph,[string]$caption) {
+    $button.Text = $caption
+    $button.AccessibleName = $caption
+    $button.Hint = $caption
+    $button.Glyph = $glyph
+    $button.ForeColor = $chatColors.Accent
+    $button.FlatAppearance.MouseOverBackColor = $chatColors.Soft
 }
 
 function Set-ChatButtonStyle([Windows.Forms.ButtonBase]$button,[switch]$Primary) {
@@ -547,6 +863,11 @@ function New-FingerprintField($readOnly,$label) {
 }
 
 function Add-ChatWindowCaption([OfficeChatWindow]$window,[switch]$TitleInContent) {
+    if ($window.ShowInTaskbar) {
+        $windowIcon = [OfficeChatIcon]::Create($chatColors.Accent,$chatColors.Surface,$false)
+        $window.Icon = $windowIcon
+        $window.Add_Disposed({ $windowIcon.Dispose() }.GetNewClosure())
+    }
     $strip = [OfficeChatCaption]::new()
     $strip.Name = 'WindowCaption'
     $strip.AccessibleName = $window.Text
@@ -908,6 +1229,7 @@ function Set-ComposerMode([bool]$expanded) {
         $caption.Visible = $expanded
         $draft.Parent.Visible = $expanded
         $draft.Visible = $expanded
+        if (-not $expanded -and $emojiButton.Tag.Visible) { $emojiButton.Tag.Close() }
         $emojiButton.Visible = $expanded
         $send.Visible = $expanded
         $write.Visible = -not $expanded
@@ -1032,13 +1354,19 @@ function New-ChatWindow {
         else { [void]$grid.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Absolute',20))) }
     }
     foreach ($row in 0,1) { [void]$grid.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent',50))) }
-    foreach ($col in 0,1) {
-        $empty = New-Object Windows.Forms.Panel
-        $empty.BackColor = $chatColors.Canvas
-        $empty.Dock = 'Fill'
-        $empty.AccessibleName = 'Вільне місце'
-        $grid.Controls.Add($empty,$col,0)
-    }
+    $script:writeAll = New-Object OfficeChatButton
+    $writeAll.Text = 'Усім і на табло'
+    Set-ChatButtonStyle $writeAll
+    $writeAll.Anchor = 'Left'
+    $writeAll.Size = [Drawing.Size]::new(156,38)
+    $writeAll.Add_Click({
+        Update-Seats
+        if (-not $writeAll.Enabled) { return }
+        foreach ($button in $buttons.Values) { $button.Checked = $button.Enabled }
+        if ($write.Visible) { Set-ComposerMode $true } else { [void]$draft.Focus() }
+    })
+    $grid.Controls.Add($writeAll,0,0)
+    $grid.SetColumnSpan($writeAll,2)
     $script:seatFingerprints = @{}
     $script:buttons = @{board=$board}
     foreach ($seat in $seats) {
@@ -1086,6 +1414,29 @@ function New-ChatWindow {
     $editor.Padding = [Windows.Forms.Padding]::new(12,10,12,8)
     $editor.BackColor = $chatColors.Surface
     $editor.Controls.Add($draft)
+    $emojiRail = [Windows.Forms.Panel]::new()
+    $emojiRail.Dock = 'Right'
+    $emojiRail.Width = 40
+    $emojiRail.Padding = [Windows.Forms.Padding]::new(4,0,0,0)
+    $editor.Controls.Add($emojiRail)
+    $script:emojiButton = [OfficeChatGlyphButton]::new()
+    Set-ChatIconButton $emojiButton 'Emoji' 'Емодзі'
+    $emojiButton.Dock = 'Top'
+    $emojiButton.Height = 36
+    $emojiRail.Controls.Add($emojiButton)
+    $emojiPicker = [OfficeChatEmojiPicker]::new($draft)
+    if (-not [Windows.Forms.SystemInformation]::HighContrast) {
+        $emojiPicker.Renderer = [OfficeChatMenuRenderer]::new($chatColors.Soft,$chatColors.Line)
+        $emojiPicker.BackColor = $chatColors.Surface
+        $emojiPicker.ForeColor = $chatColors.Ink
+    }
+    foreach ($choice in @(
+        @('🙂','Усмішка'), @('👍','Подобається'), @('✅','Готово'),
+        @('👋','Привіт'), @('❤️','Серце'), @('🎉','Святкування')
+    )) { $emojiPicker.AddEmoji($choice[0],$choice[1]) }
+    $emojiButton.Tag = $emojiPicker
+    $emojiButton.Add_Click({ param($button,$e) $button.Tag.OpenPicker($button) })
+    $emojiButton.Add_Disposed({ param($button,$e) $button.Tag.Dispose() })
     $fieldLine = [Windows.Forms.Panel]::new()
     $fieldLine.BackColor = $chatColors.Line
     $fieldLine.Height = 1
@@ -1106,48 +1457,12 @@ function New-ChatWindow {
     $footer = New-ChatGrid
     [void]$footer.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent',100)))
     [void]$footer.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent',100)))
-    [void]$footer.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Absolute',84)))
-    [void]$footer.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Absolute',212)))
     [void]$footer.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Absolute',140)))
     $main.Controls.Add($footer,0,5)
     $script:status = New-ChatLabel ''
     $status.ForeColor = $chatColors.Muted
     $status.Font = Get-ChatFont Caption
     $footer.Controls.Add($status,0,0)
-    $script:emojiButton = New-Object OfficeChatButton
-    $emojiButton.Text = 'Емодзі'
-    Set-ChatButtonStyle $emojiButton
-    $emojiButton.Dock = 'Fill'
-    $emojiMenu = New-ChatMenu
-    foreach ($choice in @(
-        @('🙂','Усмішка'), @('👍','Подобається'), @('✅','Готово'),
-        @('👋','Привіт'), @('❤️','Серце'), @('🎉','Святкування')
-    )) {
-        $item = $emojiMenu.Items.Add(($choice -join '  '))
-        $item.Tag = $choice[0]
-        $item.Add_Click({
-            param($source,$eventArgs)
-            $draft.SelectedText = $source.Tag
-            [void]$draft.Focus()
-        })
-    }
-    $emojiButton.ContextMenuStrip = $emojiMenu
-    $emojiButton.Add_Click({
-        $emojiButton.ContextMenuStrip.Show($emojiButton,[Drawing.Point]::Empty,[Windows.Forms.ToolStripDropDownDirection]::AboveRight)
-    })
-    $emojiButton.Add_Disposed({ param($source,$eventArgs) if ($source.Tag) { $source.Tag.Dispose() } })
-    $emojiButton.Tag = $emojiMenu
-    $footer.Controls.Add($emojiButton,1,0)
-    $script:writeAll = New-Object OfficeChatButton
-    $writeAll.Text = 'Написати всім і на табло'
-    Set-ChatButtonStyle $writeAll
-    $writeAll.Dock = 'Fill'
-    $writeAll.Add_Click({
-        Update-Seats
-        foreach ($button in $buttons.Values) { $button.Checked = $button.Enabled }
-        if ($write.Enabled) { Set-ComposerMode $true }
-    })
-    $footer.Controls.Add($writeAll,2,0)
     $script:send = New-Object OfficeChatButton
     $send.Text = 'Надіслати'
     Set-ChatButtonStyle $send -Primary
@@ -1155,8 +1470,8 @@ function New-ChatWindow {
     $send.Add_Click({ Submit-Draft })
     $actions = New-Object Windows.Forms.Panel
     $actions.Dock = 'Fill'
-    $actions.Margin = $writeAll.Margin
-    $footer.Controls.Add($actions,3,0)
+    $actions.Margin = $send.Margin
+    $footer.Controls.Add($actions,($footer.ColumnStyles.Count - 1),0)
     $actions.Controls.Add($send)
     $script:write = New-Object OfficeChatButton
     $write.Text = 'Написати'
@@ -1183,63 +1498,174 @@ function New-ChatWindow {
     Update-Seats
 }
 
+function Reset-ChatCopyFeedback($button) {
+    $button.Tag.Timer.Stop()
+    $button.Glyph = 'Copy'
+    $button.Hint = $button.Tag.CopyHint
+    $button.AccessibleDescription = $button.Hint
+}
+
+function New-ChatCopyAction([Windows.Forms.TextBox]$source) {
+    $button = [OfficeChatGlyphButton]::new()
+    Set-ChatIconButton $button 'Copy' 'Копіювати'
+    $button.Name = 'CopyMessage'
+    $button.Dock = 'Right'
+    $button.Width = 36
+    $timer = [Windows.Forms.Timer]::new()
+    $timer.Interval = 1200
+    $timer.Tag = $button
+    $button.Tag = @{
+        Source = $source
+        CopyHint = 'Копіювати виділений текст. Якщо нічого не виділено, копіювати все повідомлення.'
+        Timer = $timer
+    }
+    Reset-ChatCopyFeedback $button
+    $timer.Add_Tick({ param($clock,$e) Reset-ChatCopyFeedback $clock.Tag })
+    $button.Add_Disposed({ param($sender,$e) $sender.Tag.Timer.Dispose() })
+    $button.Add_Click({ param($sender,$e)
+        Reset-ChatCopyFeedback $sender
+        $body = $sender.Tag.Source
+        $text = if ($body.SelectionLength) { $body.SelectedText }
+                elseif ($sender.Tag.ContainsKey('FullText')) { $sender.Tag.FullText }
+                else { $body.Text }
+        try { Copy-ChatText $text }
+        catch {
+            $sender.Hint = 'Буфер обміну зайнятий. Натисніть, щоб повторити. ' + $sender.Tag.CopyHint
+            $sender.AccessibleDescription = $sender.Hint
+            return
+        }
+        $sender.Glyph = 'Done'
+        $sender.Hint = 'Скопійовано. ' + $sender.Tag.CopyHint
+        $sender.AccessibleDescription = $sender.Hint
+        $sender.Tag.Timer.Start()
+    })
+    $button
+}
+
 function Show-Incoming($message) {
     $toast = New-Object OfficeChatToast
     $toast.Font = Get-ChatFont Body
-    $toast.Text = 'Офісний чат'
-    $toast.BackColor = $chatColors.Soft
+    $senderName = ([string]$message.sender_name -replace '\s+',' ').Trim()
+    $toast.Text = $senderName
+    $toast.BackColor = $chatColors.Surface
     $toast.ForeColor = $chatColors.Ink
     $toast.AccessibleName = 'Вхідне повідомлення'
-    $toast.FormBorderStyle = 'FixedSingle'
+    $toast.FormBorderStyle = 'None'
     $toast.ControlBox = $false
     $toast.ShowInTaskbar = $false
     $toast.TopMost = $true
     $toast.StartPosition = 'Manual'
     $area = [Windows.Forms.Screen]::FromPoint([Windows.Forms.Cursor]::Position).WorkingArea
-    $toast.Size = New-Object Drawing.Size(384,160)
-    $toast.Padding = [Windows.Forms.Padding]::new(16,12,16,12)
+    $toast.Location = $area.Location
+    $lineHeight = $toast.Font.Height
+    $pad = [Math]::Max(8,[int]($lineHeight / 2))
+    $actionSize = [Math]::Max(28,$lineHeight + 8)
+    $avatarSize = $actionSize + $pad
+    $left = $pad * 2 + $avatarSize
+    $fullText = [regex]::Replace([string]$message.text,'\r\n|\r|\n',[Environment]::NewLine)
+    $textWidth = [Windows.Forms.TextRenderer]::MeasureText($fullText,$toast.Font,[Drawing.Size]::Empty,'NoPrefix').Width
+    $senderWidth = [Windows.Forms.TextRenderer]::MeasureText($senderName,(Get-ChatFont Heading)).Width
+    $width = $left + $pad + [Math]::Max($textWidth + 4,$senderWidth + 2 * $actionSize)
+    $width = [Math]::Min([Math]::Min($lineHeight * 23,$area.Width - 24),[Math]::Max(220,$width))
+    $bodyWidth = $width - $left - $pad
+    $toast.Width = $width
+    $toast.Tag = [string]$message.id
+    $openMessage = {
+        param($control,$e)
+        $notification = $control.FindForm()
+        Show-History
+        $row = $historyList.Items[$notification.Tag]
+        if ($row) {
+            $row.Selected = $true
+            $row.Focused = $true
+            $row.EnsureVisible()
+            $notification.Close()
+        }
+    }
+    $avatar = [OfficeChatButton]::new()
+    $avatar.Name = 'SenderAvatar'
+    $avatar.AccessibleName = "$senderName — Відкрити в журналі"
+    $words = @($senderName -split ' ' | Where-Object { $_ } | Select-Object -First 2)
+    $avatar.Text = ($words | ForEach-Object { [Globalization.StringInfo]::GetNextTextElement($_) }) -join ''
+    Set-ChatButtonStyle $avatar
+    $avatar.BackColor = $chatColors.Soft
+    $avatar.FlatAppearance.BorderColor = $chatColors.Soft
+    $avatar.ForeColor = $chatColors.Ink
+    $avatar.Cursor = 'Hand'
+    $avatar.SetBounds($pad,$pad,$avatarSize,$avatarSize)
+    $avatar.Add_Click($openMessage)
+    $toast.Controls.Add($avatar)
     $body = New-Object Windows.Forms.TextBox
     $body.Name = 'MessageBody'
     $body.AccessibleName = 'Текст повідомлення'
-    $body.Dock = 'Fill'
     $body.Multiline = $true
     $body.ReadOnly = $true
     $body.TabStop = $false
     $body.HideSelection = $false
     $body.BorderStyle = 'None'
     $body.BackColor = $toast.BackColor
-    $body.ScrollBars = 'Vertical'
-    $body.Text = [regex]::Replace([string]$message.text, '\r\n|\r|\n', [Environment]::NewLine)
-    $body.Add_MouseUp({ $script:hideAt = [datetime]::UtcNow.AddSeconds(8) })
-    $heading = New-ChatLabel ([string]$message.sender_name)
-    $heading.ForeColor = $chatColors.Ink
-    $heading.Font = Get-ChatFont Heading
-    $heading.AutoEllipsis = $true
-    $header = [Windows.Forms.Panel]::new()
-    $header.Dock = 'Top'
-    $header.Height = 44
-    $header.Padding = [Windows.Forms.Padding]::new(0,0,0,8)
-    $copy = [OfficeChatButton]::new()
-    $copy.Name = 'CopyMessage'
-    $copy.Text = 'Копіювати'
-    $copy.Dock = 'Right'
-    $copy.Width = 100
-    Set-ChatButtonStyle $copy
-    $copy.Enabled = $body.TextLength -gt 0
-    $copy.Add_Click({
-        param($button,$eventArgs)
-        $source = $button.FindForm().Controls['MessageBody']
-        $text = if ($source.SelectionLength) { $source.SelectedText } else { $source.Text }
-        try { Copy-ChatText $text; $button.Text = 'Копіювати' }
-        catch { $button.Text = 'Повторити' }
-        $script:hideAt = [datetime]::UtcNow.AddSeconds(8)
-    })
-    $header.Controls.Add($heading)
-    $header.Controls.Add($copy)
+    $body.ScrollBars = 'None'
+    $body.WordWrap = $true
+    $body.Top = $pad + $actionSize + 2
+    $body.Left = $left
+    $body.Width = $bodyWidth
+    $body.Text = $fullText
     $toast.Controls.Add($body)
-    $toast.Controls.Add($header)
-    Add-ChatWindowCaption $toast
-    $toast.Height += $toast.CaptionStrip.Height
+    # Measure the actual wrapped lines of the native EDIT at its final width.
+    [void]$body.Handle
+    $rowHeight = [Math]::Max($lineHeight,$body.PreferredHeight)
+    $maxHeight = [Math]::Min($area.Height - 24,[Math]::Max(100,[int]($area.Height / 3)))
+    $maxLines = [Math]::Max(2,[Math]::Min(8,[Math]::Floor(($maxHeight - $body.Top - $pad) / $rowHeight)))
+    $shortened = $body.GetFirstCharIndexFromLine($maxLines) -ge 0
+    if ($shortened) {
+        # Reserve one line for the journal link and room for the ellipsis.
+        $limit = $body.GetFirstCharIndexFromLine([Math]::Max(1,$maxLines - 2))
+        $body.Text = [OfficeChatToast]::PreviewPrefix($fullText,$limit)
+    }
+    $lines = 1
+    while ($lines -lt $maxLines -and $body.GetFirstCharIndexFromLine($lines) -ge 0) { $lines++ }
+    $body.Height = $lines * $rowHeight + 2
+    $body.Add_MouseUp({ $script:hideAt = [datetime]::UtcNow.AddSeconds(8) })
+    Add-ChatWindowCaption $toast -TitleInContent
+    $header = $toast.CaptionStrip
+    $header.Dock = 'None'
+    $header.SetBounds($left,$pad,$bodyWidth,$actionSize)
+    $header.Controls['WindowClose'].Width = $actionSize
+    $copy = New-ChatCopyAction $body
+    $copy.Tag.FullText = $fullText
+    $copy.Width = $actionSize
+    $copy.Enabled = $body.TextLength -gt 0
+    $copy.Add_Click({ $script:hideAt = [datetime]::UtcNow.AddSeconds(8) })
+    $header.Controls.Add($copy)
+    $copy.BringToFront()
+    $heading = [Windows.Forms.LinkLabel]::new()
+    $heading.Name = 'SenderName'
+    $heading.AccessibleName = "$senderName — Відкрити в журналі"
+    $heading.UseMnemonic = $false
+    $heading.AutoEllipsis = $true
+    $heading.SetBounds(0,0,[Math]::Min($senderWidth,$bodyWidth - 2 * $actionSize),$actionSize)
+    $heading.TextAlign = 'MiddleLeft'
+    $heading.Text = $senderName
+    $heading.Font = Get-ChatFont Heading
+    $heading.LinkBehavior = 'HoverUnderline'
+    $heading.LinkColor = $chatColors.Ink
+    $heading.ActiveLinkColor = $chatColors.Accent
+    $heading.Add_LinkClicked($openMessage)
+    $header.Controls.Add($heading)
+    $heading.BringToFront()
+    $bottom = $body.Bottom
+    if ($shortened) {
+        $link = [Windows.Forms.LinkLabel]::new()
+        $link.Name = 'OpenJournalMessage'
+        $link.Text = 'Відкрити в журналі'
+        $link.AutoSize = $true
+        $link.LinkColor = $chatColors.Accent
+        $link.Location = [Drawing.Point]::new($left,$bottom + 2)
+        $link.Add_LinkClicked($openMessage)
+        $toast.Controls.Add($link)
+        $bottom = $link.Bottom
+    }
+    $toast.Height = $pad + [Math]::Max($bottom,$avatar.Bottom)
     Place-ChatWindow $toast $area
     $toast.Show()
     Place-ChatWindow $toast $area
@@ -1313,11 +1739,10 @@ function Show-History {
     $layout = [Windows.Forms.TableLayoutPanel]::new()
     $layout.Dock = 'Fill'
     $layout.ColumnCount = 1
-    $layout.RowCount = 4
+    $layout.RowCount = 3
     [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'))
     [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent',55))
     [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent',45))
-    [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'))
     $historyWindow.Controls.Add($layout)
     $title = New-ChatLabel 'Отримані повідомлення'
     $title.AutoSize = $true
@@ -1364,10 +1789,7 @@ function Show-History {
     $preview.TabIndex = 1
     $layout.Controls.Add($preview,0,2)
     $detailTitle = New-ChatLabel 'Текст повідомлення'
-    $detailTitle.Dock = 'Top'
     $detailTitle.Font = Get-ChatFont Label
-    $detailTitle.Height = $detailTitle.Font.Height + 8
-    $detailTitle.TextAlign = 'TopLeft'
     $detailTitle.ForeColor = $chatColors.Muted
     $script:historyBody = [Windows.Forms.TextBox]::new()
     $historyBody.AccessibleName = 'Текст повідомлення'
@@ -1381,24 +1803,17 @@ function Show-History {
     $historyBody.Dock = 'Fill'
     $historyBody.Text = 'Отриманих повідомлень ще немає.'
     $preview.Controls.Add($historyBody)
-    $preview.Controls.Add($detailTitle)
-    $script:historyCopy = [OfficeChatButton]::new()
-    $historyCopy.Text = 'Копіювати'
-    $historyCopy.AutoSize = $true
-    $historyCopy.MinimumSize = [Drawing.Size]::new(112,36)
-    $historyCopy.Anchor = 'Right'
-    $historyCopy.Margin = [Windows.Forms.Padding]::new(0,8,0,0)
-    $historyCopy.TabIndex = 2
-    Set-ChatButtonStyle $historyCopy -Primary
+    $detailHeader = [Windows.Forms.Panel]::new()
+    $detailHeader.Dock = 'Top'
+    $detailHeader.Height = 40
+    $detailHeader.Padding = [Windows.Forms.Padding]::new(0,0,0,4)
+    $preview.Controls.Add($detailHeader)
+    $script:historyCopy = New-ChatCopyAction $historyBody
     $historyCopy.Enabled = $false
-    $historyCopy.Add_Click({
-        $text = if ($historyBody.SelectionLength) { $historyBody.SelectedText } else { $historyBody.Text }
-        try { Copy-ChatText $text } catch {
-            Show-ChatNotice 'Буфер обміну зайнятий. Спробуйте ще раз.' $historyWindow
-        }
-    })
-    $layout.Controls.Add($historyCopy,0,3)
+    $detailHeader.Controls.Add($detailTitle)
+    $detailHeader.Controls.Add($historyCopy)
     $historyList.Add_SelectedIndexChanged({
+        Reset-ChatCopyFeedback $historyCopy
         $historyCopy.Enabled = $historyList.SelectedItems.Count -gt 0
         if ($historyCopy.Enabled) { $historyBody.Text = $historyList.SelectedItems[0].Tag -replace '\r?\n', [Environment]::NewLine }
         else { $historyBody.Clear() }
@@ -1622,6 +2037,58 @@ function Save-ConnectionDiagnostics {
     finally { $dialog.Dispose() }
 }
 
+function New-ChatTrayMenu {
+    $menu = [Windows.Forms.ContextMenuStrip]::new()
+    $menu.Font = Get-ChatFont Body
+    $menu.AccessibleName = 'Офісний чат'
+    $menu.ShowImageMargin = $true
+    $menu.Items.Add('Написати повідомлення',$null,{ Open-ChatWindow }).Name = 'Compose'
+    $journal = New-JournalMenuItem
+    $journal.Name = 'Journal'
+    [void]$menu.Items.Add($journal)
+    $menu.Items.Add('Відновити непідтверджене повідомлення',$null,{ Restore-ChatDraft }).Name = 'Recover'
+    [void]$menu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
+    $menu.Items.Add("Комп’ютери мережі",$null,{ Show-PeerTrust }).Name = 'Computers'
+    $menu.Items.Add("Стан зв’язку",$null,{ Show-ConnectionDiagnostics }).Name = 'Connection'
+    $menu.Items.Add('Підключити табло',$null,{
+        try {
+            . (Join-Path $PSScriptRoot 'agent_update.ps1')
+            . (Join-Path $PSScriptRoot 'agent_chat_ipc.ps1')
+            Show-AgentChatPairing $MailboxRoot (Join-Path $PSScriptRoot 'controller-endpoint.json')
+        } catch { Show-ChatNotice 'Не вдалося відкрити форму підключення табло.' $form }
+    }).Name = 'Pair'
+    [void]$menu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
+    if ($env:LED_FORGE_TRAY_RESTART) {
+        $menu.Items.Add('Перезапустити агента',$null,{ param($item,$eventArgs)
+            if (Request-LocalAgentRestart) { $item.Enabled = $false }
+        }).Name = 'Restart'
+    }
+    $menu.Items.Add('Вийти',$null,{ [Windows.Forms.Application]::ExitThread() }).Name = 'Exit'
+    foreach ($item in $menu.Items) {
+        if ($item -is [Windows.Forms.ToolStripMenuItem]) { $item.Padding = [Windows.Forms.Padding]::new(10,8,16,8) }
+    }
+    $menu.Padding = [Windows.Forms.Padding]::new(6,8,6,8)
+    $menu.Add_Opening({ param($sender,$eventArgs)
+        $failed = Join-Path $MailboxRoot 'failed'
+        $sender.Items['Recover'].Enabled = [IO.Directory]::Exists($failed) -and
+            [bool]([IO.Directory]::EnumerateFiles($failed,'*.json') | Select-Object -First 1)
+        $hc = [Windows.Forms.SystemInformation]::HighContrast
+        if ($hc) {
+            $sender.RenderMode = 'System'
+            $sender.ResetBackColor()
+            $sender.ResetForeColor()
+        } else {
+            if ($sender.Renderer -isnot [OfficeChatTrayRenderer]) {
+                $sender.Renderer = [OfficeChatTrayRenderer]::new($chatColors.Soft,$chatColors.Line,$chatColors.Accent)
+            }
+            $sender.BackColor = $chatColors.Canvas
+            $sender.ForeColor = $chatColors.Ink
+        }
+        [OfficeChatTrayRenderer]::ApplyCorners($sender.Handle,$hc)
+    })
+    return ,$menu
+}
+
 if ($MyInvocation.InvocationName -ne '.') {
     $ErrorActionPreference = 'Stop'
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -1631,45 +2098,22 @@ if ($MyInvocation.InvocationName -ne '.') {
         $scope = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($path)),0,8)
     } finally { $hash.Dispose() }
     $mutex = New-Object Threading.Mutex($false,"Local\CodexOfficeChat-$sid-$scope")
+    $previousDpi = [IntPtr]::Zero
     try {
         try { $owner = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owner = $true }
         if (-not $owner) { return }
+        $previousDpi = [OfficeChatDpi]::Enter()
         Initialize-Mailbox
         [Windows.Forms.Application]::EnableVisualStyles()
         New-ChatWindow
-        $menu = New-ChatMenu
-        $open = { Open-ChatWindow }
-        [void]$menu.Items.Add('Написати повідомлення',$null,$open)
-        [void]$menu.Items.Add((New-JournalMenuItem))
-        $recover = $menu.Items.Add('Відновити непідтверджене повідомлення',$null,{ Restore-ChatDraft })
-        $menu.Add_Opening({
-            $failed = Join-Path $MailboxRoot 'failed'
-            $recover.Enabled = [IO.Directory]::Exists($failed) -and [bool]([IO.Directory]::EnumerateFiles($failed,'*.json') | Select-Object -First 1)
-        })
-        if ($env:LED_FORGE_TRAY_RESTART) {
-            [void]$menu.Items.Add('Перезапустити агента',$null,{ param($item,$eventArgs)
-                if (Request-LocalAgentRestart) { $item.Enabled = $false }
-            })
-        }
-        [void]$menu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
-        [void]$menu.Items.Add("Комп’ютери мережі",$null,{ Show-PeerTrust })
-        [void]$menu.Items.Add("Стан зв’язку",$null,{ Show-ConnectionDiagnostics })
-        [void]$menu.Items.Add('Підключити табло',$null,{
-            try {
-                . (Join-Path $PSScriptRoot 'agent_update.ps1')
-                . (Join-Path $PSScriptRoot 'agent_chat_ipc.ps1')
-                Show-AgentChatPairing $MailboxRoot (Join-Path $PSScriptRoot 'controller-endpoint.json')
-            } catch { Show-ChatNotice 'Не вдалося відкрити форму підключення табло.' $form }
-        })
-        [void]$menu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
-        [void]$menu.Items.Add('Вийти',$null,{ [Windows.Forms.Application]::ExitThread() })
+        $menu = New-ChatTrayMenu
         $tray = New-Object Windows.Forms.NotifyIcon
         $tray.Text = 'Офісний чат'
-        $chatIcon = [OfficeChatIcon]::Create($chatColors.Accent,$chatColors.Surface)
+        $chatIcon = [OfficeChatIcon]::Create($chatColors.Accent,$chatColors.Surface,$true)
         $tray.Icon = $chatIcon
         $tray.ContextMenuStrip = $menu
         $tray.Add_MouseClick({ param($src,$e)
-            if ($e.Button -eq 'Left') { & $open }
+            if ($e.Button -eq 'Left') { Open-ChatWindow }
         })
         $tray.Visible = $true
         $timer = New-Object Windows.Forms.Timer
@@ -1678,10 +2122,14 @@ if ($MyInvocation.InvocationName -ne '.') {
         $timer.Start()
         [Windows.Forms.Application]::Run()
     } finally {
-        foreach ($item in $timer,$tray,$menu,$popup,$trustWindow,$historyWindow,$form,$chatIcon) { if ($item) { $item.Dispose() } }
-        foreach ($font in $script:chatFonts.Values) { $font.Dispose() }
-        $script:chatFonts.Clear()
-        if ($owner) { $mutex.ReleaseMutex() }
-        $mutex.Dispose()
+        try {
+            foreach ($item in $timer,$tray,$menu,$popup,$trustWindow,$historyWindow,$form,$chatIcon) { if ($item) { $item.Dispose() } }
+            foreach ($font in $script:chatFonts.Values) { $font.Dispose() }
+            $script:chatFonts.Clear()
+        } finally {
+            [OfficeChatDpi]::Restore($previousDpi)
+            if ($owner) { $mutex.ReleaseMutex() }
+            $mutex.Dispose()
+        }
     }
 }

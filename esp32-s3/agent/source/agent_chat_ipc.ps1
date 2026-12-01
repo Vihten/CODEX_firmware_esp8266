@@ -1002,8 +1002,10 @@ function Show-AgentChatPairing($Root,$EndpointPath) {
         $fingerprint = [BitConverter]::ToString($sha.ComputeHash($key),0,8)
         $hex = [BitConverter]::ToString($key).Replace('-','').ToLowerInvariant()
     } finally { $sha.Dispose() }
-    $dialog = [OfficeChatWindow]::new()
+    $previousDpi = [OfficeChatDpi]::Enter()
+    $dialog = $null
     try {
+        $dialog = [OfficeChatWindow]::new()
         $dialog.Text = 'Підключення табло'
         $dialog.AutoScaleMode = 'Dpi'
         $dialog.Font = Get-ChatFont Body
@@ -1051,7 +1053,10 @@ function Show-AgentChatPairing($Root,$EndpointPath) {
         $dialog.ActiveControl = $field
         $field.SelectAll()
         [void]$dialog.ShowDialog()
-    } finally { $dialog.Dispose() }
+    } finally {
+        try { if ($dialog) { $dialog.Dispose() } }
+        finally { [OfficeChatDpi]::Restore($previousDpi) }
+    }
 }
 
 function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$env:COMPUTERNAME,[hashtable]$PeerOptions=@{},[string]$LogPath='') {

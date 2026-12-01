@@ -22,18 +22,50 @@ try {
     Assert (($chosen -join ',') -ceq '00000002,board') 'Wrong broadcast recipients'
     Assert ($draft.Visible -and $draft.Text -ceq 'abcd' -and $send.Enabled) 'Broadcast lost draft'
     Assert (-not @(Get-ChildItem (Join-Path $root outbox)).Count) 'Broadcast queued prematurely'
+    Assert ($emojiButton.Glyph -ceq 'Emoji' -and $emojiButton.Text -ceq 'Емодзі' -and $emojiButton.AccessibleName -ceq 'Емодзі') 'Emoji trigger accessibility'
+    Assert ($emojiButton.Parent.Parent -eq $draft.Parent) 'Emoji trigger outside editor'
+    $draftEdge = $draft.PointToScreen([Drawing.Point]::new($draft.Width,0))
+    Assert ($emojiButton.PointToScreen([Drawing.Point]::Empty).X -ge $draftEdge.X) 'Emoji trigger overlaps draft'
     $draft.Select(1,2)
     $emojiButton.PerformClick()
-    $item = $emojiButton.ContextMenuStrip.Items[0]
-    $item.PerformClick()
-    $emojiButton.ContextMenuStrip.Close()
-    Assert ($draft.Text -ceq ('a' + $item.Tag + 'd') -and $draft.SelectionStart -eq 3) 'Selection replacement or caret failed'
-    $item.PerformClick()
-    Assert ($draft.Text -ceq ('a' + $item.Tag + $item.Tag + 'd')) 'Insertion at caret failed'
-    $draft.Text = 'x' * 510
-    $draft.Select(510,0)
-    $item.PerformClick()
-    Assert (-not $send.Enabled -and $counter.Text -like '514 /*') 'Emoji bypassed byte limit'
+    $picker = $emojiButton.Tag
+    $items = $picker.Items
+    function Press-PickerKey([Windows.Forms.Keys]$key) {
+        $message = [Windows.Forms.Message]::Create($picker.Handle,0x100,[IntPtr][int]$key,[IntPtr]::Zero)
+        Assert ($picker.PreProcessMessage([ref]$message)) "Unhandled picker key $key"
+    }
+    Assert ($picker.Visible -and $items[0].Selected -and $items.Count -eq 6) 'Picker did not open on first emoji'
+    Assert (($items.AccessibleName -join ',') -ceq 'Усмішка,Подобається,Готово,Привіт,Серце,Святкування') 'Ukrainian emoji labels'
+    for ($i=0; $i -lt 6; $i++) {
+        $cell = $items[$i].Bounds
+        Assert ($cell.X -eq $items[0].Bounds.X + ($i % 3)*$cell.Width -and
+            $cell.Y -eq $items[0].Bounds.Y + [Math]::Floor($i / 3)*$cell.Height -and
+            $picker.ClientRectangle.Contains($cell)) "Emoji cell $i outside grid"
+    }
+    Press-PickerKey Right
+    Press-PickerKey Down
+    Assert ($items[4].Selected) 'Right/down grid navigation'
+    Press-PickerKey Left
+    Press-PickerKey Up
+    Assert ($items[0].Selected) 'Left/up grid navigation'
+    Press-PickerKey Escape
+    Assert (-not $picker.Visible -and $draft.Focused -and $draft.Text -ceq 'abcd' -and $draft.SelectedText -ceq 'bc') 'Escape lost draft selection'
+    $emojiButton.PerformClick()
+    Press-PickerKey Enter
+    Assert ($draft.Text -ceq ('a' + $items[0].Tag + 'd') -and $draft.SelectionStart -eq 3 -and $draft.Focused) 'Selection replacement or caret failed'
+    $emojiButton.PerformClick()
+    $items[0].PerformClick()
+    Assert ($draft.Text -ceq ('a' + $items[0].Tag + $items[0].Tag + 'd')) 'Insertion at caret failed'
+    $draft.Text = 'x' * 508
+    $draft.Select(508,0)
+    $emojiButton.PerformClick()
+    Press-PickerKey Space
+    Assert ($send.Enabled -and $counter.Text -like '512 /*') 'Valid 512-byte draft rejected'
+    $emojiButton.PerformClick()
+    Press-PickerKey Right
+    Press-PickerKey Down
+    Press-PickerKey Enter
+    Assert (-not $send.Enabled -and $counter.Text -like '518 /*') 'Heart plus variation selector counted incorrectly'
     $draft.Text = 'test'
     $snapshot.candidates = @(@{id=$peer.id;fingerprint='C3'*32})
     $send.PerformClick()

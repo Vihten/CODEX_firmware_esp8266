@@ -262,6 +262,41 @@ public sealed class OfficeChatGlyphButton : Button {
     }
 }
 
+public sealed class OfficeChatDraft : TextBox {
+    public Color HintColor { get; set; }
+    public const string Hint = "Повідомлення…";
+    private int wheelDelta;
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
+    public int VisualLines {
+        get { return IsHandleCreated ? Math.Max(1, SendMessage(Handle,0xBA,IntPtr.Zero,IntPtr.Zero).ToInt32()) : 1; }
+    }
+    public int LinePixels {
+        get { return TextRenderer.MeasureText("Mg", Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Height; }
+    }
+    protected override void OnTextChanged(EventArgs e) {
+        base.OnTextChanged(e);
+        Invalidate();
+    }
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x20A && VisualLines > 5) { // Wheel without a visible scroll bar
+            wheelDelta += (short)(m.WParam.ToInt64() >> 16);
+            int ticks = wheelDelta / 120;
+            wheelDelta %= 120;
+            int lines = SystemInformation.MouseWheelScrollLines;
+            if (ticks != 0) SendMessage(Handle,0xB6,IntPtr.Zero,(IntPtr)(-ticks * (lines < 0 ? 5 : lines)));
+            m.Result = IntPtr.Zero; return;
+        }
+        base.WndProc(ref m);
+        if ((m.Msg == 0xF || m.Msg == 0x318 || m.Msg == 0x317) && TextLength == 0) {
+            using (var g = m.WParam != IntPtr.Zero ? Graphics.FromHdc(m.WParam) : CreateGraphics()) {
+                TextRenderer.DrawText(g,Hint,Font,ClientRectangle,HintColor,
+                    TextFormatFlags.Top | TextFormatFlags.Left | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            }
+        }
+    }
+}
+
 public sealed class OfficeChatEmojiPicker : ToolStripDropDown {
     const int Columns = 3;
     readonly TextBox draft;
@@ -377,6 +412,7 @@ public sealed class OfficeChatButton : Button {
     }
 }
 public sealed class OfficeChatRecipient : CheckBox {
+    public bool Capsule { get; set; }
     public Color AccentColor { get; set; }
     public Color MutedColor { get; set; }
     public Color DisabledFill { get; set; }
@@ -395,7 +431,7 @@ public sealed class OfficeChatRecipient : CheckBox {
         int stroke = OfficeChatPaint.Pixels(Focused ? 3 : Checked ? 2 : 1, scale);
         var bounds = OfficeChatPaint.Bounds(ClientSize, OfficeChatPaint.Pixels(1,scale), stroke);
         if (bounds.Width <= 0 || bounds.Height <= 0) { base.OnPaint(e); return; }
-        float d = Math.Min(20*scale, Math.Min(bounds.Width, bounds.Height));
+        float d = Math.Min(Capsule ? bounds.Height : 20*scale, Math.Min(bounds.Width, bounds.Height));
         using (var outline = new GraphicsPath()) {
             outline.AddArc(bounds.Left,bounds.Top,d,d,180,90);
             outline.AddArc(bounds.Right-d,bounds.Top,d,d,270,90);
@@ -682,9 +718,11 @@ function Update-Send {
     $body = $draft.Text.Replace([Environment]::NewLine,"`n")
     $bytes = [Text.Encoding]::UTF8.GetByteCount($body)
     $counter.Text = "$bytes / 512 Б"
+    $counter.Visible = $composerExpanded -and $bytes -ge 460
     $valid = $bytes -le 512 -and $body -notmatch '[\x00-\x09\x0b-\x1f\x7f]'
     $write.Enabled = $selected.Count -gt 0
     $writeAll.Enabled = @($buttons.Values | Where-Object Enabled).Count -gt 0
+    $writePeers.Enabled = @($buttons.Values | Where-Object { $_.Enabled -and $_ -ne $board }).Count -gt 0
     $send.Enabled = $selected.Count -gt 0 -and $valid -and -not [string]::IsNullOrWhiteSpace($body)
 }
 
@@ -1126,19 +1164,44 @@ function Update-DeliveryView {
             }
         }
     } catch { }
-    $lines = foreach ($id in $lastDelivery.ids) {
-        $description = if ($lastDelivery.states.ContainsKey($id)) { $labels[$lastDelivery.states[$id]] }
-            elseif ($lastDelivery.recovering) { 'доставку не підтверджено' } else { 'очікує' }
-        "$($lastDelivery.names[$id]) — $description"
-    }
-    $content = $lines -join [Environment]::NewLine
-    if ($deliveryText.Text -cne $content) { $deliveryText.Text = $content }
+    $marks = @{pending='◷';delivered='✓';failed='×';uncertain='?'}
+    $changed = $false
+    $deliveryResults.SuspendLayout()
+    try {
+        foreach ($item in @($deliveryResults.Controls)) {
+            if ($lastDelivery.ids -cnotcontains $item.Name) { $item.Dispose(); $changed = $true }
+        }
+        foreach ($id in $lastDelivery.ids) {
+            $state = $lastDelivery.states[$id]
+            if (-not $state) { $state = if ($lastDelivery.recovering) { 'uncertain' } else { 'pending' } }
+            $item = $deliveryResults.Controls[$id]
+            if (-not $item) {
+                $item = [Windows.Forms.Label]::new()
+                $item.Name = $id
+                $item.AutoSize = $true
+                $item.UseMnemonic = $false
+                $item.Font = Get-ChatFont Body
+                $item.Margin = [Windows.Forms.Padding]::new(0,3,18,3)
+                $deliveryResults.Controls.Add($item)
+            }
+            $name = "$($lastDelivery.names[$id]) — $($labels[$state])"
+            if ($item.AccessibleName -ceq $name) { continue }
+            $item.AccessibleName = $name
+            $item.Text = "$($marks[$state])  $name"
+            $item.ForeColor = if ([Windows.Forms.SystemInformation]::HighContrast) { $chatColors.Ink }
+                elseif ($state -eq 'delivered') { $chatColors.Accent }
+                elseif ($state -eq 'failed') { [Drawing.ColorTranslator]::FromHtml('#A23330') }
+                else { $chatColors.Muted }
+            $changed = $true
+        }
+    } finally { $deliveryResults.ResumeLayout($changed) }
+    if ($changed -and $composerExpanded) { Update-ComposerSize }
 }
 
 function Show-DeliveryResults {
     if (-not $lastDelivery) { return }
     Set-ComposerMode $true
-    [void]$deliveryText.Focus()
+    [void]$deliveryLink.Focus()
 }
 
 function Submit-Draft {
@@ -1164,7 +1227,7 @@ function Submit-Draft {
         Set-DeliveryView $id $ids $false
         Set-ComposerMode $true
         $draft.Clear()
-        $status.Text = "У черзі на надсилання ($($ids.Count))."
+        $status.Text = ''
     } catch {
         $status.Text = 'Запис не вдався. Спробуйте ще раз.'
     } finally {
@@ -1223,28 +1286,45 @@ function Place-ChatWindow($window,$area) {
     $window.Location = New-Object Drawing.Point($x,$y)
 }
 
+function Update-ComposerSize([switch]$PlaceWindow) {
+    if ($script:resizingComposer -or -not $form.CaptionStrip) { return }
+    $script:resizingComposer = $true
+    try {
+        $scale = $form.CurrentAutoScaleDimensions.Width / 96.0
+        $height = 0
+        if ($composerExpanded) {
+            $lines = [Math]::Min(5,$draft.VisualLines)
+            $height = $draft.Parent.Padding.Vertical + $draft.Parent.Margin.Vertical +
+                $draft.Parent.Controls['FieldIndicator'].Height + [Math]::Max($emojiButton.Height,$lines * $draft.LinePixels + 2)
+        }
+        $main.RowStyles[2].Height = $height
+        $main.RowStyles[4].Height = if ($composerExpanded -and $lastDelivery) {
+            $width = [Math]::Max(1,$main.ClientSize.Width - $deliveryResults.Margin.Horizontal)
+            $deliveryResults.GetPreferredSize([Drawing.Size]::new($width,0)).Height + $deliveryResults.Margin.Vertical
+        } else { 0 }
+        $size = [Drawing.Size]::new([int](768 * $scale),[int](268 * $scale) + $form.CaptionStrip.Height + $height + $main.RowStyles[4].Height)
+        if ($form.ClientSize -eq $size -and -not $PlaceWindow) { return }
+        $form.ClientSize = $size
+        $area = if ($form.Visible) { [Windows.Forms.Screen]::FromControl($form).WorkingArea }
+                else { [Windows.Forms.Screen]::FromPoint([Windows.Forms.Cursor]::Position).WorkingArea }
+        Place-ChatWindow $form $area
+    } finally { $script:resizingComposer = $false }
+}
+
 function Set-ComposerMode([bool]$expanded) {
     $form.SuspendLayout()
     try {
-        $caption.Visible = $expanded
+        $script:composerExpanded = $expanded
         $draft.Parent.Visible = $expanded
         $draft.Visible = $expanded
         if (-not $expanded -and $emojiButton.Tag.Visible) { $emojiButton.Tag.Close() }
         $emojiButton.Visible = $expanded
         $send.Visible = $expanded
         $write.Visible = -not $expanded
-        $scale = $form.CurrentAutoScaleDimensions.Width / 96.0
-        $main.RowStyles[3].Height = if ($expanded) { 40 * $scale } else { 0 }
-        $area = if ($form.Visible) { [Windows.Forms.Screen]::FromControl($form).WorkingArea }
-                else { [Windows.Forms.Screen]::FromPoint([Windows.Forms.Cursor]::Position).WorkingArea }
-        $height = if ($expanded) { 508 } else { 336 }
-        $showResults = $expanded -and $null -ne $lastDelivery
-        $deliveryText.Visible = $showResults
-        $main.RowStyles[6].Height = if ($showResults) { 74 * $scale } else { 0 }
-        if ($showResults) { $height += 74 }
-        $form.ClientSize = [Drawing.Size]::new([int](768 * $scale),[int]($height * $scale) + $form.CaptionStrip.Height)
+        $deliveryResults.Visible = $expanded -and $null -ne $lastDelivery
+        Update-Send
     } finally { $form.ResumeLayout($true) }
-    Place-ChatWindow $form $area
+    Update-ComposerSize -PlaceWindow
     if ($expanded) { [void]$draft.Focus() }
 }
 
@@ -1271,12 +1351,11 @@ function New-ChatWindow {
     $form.FormBorderStyle = 'FixedSingle'
     $form.MaximizeBox = $false
     $form.StartPosition = 'Manual'
-    $form.Padding = [Windows.Forms.Padding]::new(18,14,18,14)
+    $form.Padding = [Windows.Forms.Padding]::new(12,4,12,10)
     $script:main = New-ChatGrid
     $form.Controls.Add($main)
-    foreach ($height in 54,44,156,40,-1,52,0) {
-        if ($height -eq -1) { [void]$main.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent',100))) }
-        else { [void]$main.RowStyles.Add((New-Object Windows.Forms.RowStyle('Absolute',$height))) }
+    foreach ($height in 40,156,0,52,0) {
+        [void]$main.RowStyles.Add((New-Object Windows.Forms.RowStyle('Absolute',$height)))
     }
     $script:board = New-Object OfficeChatRecipient
     $board.Tag = 'board'
@@ -1293,20 +1372,9 @@ function New-ChatWindow {
     }
     & $styleRecipient $board
     $board.Add_CheckedChanged({ Update-Send })
-    $board.Dock = 'None'
-    $board.Anchor = 'None'
-    $board.Size = New-Object Drawing.Size(176,38)
-    $board.TextAlign = 'MiddleCenter'
-    $header = New-ChatGrid
-    $header.ColumnCount = 3
-    foreach ($width in 35,30,35) {
-        [void]$header.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent',$width))
-    }
-    $title = New-ChatLabel $form.Text
-    $title.Font = Get-ChatFont Title
-    $header.Controls.Add($title,0,0)
-    $header.Controls.Add($board,1,0)
-    $main.Controls.Add($header,0,0)
+    $board.Capsule = $true
+    $board.Anchor = 'Left,Right'
+    $board.Height = 38
     $script:presence = New-ChatLabel ''
     $presence.Font = Get-ChatFont Heading
     $presenceRow = New-ChatGrid
@@ -1344,11 +1412,11 @@ function New-ChatWindow {
         $link.ActiveLinkColor = $chatColors.Ink
         $link.VisitedLinkColor = $chatColors.Accent
     }
-    $main.Controls.Add($presenceRow,0,1)
+    $main.Controls.Add($presenceRow,0,0)
     $script:grid = New-ChatGrid
     $grid.BackColor = $chatColors.Surface
     $grid.Padding = [Windows.Forms.Padding]::new(8)
-    $main.Controls.Add($grid,0,2)
+    $main.Controls.Add($grid,0,1)
     foreach ($width in 20,20,0,20,20,0,20) {
         if ($width) { [void]$grid.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent',$width))) }
         else { [void]$grid.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Absolute',20))) }
@@ -1357,16 +1425,29 @@ function New-ChatWindow {
     $script:writeAll = New-Object OfficeChatButton
     $writeAll.Text = 'Усім і на табло'
     Set-ChatButtonStyle $writeAll
-    $writeAll.Anchor = 'Left'
+    $writeAll.Anchor = 'Left,Right'
     $writeAll.Size = [Drawing.Size]::new(156,38)
-    $writeAll.Add_Click({
+    $script:writePeers = New-Object OfficeChatButton
+    $writePeers.Text = 'Усім'
+    $writePeers.AccessibleDescription = 'Усім агентам без табло'
+    Set-ChatButtonStyle $writePeers
+    $writePeers.Anchor = 'Right'
+    $writePeers.Size = [Drawing.Size]::new(78,38)
+    $chooseGroup = {
+        param($source,$eventArgs)
         Update-Seats
-        if (-not $writeAll.Enabled) { return }
-        foreach ($button in $buttons.Values) { $button.Checked = $button.Enabled }
+        if (-not $source.Enabled) { return }
+        foreach ($button in $buttons.Values) {
+            $button.Checked = $button.Enabled -and ($button -ne $board -or $source -eq $writeAll)
+        }
         if ($write.Visible) { Set-ComposerMode $true } else { [void]$draft.Focus() }
-    })
-    $grid.Controls.Add($writeAll,0,0)
-    $grid.SetColumnSpan($writeAll,2)
+    }
+    $writeAll.Add_Click($chooseGroup)
+    $writePeers.Add_Click($chooseGroup)
+    $board.Anchor = 'None'
+    $board.Width = 120
+    $grid.Controls.Add($board,0,0)
+    $grid.SetColumnSpan($board,2)
     $script:seatFingerprints = @{}
     $script:buttons = @{board=$board}
     foreach ($seat in $seats) {
@@ -1379,29 +1460,23 @@ function New-ChatWindow {
         $grid.Controls.Add($button,$seat.X,$seat.Y)
         if ($seat.Name -eq 'Олег') { $grid.SetRowSpan($button,2) }
     }
-    $script:caption = New-ChatGrid
-    [void]$caption.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent',100)))
-    [void]$caption.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Absolute',112)))
-    $draftLabel = New-ChatLabel 'Повідомлення'
-    $draftLabel.Font = $presence.Font
-    $caption.Controls.Add($draftLabel,0,0)
     $script:counter = New-ChatLabel ''
     $counter.TextAlign = 'MiddleRight'
     $counter.ForeColor = $chatColors.Muted
     $counter.Font = Get-ChatFont Caption
-    $caption.Controls.Add($counter,1,0)
-    $main.Controls.Add($caption,0,3)
-    $script:draft = New-Object Windows.Forms.TextBox
+    $script:draft = New-Object OfficeChatDraft
+    $draft.HintColor = $chatColors.Muted
     $draft.Multiline = $true
     $draft.Font = Get-ChatFont Body
     $draft.BorderStyle = 'None'
     $draft.BackColor = $chatColors.Surface
     $draft.ForeColor = $chatColors.Ink
     $draft.AcceptsReturn = $true
-    $draft.ScrollBars = 'Vertical'
+    $draft.ScrollBars = 'None'
+    $draft.WordWrap = $true
     $draft.Dock = 'Fill'
     $draft.AccessibleName = 'Повідомлення'
-    $draft.Add_TextChanged({ Update-Send })
+    $draft.Add_TextChanged({ Update-Send; if ($composerExpanded) { Update-ComposerSize } })
     $draft.Add_KeyDown({
         param($src,$e)
         if ($e.Control -and $e.KeyCode -eq 'Enter') {
@@ -1411,7 +1486,7 @@ function New-ChatWindow {
     })
     $editor = [Windows.Forms.Panel]::new()
     $editor.Dock = 'Fill'
-    $editor.Padding = [Windows.Forms.Padding]::new(12,10,12,8)
+    $editor.Padding = [Windows.Forms.Padding]::new(12,6,8,4)
     $editor.BackColor = $chatColors.Surface
     $editor.Controls.Add($draft)
     $emojiRail = [Windows.Forms.Panel]::new()
@@ -1422,7 +1497,7 @@ function New-ChatWindow {
     $script:emojiButton = [OfficeChatGlyphButton]::new()
     Set-ChatIconButton $emojiButton 'Emoji' 'Емодзі'
     $emojiButton.Dock = 'Top'
-    $emojiButton.Height = 36
+    $emojiButton.Height = 28
     $emojiRail.Controls.Add($emojiButton)
     $emojiPicker = [OfficeChatEmojiPicker]::new($draft)
     if (-not [Windows.Forms.SystemInformation]::HighContrast) {
@@ -1453,16 +1528,33 @@ function New-ChatWindow {
         $line.Height = [int]($form.CurrentAutoScaleDimensions.Width / 96)
     })
     $fieldLine.Name = 'FieldIndicator'
-    $main.Controls.Add($editor,0,4)
+    $main.Controls.Add($editor,0,2)
+    $draft.Add_SizeChanged({
+        if ($composerExpanded -and $draft.IsHandleCreated -and $draft.Width -ne $script:lastDraftWidth) {
+            $script:lastDraftWidth = $draft.Width
+            # The native edit recalculates its wrapped lines after the size notification.
+            [void]$draft.BeginInvoke([Action]{ if ($composerExpanded -and -not $draft.IsDisposed) { Update-ComposerSize } })
+        }
+    })
     $footer = New-ChatGrid
     [void]$footer.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent',100)))
+    [void]$footer.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Absolute',84)))
+    [void]$footer.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Absolute',144)))
     [void]$footer.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent',100)))
     [void]$footer.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Absolute',140)))
-    $main.Controls.Add($footer,0,5)
+    $footer.Controls.Add($writePeers,0,0)
+    $footer.Controls.Add($writeAll,1,0)
+    $main.Controls.Add($footer,0,3)
     $script:status = New-ChatLabel ''
     $status.ForeColor = $chatColors.Muted
     $status.Font = Get-ChatFont Caption
-    $footer.Controls.Add($status,0,0)
+    $statusPanel = [Windows.Forms.Panel]::new()
+    $statusPanel.Dock = 'Fill'
+    $statusPanel.Controls.Add($status)
+    $counter.Dock = 'Right'
+    $counter.Width = 92
+    $statusPanel.Controls.Add($counter)
+    $footer.Controls.Add($statusPanel,2,0)
     $script:send = New-Object OfficeChatButton
     $send.Text = 'Надіслати'
     Set-ChatButtonStyle $send -Primary
@@ -1479,21 +1571,17 @@ function New-ChatWindow {
     $write.Dock = 'Fill'
     $write.Add_Click({ Set-ComposerMode $true })
     $actions.Controls.Add($write)
-    $script:deliveryText = New-Object Windows.Forms.TextBox
-    $deliveryText.Font = Get-ChatFont Body
-    $deliveryText.AccessibleName = 'Результати за отримувачами'
-    $deliveryText.Multiline = $true
-    $deliveryText.ReadOnly = $true
-    $deliveryText.BackColor = $chatColors.Soft
-    $deliveryText.ForeColor = $chatColors.Ink
-    $deliveryText.BorderStyle = 'FixedSingle'
-    $deliveryText.ScrollBars = 'Vertical'
-    $deliveryText.Dock = 'Fill'
-    $main.Controls.Add($deliveryText,0,6)
+    $script:deliveryResults = [Windows.Forms.FlowLayoutPanel]::new()
+    $deliveryResults.AccessibleName = 'Результати надсилання'
+    $deliveryResults.AccessibleRole = 'Grouping'
+    $deliveryResults.Dock = 'Fill'
+    $deliveryResults.Margin = [Windows.Forms.Padding]::new(6,1,6,1)
+    $main.Controls.Add($deliveryResults,0,4)
     $form.Add_FormClosing({ param($src,$e)
         if ($e.CloseReason -eq 'UserClosing') { $e.Cancel = $true; $src.Hide() }
     })
-    Add-ChatWindowCaption $form -TitleInContent
+    Add-ChatWindowCaption $form
+    $form.CaptionStrip.Font = Get-ChatFont Heading
     Set-ComposerMode $false
     Update-Seats
 }
@@ -1560,8 +1648,7 @@ function Show-Incoming($message) {
     $lineHeight = $toast.Font.Height
     $pad = [Math]::Max(8,[int]($lineHeight / 2))
     $actionSize = [Math]::Max(28,$lineHeight + 8)
-    $avatarSize = $actionSize + $pad
-    $left = $pad * 2 + $avatarSize
+    $left = $pad
     $fullText = [regex]::Replace([string]$message.text,'\r\n|\r|\n',[Environment]::NewLine)
     $textWidth = [Windows.Forms.TextRenderer]::MeasureText($fullText,$toast.Font,[Drawing.Size]::Empty,'NoPrefix').Width
     $senderWidth = [Windows.Forms.TextRenderer]::MeasureText($senderName,(Get-ChatFont Heading)).Width
@@ -1582,19 +1669,6 @@ function Show-Incoming($message) {
             $notification.Close()
         }
     }
-    $avatar = [OfficeChatButton]::new()
-    $avatar.Name = 'SenderAvatar'
-    $avatar.AccessibleName = "$senderName — Відкрити в журналі"
-    $words = @($senderName -split ' ' | Where-Object { $_ } | Select-Object -First 2)
-    $avatar.Text = ($words | ForEach-Object { [Globalization.StringInfo]::GetNextTextElement($_) }) -join ''
-    Set-ChatButtonStyle $avatar
-    $avatar.BackColor = $chatColors.Soft
-    $avatar.FlatAppearance.BorderColor = $chatColors.Soft
-    $avatar.ForeColor = $chatColors.Ink
-    $avatar.Cursor = 'Hand'
-    $avatar.SetBounds($pad,$pad,$avatarSize,$avatarSize)
-    $avatar.Add_Click($openMessage)
-    $toast.Controls.Add($avatar)
     $body = New-Object Windows.Forms.TextBox
     $body.Name = 'MessageBody'
     $body.AccessibleName = 'Текст повідомлення'
@@ -1665,7 +1739,7 @@ function Show-Incoming($message) {
         $toast.Controls.Add($link)
         $bottom = $link.Bottom
     }
-    $toast.Height = $pad + [Math]::Max($bottom,$avatar.Bottom)
+    $toast.Height = $pad + $bottom
     Place-ChatWindow $toast $area
     $toast.Show()
     Place-ChatWindow $toast $area
@@ -1706,13 +1780,18 @@ function Receive-Incoming {
 
 function Add-HistoryMessage($message,[datetime]$received,[bool]$prepend) {
     if (-not $message.sender_name -or $message.text -isnot [string] -or $historyList.Items.ContainsKey($message.id)) { return }
-    $row = [Windows.Forms.ListViewItem]::new($received.ToString('dd.MM.yyyy HH:mm'))
+    $row = [Windows.Forms.ListViewItem]::new([string]$message.sender_name)
     $row.Name = $message.id
     $row.Tag = $message.text
-    [void]$row.SubItems.Add([string]$message.sender_name)
-    [void]$row.SubItems.Add(($message.text -replace '\s+',' '))
+    [void]$row.SubItems.Add($received.ToString('dd.MM.yyyy HH:mm'))
+    [void]$row.SubItems.Add(($message.text -replace '\s+',' ').Trim())
     if ($prepend) { [void]$historyList.Items.Insert(0,$row) } else { [void]$historyList.Items.Add($row) }
-    if ($historyList.Items.Count -eq 1) { $row.Selected = $true }
+    if ($historyList.Items.Count -eq 1) {
+        $historyList.Parent.Visible = $true
+        $historyList.Parent.Parent.Controls['EmptyJournal'].Visible = $false
+        $row.Selected = $true
+        $row.Focused = $true
+    }
 }
 
 function New-JournalMenuItem {
@@ -1730,39 +1809,45 @@ function Show-History {
     $script:historyWindow = [OfficeChatWindow]::new()
     $historyWindow.Text = 'Журнал повідомлень'
     $historyWindow.Font = Get-ChatFont Body
-    $historyWindow.ClientSize = [Drawing.Size]::new(600,420)
-    $historyWindow.MinimumSize = [Drawing.Size]::new(410,300)
-    $historyWindow.Padding = 16
+    $historyWindow.AutoScaleMode = 'Dpi'
+    $historyWindow.ClientSize = [Drawing.Size]::new(828,464)
+    $historyWindow.MinimumSize = [Drawing.Size]::new(560,320)
     $historyWindow.BackColor = $chatColors.Canvas
     $historyWindow.ForeColor = $chatColors.Ink
 
-    $layout = [Windows.Forms.TableLayoutPanel]::new()
-    $layout.Dock = 'Fill'
-    $layout.ColumnCount = 1
-    $layout.RowCount = 3
-    [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'))
-    [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent',55))
-    [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent',45))
-    $historyWindow.Controls.Add($layout)
+    $page = [Windows.Forms.Panel]::new()
+    $page.Padding = [Windows.Forms.Padding]::new(20,0,20,20)
+    $page.Dock = 'Fill'
+    $historyWindow.Controls.Add($page)
+    $content = [Windows.Forms.Panel]::new()
+    $content.Dock = 'Fill'
+    $content.BackColor = $chatColors.Surface
+    $page.Controls.Add($content)
     $title = New-ChatLabel 'Отримані повідомлення'
-    $title.AutoSize = $true
     $title.Font = Get-ChatFont Title
-    $title.Margin = [Windows.Forms.Padding]::new(0,0,0,12)
-    $layout.Controls.Add($title,0,0)
+    $title.Dock = 'Top'
+    $title.Height = $title.Font.Height + 30
+    $page.Controls.Add($title)
+
+    $empty = New-ChatLabel 'Отриманих повідомлень ще немає.'
+    $empty.Name = 'EmptyJournal'
+    $empty.ForeColor = $chatColors.Muted
+    $empty.TextAlign = 'MiddleCenter'
+    $content.Controls.Add($empty)
+    $panes = [Windows.Forms.TableLayoutPanel]::new()
+    $panes.Dock = 'Fill'
+    $panes.BackColor = $chatColors.Canvas
+    $panes.ColumnCount = 2
+    [void]$panes.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent',42))
+    [void]$panes.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent',58))
+    $content.Controls.Add($panes)
+    $panes.Visible = $false
+
     $script:historyList = [Windows.Forms.ListView]::new()
     $historyList.AccessibleName = 'Отримані повідомлення'
     $historyList.View = 'Details'
-    $historyList.OwnerDraw = -not [Windows.Forms.SystemInformation]::HighContrast
-    $historyList.Add_DrawColumnHeader({ param($list,$e)
-        $brush = [Drawing.SolidBrush]::new($chatColors.Soft)
-        try { $e.Graphics.FillRectangle($brush,$e.Bounds) } finally { $brush.Dispose() }
-        $bounds = $e.Bounds
-        $bounds.Inflate(-5,0)
-        [Windows.Forms.TextRenderer]::DrawText($e.Graphics,$e.Header.Text,(Get-ChatFont Caption),$bounds,$chatColors.Ink,
-            [Windows.Forms.TextFormatFlags]'VerticalCenter,SingleLine,EndEllipsis,NoPrefix')
-    })
-    $historyList.Add_DrawItem({ param($list,$e) $e.DrawDefault = $true })
-    $historyList.Add_DrawSubItem({ param($list,$e) $e.DrawDefault = $true })
+    $historyList.HeaderStyle = 'None'
+    $historyList.OwnerDraw = $true
     $historyList.FullRowSelect = $true
     $historyList.MultiSelect = $false
     $historyList.HideSelection = $false
@@ -1770,53 +1855,106 @@ function Show-History {
     $historyList.BackColor = $chatColors.Surface
     $historyList.ForeColor = $chatColors.Ink
     $historyList.BorderStyle = 'None'
-    $historyList.Margin = 0
+    $historyList.Margin = [Windows.Forms.Padding]::new(0,0,2,0)
     $historyList.TabIndex = 0
-    [void]$historyList.Columns.Add('Отримано',140)
-    [void]$historyList.Columns.Add('Від кого',100)
-    [void]$historyList.Columns.Add('Повідомлення',260)
+    # The native details view derives its row height from the small image list.
+    $rowHeight = [Windows.Forms.ImageList]::new()
+    $rowHeight.ImageSize = [Drawing.Size]::new(1,($historyList.Font.Height * 2 + 26))
+    $historyList.SmallImageList = $rowHeight
+    $historyList.Add_Disposed({ $rowHeight.Dispose() }.GetNewClosure())
+    [void]$historyList.Columns.Add('Повідомлення')
     $historyList.Add_Resize({ param($list,$e)
-        if ($list.Columns.Count -eq 3) {
-            $list.Columns[2].Width = [Math]::Max(72,$list.ClientSize.Width - $list.Columns[0].Width - $list.Columns[1].Width)
-        }
+        $list.Columns[0].Width = [Math]::Max(1,$list.ClientSize.Width)
     })
-    $layout.Controls.Add($historyList,0,1)
-    $preview = [Windows.Forms.Panel]::new()
-    $preview.Dock = 'Fill'
-    $preview.BackColor = $chatColors.Soft
-    $preview.Padding = [Windows.Forms.Padding]::new(16,12,16,12)
-    $preview.Margin = [Windows.Forms.Padding]::new(0,12,0,0)
-    $preview.TabIndex = 1
-    $layout.Controls.Add($preview,0,2)
-    $detailTitle = New-ChatLabel 'Текст повідомлення'
-    $detailTitle.Font = Get-ChatFont Label
-    $detailTitle.ForeColor = $chatColors.Muted
+    $historyList.Add_DrawSubItem({ param($list,$e)
+        if ($e.ColumnIndex -ne 0) { return }
+        $r = $e.Bounds
+        $selected = $e.Item.Selected
+        $bg = if ($selected) { $chatColors.Soft } else { $chatColors.Surface }
+        $ink = $chatColors.Ink
+        $muted = $chatColors.Muted
+        if ($selected -and [Windows.Forms.SystemInformation]::HighContrast) {
+            $bg = [Drawing.SystemColors]::Highlight
+            $ink = $muted = [Drawing.SystemColors]::HighlightText
+        }
+        $brush = [Drawing.SolidBrush]::new($bg)
+        try {
+            $e.Graphics.FillRectangle($brush,$r)
+            if ($selected) {
+                $brush.Color = $chatColors.Accent
+                $e.Graphics.FillRectangle($brush,$r.Left,$r.Top,3,$r.Height)
+            }
+        } finally { $brush.Dispose() }
+        $pad = [int]($list.Font.Height * 0.7)
+        $x = $r.Left + $pad
+        $width = [Math]::Max(1,$r.Width - 2*$pad)
+        $h = [int]($r.Height / 2)
+        $flags = [Windows.Forms.TextFormatFlags]'VerticalCenter,SingleLine,EndEllipsis,NoPrefix'
+        $time = $e.Item.SubItems[1].Text.Substring(11)
+        $font = Get-ChatFont Caption
+        $tw = [Windows.Forms.TextRenderer]::MeasureText($time,$font).Width
+        $nameRect = [Drawing.Rectangle]::new($x,($r.Top+3),([Math]::Max(1,$width-$tw-6)),$h)
+        $timeRect = [Drawing.Rectangle]::new(($x+$width-$tw),($r.Top+3),$tw,$h)
+        $snippetRect = [Drawing.Rectangle]::new($x,($r.Top+$h-3),$width,$h)
+        [Windows.Forms.TextRenderer]::DrawText($e.Graphics,$e.Item.Text,(Get-ChatFont Label),$nameRect,$ink,$flags)
+        [Windows.Forms.TextRenderer]::DrawText($e.Graphics,$time,$font,$timeRect,$muted,$flags)
+        [Windows.Forms.TextRenderer]::DrawText($e.Graphics,$e.Item.SubItems[2].Text,$font,$snippetRect,$muted,$flags)
+        if ($list.Focused -and $e.Item.Focused) { $e.DrawFocusRectangle($r) }
+    })
+    $panes.Controls.Add($historyList,0,0)
+
+    $reader = [Windows.Forms.Panel]::new()
+    $reader.Dock = 'Fill'
+    $reader.Margin = 0
+    $reader.Padding = 20
+    $reader.BackColor = $chatColors.Surface
+    $panes.Controls.Add($reader,1,0)
     $script:historyBody = [Windows.Forms.TextBox]::new()
     $historyBody.AccessibleName = 'Текст повідомлення'
     $historyBody.Multiline = $true
     $historyBody.ReadOnly = $true
     $historyBody.BorderStyle = 'None'
-    $historyBody.BackColor = $preview.BackColor
+    $historyBody.BackColor = $reader.BackColor
     $historyBody.ForeColor = $chatColors.Ink
     $historyBody.HideSelection = $false
-    $historyBody.ScrollBars = 'Vertical'
     $historyBody.Dock = 'Fill'
-    $historyBody.Text = 'Отриманих повідомлень ще немає.'
-    $preview.Controls.Add($historyBody)
-    $detailHeader = [Windows.Forms.Panel]::new()
-    $detailHeader.Dock = 'Top'
-    $detailHeader.Height = 40
-    $detailHeader.Padding = [Windows.Forms.Padding]::new(0,0,0,4)
-    $preview.Controls.Add($detailHeader)
+    $reader.Controls.Add($historyBody)
+    $fitBody = { param($body,$e)
+        if (-not $body.IsHandleCreated -or $body.Height -le 0) { return }
+        $lines = 1 + $body.GetLineFromCharIndex($body.TextLength)
+        $scroll = if ($lines * $body.Font.Height -gt $body.ClientSize.Height) { 'Vertical' } else { 'None' }
+        if ($body.ScrollBars -ne $scroll) { $body.ScrollBars = $scroll }
+    }
+    $historyBody.Add_TextChanged($fitBody)
+    $historyBody.Add_SizeChanged($fitBody)
+    $stamp = New-ChatLabel ''
+    $stamp.Name = 'Received'
+    $stamp.Dock = 'Top'
+    $stamp.Height = (Get-ChatFont Caption).Height + 24
+    $stamp.TextAlign = 'TopLeft'
+    $stamp.Font = Get-ChatFont Caption
+    $stamp.ForeColor = $chatColors.Muted
+    $reader.Controls.Add($stamp)
+    $head = [Windows.Forms.Panel]::new()
+    $head.Dock = 'Top'
+    $head.Height = [Math]::Max(36,(Get-ChatFont Heading).Height + 12)
+    $reader.Controls.Add($head)
+    $senderLabel = New-ChatLabel ''
+    $senderLabel.Name = 'Sender'
+    $senderLabel.Font = Get-ChatFont Heading
+    $senderLabel.AutoEllipsis = $true
+    $head.Controls.Add($senderLabel)
     $script:historyCopy = New-ChatCopyAction $historyBody
     $historyCopy.Enabled = $false
-    $detailHeader.Controls.Add($detailTitle)
-    $detailHeader.Controls.Add($historyCopy)
+    $head.Controls.Add($historyCopy)
     $historyList.Add_SelectedIndexChanged({
         Reset-ChatCopyFeedback $historyCopy
         $historyCopy.Enabled = $historyList.SelectedItems.Count -gt 0
-        if ($historyCopy.Enabled) { $historyBody.Text = $historyList.SelectedItems[0].Tag -replace '\r?\n', [Environment]::NewLine }
-        else { $historyBody.Clear() }
+        $reader = $historyBody.Parent
+        $row = $historyList.SelectedItems | Select-Object -First 1
+        $reader.Controls.Find('Sender',$true)[0].Text = if ($row) { $row.Text } else { '' }
+        $reader.Controls['Received'].Text = if ($row) { $row.SubItems[1].Text } else { '' }
+        $historyBody.Text = if ($row) { $row.Tag -replace '\r\n|\r|\n',[Environment]::NewLine } else { '' }
     })
     $historyWindow.Add_FormClosed({
         $script:historyWindow = $null

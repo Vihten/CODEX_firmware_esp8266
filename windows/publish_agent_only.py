@@ -38,6 +38,10 @@ Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Utility/Microsoft
                 expected = (trust / name).read_bytes().strip()
             else:
                 expected = prior.read(name)
+                if name.endswith(".md") and boot.read(name) != expected:
+                    source = (trust / "source" / name).read_bytes()
+                    if boot.read(name).replace(b"\r\n", b"\n") == source.replace(b"\r\n", b"\n"):
+                        continue
             if boot.read(name) != expected:
                 raise ValueError(f"Unexpected bootstrap content in {name}")
 

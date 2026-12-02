@@ -111,9 +111,17 @@ try {
             Check ($_.Exception.Message -ceq 'Під час копіювання файл скоротився. Спробуйте ще раз.') 'Truncation reason lost'
         }
     } finally { $snapshot.Dispose(); $inputLog.Dispose() }
-    $writer = [IO.File]::Open($source,'Append','Write','Read')
-    try { $id = New-ChatAttachmentDraft $root @($first,$second) '' $source }
-    finally { $writer.Dispose() }
+    $logFolder = [IO.Directory]::CreateDirectory((Join-Path $root 'log-files')).FullName
+    $alias = Join-Path $root 'redirected-logs'
+    $leaf = [IO.Path]::GetFileName($source)
+    [IO.File]::Move($source,(Join-Path $logFolder $leaf))
+    $source = Join-Path $logFolder $leaf
+    [void](New-Item -ItemType Junction -Path $alias -Target $logFolder)
+    try {
+        $writer = [IO.File]::Open($source,'Append','Write','Read')
+        try { $id = New-ChatAttachmentDraft $root @($first,$second) '' (Join-Path $alias $leaf) }
+        finally { $writer.Dispose() }
+    } finally { [IO.Directory]::Delete($alias) }
     $outbox = Join-Path $root "outbox/$id.json"
     $journal = Join-Path $root "deliveries/$id.json"
     $draft = Read-ChatObject $outbox

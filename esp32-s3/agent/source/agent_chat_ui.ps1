@@ -1405,6 +1405,7 @@ function Submit-Draft {
         $reason = $_.Exception.GetBaseException()
         $status.Text = if ($id) { "Повідомлення вже в черзі. $($reason.Message)" }
                        elseif ($reason.Message -in 'Outbox full','Чергу заповнено. Спробуйте пізніше.') { 'Чергу заповнено. Спробуйте пізніше.' }
+                       elseif ($pendingAttachment -and $reason.Message -eq 'Reparse path rejected') { 'Папку черги чату перенаправлено. Перевірте її розташування.' }
                        elseif ($pendingAttachment) {
                            switch ($reason.HResult -band 0xffff) {
                                5 { 'Немає дозволу на запис у чергу вкладень.' }

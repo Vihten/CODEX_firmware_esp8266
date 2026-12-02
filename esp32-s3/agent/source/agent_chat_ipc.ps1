@@ -831,7 +831,9 @@ function New-ChatAttachmentDraft([string]$Root,[string[]]$RecipientIds,[string]$
     $record = Join-Path $outbox "$id.json"
     Assert-AgentPlainPath $staged
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($staged))
-    Assert-AgentPlainPath $SourcePath
+    # This is the file explicitly selected by the local user. Follow Windows
+    # folder redirection and read through one handle, including during rotation.
+    # Only the private staging and outbox paths receive writes.
     try {
         $source = [IO.File]::Open($SourcePath,'Open','Read',[IO.FileShare]'ReadWrite,Delete')
     } catch {

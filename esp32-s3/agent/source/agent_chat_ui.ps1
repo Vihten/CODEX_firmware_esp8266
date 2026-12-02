@@ -1274,6 +1274,7 @@ function Set-DeliveryView($id,$ids,[bool]$recovering) {
 function Update-DeliveryView {
     if (-not $lastDelivery) { return }
     $labels = @{pending='очікує';delivered='доставлено';failed='не доставлено';uncertain='доставку не підтверджено'}
+    $fileErrors = @{}
     try {
         $record = Read-ChatJson (Join-Path $MailboxRoot "deliveries\$($lastDelivery.id).json")
         if ($record.id -ceq $lastDelivery.id -and $record.targets -is [array] -and
@@ -1281,6 +1282,7 @@ function Update-DeliveryView {
             foreach ($target in $record.targets) {
                 if ($target.state -cin @('pending','delivered','failed','uncertain')) {
                     $lastDelivery.states[$target.id] = $target.state
+                    if ($target.file_error) { $fileErrors[$target.id] = $target.file_error }
                 }
             }
         }
@@ -1306,6 +1308,26 @@ function Update-DeliveryView {
                 $deliveryResults.Controls.Add($item)
             }
             $name = "$($lastDelivery.names[$id]) — $($labels[$state])"
+            if ($state -ne 'delivered' -and $fileErrors.ContainsKey($id)) {
+                $why = switch ($fileErrors[$id]) {
+                    'remote-save-io' { 'ПК отримувача не зміг зберегти файл' }
+                    'remote-busy' { 'ПК отримувача зайнятий' }
+                    'remote-inbox-full' { 'вхідну чергу отримувача заповнено' }
+                    'remote-integrity' { 'контрольна сума файлу не збігається' }
+                    'remote-conflict' { 'конфлікт із попередньою передачею' }
+                    'remote-rejected' { 'ПК отримувача відхилив файл' }
+                    'local-source-io' { 'не вдалося прочитати файл із черги' }
+                    'invalid-attachment' { 'некоректне вкладення' }
+                    'invalid-receipt' { 'некоректна відповідь отримувача' }
+                    'peer-offline' { 'ПК отримувача поза мережею' }
+                    'peer-untrusted' { "перевірте прив’язку ПК" }
+                    'tls-rejected' { "не вдалося перевірити з’єднання" }
+                    'connect-failed' { "немає з’єднання з ПК" }
+                    'connection-lost' { "з’єднання перервано" }
+                    default { 'немає відповіді на передачу файлу' }
+                }
+                $name = "$name · $why"
+            }
             if ($item.AccessibleName -ceq $name) { continue }
             $item.AccessibleName = $name
             $item.Text = "$($marks[$state])  $name"
@@ -1354,6 +1376,7 @@ function Submit-Draft {
         $status.Text = 'Перевірте вибір отримувачів.'
         return
     }
+    $id = $null
     try {
         if ($pendingAttachment) {
             $body = $draft.Text.Replace([Environment]::NewLine,"`n")
@@ -1379,8 +1402,17 @@ function Submit-Draft {
             try { Set-ComposerMode $true } finally { $main.ResumeLayout($true) }
         }
     } catch {
-        $status.Text = if ($_.Exception.Message -in 'Outbox full','Чергу заповнено. Спробуйте пізніше.') { 'Чергу заповнено. Спробуйте пізніше.' }
-                       elseif ($pendingAttachment) { 'Не вдалося додати файл до черги. Перевірте доступ до файлу.' }
+        $reason = $_.Exception.GetBaseException()
+        $status.Text = if ($id) { "Повідомлення вже в черзі. $($reason.Message)" }
+                       elseif ($reason.Message -in 'Outbox full','Чергу заповнено. Спробуйте пізніше.') { 'Чергу заповнено. Спробуйте пізніше.' }
+                       elseif ($pendingAttachment) {
+                           switch ($reason.HResult -band 0xffff) {
+                               5 { 'Немає дозволу на запис у чергу вкладень.' }
+                               39 { 'На диску черги вкладень бракує місця.' }
+                               112 { 'На диску черги вкладень бракує місця.' }
+                               default { $reason.Message }
+                           }
+                       }
                        else { 'Запис не вдався. Спробуйте ще раз.' }
     }
 }

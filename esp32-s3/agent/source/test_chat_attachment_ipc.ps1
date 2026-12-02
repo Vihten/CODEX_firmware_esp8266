@@ -95,7 +95,25 @@ try {
     Reject { New-ChatAttachmentDraft $root @($first) '' (Join-Path $root 'large.bin') }
     Check (@([IO.Directory]::EnumerateFiles((Join-Path $root 'outgoing-attachments'))).Count -eq 0 -and
         @([IO.Directory]::EnumerateFiles((Join-Path $root 'outbox'))).Count -eq 0) 'Rejected draft left data behind'
-    $id = New-ChatAttachmentDraft $root @($first,$second) '' $source
+    # Deterministically represent an append after length capture, across two reads.
+    $logBytes = [byte[]]::new(65539)
+    $logBytes[65536] = 171
+    $inputLog = [IO.MemoryStream]::new($logBytes)
+    $snapshot = [IO.MemoryStream]::new()
+    try {
+        Copy-ChatAttachmentPrefix $inputLog $snapshot 65537
+        Check ($snapshot.Length -eq 65537 -and $snapshot.ToArray()[65536] -eq 171 -and
+            $inputLog.Position -eq 65537) 'An append changed the staged extent'
+        try {
+            Copy-ChatAttachmentPrefix $inputLog $snapshot 3
+            throw 'Truncated file accepted'
+        } catch {
+            Check ($_.Exception.Message -ceq 'Під час копіювання файл скоротився. Спробуйте ще раз.') 'Truncation reason lost'
+        }
+    } finally { $snapshot.Dispose(); $inputLog.Dispose() }
+    $writer = [IO.File]::Open($source,'Append','Write','Read')
+    try { $id = New-ChatAttachmentDraft $root @($first,$second) '' $source }
+    finally { $writer.Dispose() }
     $outbox = Join-Path $root "outbox/$id.json"
     $journal = Join-Path $root "deliveries/$id.json"
     $draft = Read-ChatObject $outbox
@@ -113,11 +131,13 @@ try {
     Send-ChatOutbox $root $ctx
     $record = Read-ChatObject $journal
     Check (($record.targets.state -join ',') -ceq 'delivered,pending' -and [IO.File]::Exists($stage)) 'Lost ACK discarded the snapshot'
+    Check ($record.targets[1].file_error -ceq 'no-receipt') 'Missing per-recipient file error'
     $record.targets[1].retry = 0
     Write-ChatObject $journal $record
     $loseAck = $false
     $calls.Clear()
     Send-ChatOutbox $root $ctx
+    Check (-not (Read-ChatObject $journal).targets[1].file_error) 'Successful retry retained a stale file error'
     Check ($calls.Count -eq 1 -and $calls[$second].id -ceq $id -and -not [IO.File]::Exists($stage) -and
         -not [IO.File]::Exists($outbox)) 'Retry or successful queue cleanup failed'
 

@@ -48,11 +48,32 @@ try {
     Assert (-not $draftFileRow.Visible -and $board.Enabled) 'Remove did not restore recipients'
     [IO.File]::WriteAllText($path,'v2')
     Select-DraftAttachment $path
+    $resize = [IO.File]::OpenWrite($path)
+    try { $resize.SetLength(100MB + 1) } finally { $resize.Dispose() }
     Submit-Draft
+    Assert ($pendingAttachment -and $status.Text -ceq 'Оберіть файл розміром до 100 МіБ.') "Wrong size-limit reason ($($status.Text))"
+    [IO.File]::WriteAllText($path,'v2')
+    $locked = [IO.File]::Open($path,'Open','Write','None')
+    try {
+        Submit-Draft
+        Assert ($pendingAttachment -and $status.Text -ceq 'Інша програма блокує читання файлу.') "Wrong sharing violation reason ($($status.Text))"
+        Assert (@(Get-ChildItem -LiteralPath (Join-Path $root outbox) -Filter '*.json').Count -eq 0) 'Locked file queued'
+    } finally { $locked.Dispose() }
+    $writer = [IO.File]::Open($path,'Append','Write','Read')
+    try {
+        $writer.WriteByte(33)
+        $writer.Flush()
+        Submit-Draft
+        $writer.WriteByte(63)
+        $writer.Flush()
+    } finally { $writer.Dispose() }
     $queued = @(Get-ChildItem -LiteralPath (Join-Path $root outbox) -Filter '*.json')
     Assert ($queued.Count -eq 1 -and -not $pendingAttachment) "File-only send failed ($($status.Text))"
     $message = Read-ChatJson $queued[0].FullName
     Assert ($message.attachment.name -ceq [IO.Path]::GetFileName($path) -and $message.text -ceq '') 'Wrong attachment envelope'
+    $staged = Get-ChatAttachmentPath $root $message.id $message.attachment
+    Assert ($message.attachment.size -eq 3 -and [IO.File]::ReadAllText($staged) -ceq 'v2!') 'Live log snapshot changed after send'
+    [IO.File]::Copy($staged,$path,$true)
     $failed = [IO.Directory]::CreateDirectory((Join-Path $root failed))
     [IO.File]::Move($queued[0].FullName,(Join-Path $failed.FullName $queued[0].Name))
     Restore-ChatDraft

@@ -171,18 +171,58 @@ public sealed class PeerWireV1 : IDisposable {
     readonly string downloadsOverride;
     [DllImport("shell32.dll")]
     static extern int SHGetKnownFolderPath(ref Guid folder, uint flags, IntPtr token, out IntPtr path);
-    public static string DownloadsDirectory(string fixture) {
-        if (!String.IsNullOrEmpty(fixture)) {
-            Require(Path.IsPathRooted(fixture) && Path.GetFullPath(fixture).TrimEnd('\\')==fixture.TrimEnd('\\'),"Invalid Downloads override");
-            return fixture.TrimEnd('\\');
-        }
-        Guid downloads = new Guid("374DE290-123F-4565-9164-39C4925E467B");
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string path,uint access,uint share,
+        IntPtr security,uint disposition,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern uint GetFinalPathNameByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+        StringBuilder buffer,uint length,uint flags);
+
+    static string NormalizeDownloads(string path) {
+        if (path!=null && path.StartsWith(@"\\?\UNC\",StringComparison.OrdinalIgnoreCase))
+            path=@"\\"+path.Substring(8);
+        else if (path!=null && path.StartsWith(@"\\?\",StringComparison.Ordinal))
+            path=path.Substring(4);
+        Require(!String.IsNullOrWhiteSpace(path) &&
+            Regex.IsMatch(path,@"\A(?:[A-Za-z]:[\\/]|\\\\[^\\?.][^\\]*\\[^\\]+)"),"Invalid Downloads folder");
+        string full=Path.GetFullPath(path);
+        string volume=Path.GetPathRoot(full);
+        return full.Length<=volume.Length ? volume : full.TrimEnd('\\');
+    }
+    static string ConfiguredDownloads() {
+        Guid downloads=new Guid("374DE290-123F-4565-9164-39C4925E467B");
         IntPtr path;
-        int hr = SHGetKnownFolderPath(ref downloads,0x8000,IntPtr.Zero,out path);
+        // DONT_VERIFY returns the user's configured, possibly redirected destination
+        // even if the directory has not been created or the share is temporarily offline.
+        int hr=SHGetKnownFolderPath(ref downloads,0x4000,IntPtr.Zero,out path);
         try {
-            Marshal.ThrowExceptionForHR(hr);
-            return Marshal.PtrToStringUni(path);
+            if (hr>=0 && path!=IntPtr.Zero) return Marshal.PtrToStringUni(path);
         } finally { Marshal.FreeCoTaskMem(path); }
+        using (var folders=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+            @"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders")) {
+            object configured=folders==null ? null : folders.GetValue(downloads.ToString("B"));
+            if (configured!=null) return (string)configured;
+        }
+        string profile=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        Require(!String.IsNullOrEmpty(profile),"Missing user profile");
+        return Path.Combine(profile,"Downloads");
+    }
+    public static string DownloadsDirectory(string fixture) {
+        string folder=NormalizeDownloads(String.IsNullOrEmpty(fixture) ? ConfiguredDownloads() : fixture);
+        Directory.CreateDirectory(folder);
+        for (var dir=new DirectoryInfo(folder);dir!=null;dir=dir.Parent) {
+            if ((dir.Attributes&FileAttributes.ReparsePoint)==0) continue;
+            // Resolve the locally configured directory once. Subsequent filename and
+            // journal operations use the physical directory, independent of the junction.
+            using (var handle=CreateFile(folder,0,7,IntPtr.Zero,3,0x02000000,IntPtr.Zero)) {
+                if (handle.IsInvalid) throw new IOException("Cannot open Downloads folder");
+                var buffer=new StringBuilder(32768);
+                uint length=GetFinalPathNameByHandle(handle,buffer,(uint)buffer.Capacity,0);
+                if (length==0 || length>=buffer.Capacity) throw new IOException("Cannot resolve Downloads folder");
+                return NormalizeDownloads(buffer.ToString());
+            }
+        }
+        return folder;
     }
     public PeerWireV1(string mailbox, string client, string displayName, X509Certificate2 certificate,
                       IPAddress local, IPAddress target, int discoveryPort, int tcpPort, string[] adapterIds) : this(mailbox,client,displayName,certificate,local,target,discoveryPort,tcpPort,adapterIds,null) { }
@@ -702,16 +742,43 @@ public sealed class PeerWireV1 : IDisposable {
         Require(offer.size>=0 && offer.size<=MaxFileBytes && offer.sha256!=null &&
             Regex.IsMatch(offer.sha256,@"\A[0-9a-f]{64}\z"),"Invalid attachment metadata");
     }
+    sealed class FileFailure : IOException {
+        public readonly string Reason;
+        public FileFailure(string reason) : base(reason) {
+            Reason=reason;
+            Data["ChatFileReason"]=reason;
+        }
+    }
+    static bool RemoteFileReason(string reason) {
+        switch (reason) {
+            case "remote-save-io": case "remote-busy": case "remote-inbox-full":
+            case "remote-integrity": case "remote-conflict": case "remote-rejected": return true;
+            default: return false;
+        }
+    }
     static string CopyFileBytes(Stream input,Stream output,long length,bool verify) {
         var buffer = new byte[65536];
+        bool receiving=input is SslStream, saveFailed=false;
         using (var hash = verify ? SHA256.Create() : null) {
             while (length>0) {
-                int read = input.Read(buffer,0,(int)Math.Min(length,buffer.Length));
-                if (read==0) throw new EndOfStreamException("Truncated attachment");
+                int read;
+                try { read=input.Read(buffer,0,(int)Math.Min(length,buffer.Length)); }
+                catch (IOException) {
+                    throw new FileFailure(receiving ? "connection-lost" : verify ? "remote-save-io" : "local-source-io");
+                }
+                if (read==0) throw new FileFailure(receiving ? "connection-lost" : verify ? "remote-save-io" : "local-source-io");
                 if (hash!=null) hash.TransformBlock(buffer,0,read,buffer,0);
-                output.Write(buffer,0,read);
+                if (!saveFailed) {
+                    try { output.Write(buffer,0,read); }
+                    catch (IOException) {
+                        if (!receiving) throw;
+                        // Drain the bounded upload so the sender can read the rejection.
+                        saveFailed=true;
+                    }
+                }
                 length-=read;
             }
+            if (saveFailed) throw new FileFailure("remote-save-io");
             if (hash==null) return null;
             hash.TransformFinalBlock(buffer,0,0);
             return BitConverter.ToString(hash.Hash).Replace("-","").ToLowerInvariant();
@@ -719,17 +786,42 @@ public sealed class PeerWireV1 : IDisposable {
     }
     bool FileReply(Stream tls,string peer,string uuid,bool allowReady) {
         var ack = ReadFrame(tls);
-        Require(ack.Length==5 && ack[0]==Version && ack[2]==peer && ack[3]==id && ack[4]==uuid &&
-            (ack[1]=="FILE1_ACK" || (allowReady && ack[1]=="FILE1_READY")),"Invalid attachment receipt");
+        if (ack.Length<5 || ack[0]!=Version || ack[2]!=peer || ack[3]!=id || ack[4]!=uuid)
+            throw new FileFailure("invalid-receipt");
+        if (ack.Length==6 && ack[1]=="FILE1_ERROR" && RemoteFileReason(ack[5]))
+            throw new FileFailure(ack[5]);
+        if (ack.Length!=5 || (ack[1]!="FILE1_ACK" && (!allowReady || ack[1]!="FILE1_READY")))
+            throw new FileFailure("invalid-receipt");
         return ack[1]=="FILE1_ACK";
     }
     public string SendFile(string recipient,string uuid,string path,string leaf,long size,string sha,string caption) {
-        var offer = new FileOffer {name=leaf,size=size,sha256=sha};
-        CheckOffer(offer,uuid,caption);
-        using (var source = new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read)) {
-            Require(source.Length==size && (File.GetAttributes(path)&FileAttributes.ReparsePoint)==0,"Invalid staged attachment");
-            IPAddress target;
-            return ExchangeCore(recipient,uuid,caption,out target,"FILE1",null,null,DeadlineMs,source,offer);
+        IPAddress target=null;
+        string phase="invalid-attachment";
+        try {
+            var offer=new FileOffer {name=leaf,size=size,sha256=sha};
+            CheckOffer(offer,uuid,caption);
+            phase="local-source-io";
+            using (var source=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read)) {
+                Require(source.Length==size && (File.GetAttributes(path)&FileAttributes.ReparsePoint)==0,"Invalid staged attachment");
+                phase="connection-lost";
+                string ack=ExchangeCore(recipient,uuid,caption,out target,"FILE1",null,null,DeadlineMs,source,offer);
+                Note(sendErrors,recipient,recipient,null,target,"ok",null,0);
+                return ack;
+            }
+        } catch (Exception ex) {
+            var failure=ex as FileFailure;
+            string reason=failure!=null ? failure.Reason : phase;
+            if (failure==null && phase=="connection-lost") {
+                if (ex is SocketException) reason="connect-failed";
+                else if (ex is AuthenticationException) reason="tls-rejected";
+                else if (ex is InvalidDataException) {
+                    if (ex.Message=="Peer offline") reason="peer-offline";
+                    else if (ex.Message=="Invalid peer frame length") reason="invalid-receipt";
+                    else reason="peer-untrusted";
+                } else if (ex is DecoderFallbackException) reason="invalid-receipt";
+            }
+            Note(sendErrors,recipient ?? "?",recipient,null,target,reason,reason,0);
+            throw new FileFailure(reason);
         }
     }
     string FileJournal(string uuid) { return Path.Combine(root,"file-"+uuid+".pending"); }
@@ -744,20 +836,15 @@ public sealed class PeerWireV1 : IDisposable {
         } catch (FileNotFoundException) { return null; }
     }
     static void MatchFile(FileReceipt actual,FileReceipt offered) {
-        Require(actual!=null && actual.id==offered.id && actual.sender_id==offered.sender_id &&
-            actual.sender_fingerprint==offered.sender_fingerprint && actual.text==offered.text &&
-            actual.attachment!=null && actual.attachment.name==offered.attachment.name &&
-            actual.attachment.size==offered.attachment.size && actual.attachment.sha256==offered.attachment.sha256,
-            "Attachment ID conflict");
+        if (actual==null || actual.id!=offered.id || actual.sender_id!=offered.sender_id ||
+            actual.sender_fingerprint!=offered.sender_fingerprint || actual.text!=offered.text ||
+            actual.attachment==null || actual.attachment.name!=offered.attachment.name ||
+            actual.attachment.size!=offered.attachment.size || actual.attachment.sha256!=offered.attachment.sha256)
+            throw new FileFailure("remote-conflict");
     }
     string FileInbox(string uuid) { return Path.Combine(root,"inbox",uuid+".json"); }
     void FileInboxSpace() {
-        Require(Directory.EnumerateFiles(Path.Combine(root,"inbox"),"*.json").Take(64).Count()<64,"Inbox full");
-    }
-    static void CheckDownloads(string folder) {
-        for (var dir=new DirectoryInfo(folder);dir!=null;dir=dir.Parent)
-            if (dir.Exists) Require((dir.Attributes&FileAttributes.ReparsePoint)==0,"Reparse Downloads rejected");
-        Directory.CreateDirectory(folder);
+        if (Directory.EnumerateFiles(Path.Combine(root,"inbox"),"*.json").Take(64).Count()>=64) throw new FileFailure("remote-inbox-full");
     }
     // Journal precedes the no-replace rename. If the process exits between the
     // two moves, the staging name tells the retry which rename still needs doing.
@@ -782,7 +869,7 @@ public sealed class PeerWireV1 : IDisposable {
         }
         throw new IOException("Too many Downloads filename collisions");
     }
-    bool ExistingFile(FileReceipt receipt,string folder) {
+    bool DeliveredFile(FileReceipt receipt) {
         string journal = FileJournal(receipt.id);
         var found = ReadFileRecord<FileReceipt>(FileInbox(receipt.id)) ??
             ReadFileRecord<FileReceipt>(Path.Combine(root,"seen",receipt.id+".json"));
@@ -791,12 +878,16 @@ public sealed class PeerWireV1 : IDisposable {
             File.Delete(journal);
             return true;
         }
+        return false;
+    }
+    bool RecoverFile(FileReceipt receipt,string folder) {
+        string journal=FileJournal(receipt.id);
         var pending = ReadFileRecord<PendingFile>(journal);
         FileInboxSpace();
         if (pending==null) return false;
         MatchFile(pending.receipt,receipt);
         string dest = pending.receipt.attachment.path;
-        Require((dest==null || Path.GetDirectoryName(dest)==folder) && Path.GetDirectoryName(pending.temp)==folder &&
+        Require((dest==null || String.Equals(Path.GetDirectoryName(dest),folder,StringComparison.OrdinalIgnoreCase)) && String.Equals(Path.GetDirectoryName(pending.temp),folder,StringComparison.OrdinalIgnoreCase) &&
             Regex.IsMatch(Path.GetFileName(pending.temp),@"\A\.lf-[a-f0-9]{32}\.partial\z"),"Invalid attachment journal");
         if (dest==null || File.Exists(pending.temp)) {
             // The rename never committed. Discard staging and request a clean stream.
@@ -806,8 +897,9 @@ public sealed class PeerWireV1 : IDisposable {
         }
         // A user may replace or edit the destination before the peer retries.
         using (var saved=new FileStream(dest,FileMode.Open,FileAccess.Read,FileShare.Read)) {
-            Require(saved.Length==receipt.attachment.size && (File.GetAttributes(dest)&FileAttributes.ReparsePoint)==0 &&
-                CopyFileBytes(saved,Stream.Null,saved.Length,true)==receipt.attachment.sha256,"Pending download changed");
+            if (saved.Length!=receipt.attachment.size || (File.GetAttributes(dest)&FileAttributes.ReparsePoint)!=0 ||
+                CopyFileBytes(saved,Stream.Null,saved.Length,true)!=receipt.attachment.sha256)
+                throw new FileFailure("remote-integrity");
             lock (gate) {
                 Require(AssertBinding(receipt.sender_id,receipt.sender_fingerprint)==receipt.sender_name,"Sender binding changed");
                 FileInboxSpace();
@@ -824,46 +916,64 @@ public sealed class PeerWireV1 : IDisposable {
         var receipt = new FileReceipt {id=fields[4],sender_id=fields[2],sender_name=Decode(fields[5]),
             sender_fingerprint=Fingerprint(tls.RemoteCertificate),text=Decode(fields[6]),
             attachment=new FileOffer {name=Decode(fields[7]),size=size,sha256=fields[9]}};
-        CheckOffer(receipt.attachment,receipt.id,receipt.text);
+        CheckUuid(receipt.id);
         lock (gate) {
             Require(AssertBinding(receipt.sender_id,receipt.sender_fingerprint)==receipt.sender_name,"Sender name mismatch");
-            Require(receivingFiles.Count<2 && receivingFiles.Add(receipt.id),"Attachment receiver busy");
         }
-        string temp=null;
         try {
-            string folder=DownloadsDirectory(downloadsOverride);
-            CheckDownloads(folder);
-            bool done=ExistingFile(receipt,folder);
-            if (!done) {
-                deadline.Change(FileDeadlineMs,Timeout.Infinite);
-                tls.ReadTimeout=15000;
-                string staging=Path.Combine(folder,".lf-"+Guid.NewGuid().ToString("N")+".partial");
-                lock (gate) {
-                    Require(Directory.EnumerateFiles(root,"file-*.pending").Take(64).Count()<64,"Attachment journal full");
-                    CreateRecord(FileJournal(receipt.id),new PendingFile {receipt=receipt,temp=staging});
-                }
-                using (var f=new FileStream(staging,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
-                    temp=staging;
-                    Frame(tls,Version,"FILE1_READY",id,receipt.sender_id,receipt.id);
-                    Require(CopyFileBytes(tls,f,size,true)==receipt.attachment.sha256,"Attachment digest mismatch");
-                    f.Flush(true);
-                }
-                lock (gate) {
-                    Require(AssertBinding(receipt.sender_id,receipt.sender_fingerprint)==receipt.sender_name,"Sender binding changed");
-                    FileInboxSpace();
-                    PublishFile(receipt,temp,folder);
-                }
+            CheckOffer(receipt.attachment,receipt.id,receipt.text);
+            lock (gate) {
+                if (receivingFiles.Count>=2 || !receivingFiles.Add(receipt.id)) throw new FileFailure("remote-busy");
             }
-            Frame(tls,Version,"FILE1_ACK",id,receipt.sender_id,receipt.id);
-        } finally {
-            try {
-                // Once renamed, leave the journal for retry if inbox publication failed.
-                if (temp!=null && File.Exists(temp)) {
-                    File.Delete(temp);
-                    File.Delete(FileJournal(receipt.id));
-                }
-            }
+            try { StoreFile(tls,receipt,deadline); }
             finally { lock (gate) receivingFiles.Remove(receipt.id); }
+        } catch (Exception ex) {
+            var failure=ex as FileFailure;
+            string reason=failure!=null ? failure.Reason :
+                ex is InvalidDataException ? "remote-rejected" : "remote-save-io";
+            LastReceiveError=reason;
+            if (RemoteFileReason(reason)) {
+                lock (gate) AssertBinding(receipt.sender_id,receipt.sender_fingerprint);
+                Frame(tls,Version,"FILE1_ERROR",id,receipt.sender_id,receipt.id,reason);
+            }
+            return;
+        }
+        Frame(tls,Version,"FILE1_ACK",id,receipt.sender_id,receipt.id);
+    }
+    void StoreFile(SslStream tls,FileReceipt receipt,Timer deadline) {
+        if (DeliveredFile(receipt)) return;
+        deadline.Change(FileDeadlineMs,Timeout.Infinite);
+        string folder=DownloadsDirectory(downloadsOverride);
+        if (RecoverFile(receipt,folder)) return;
+        tls.ReadTimeout=15000;
+        string journal=FileJournal(receipt.id);
+        string staging=Path.Combine(folder,".lf-"+Guid.NewGuid().ToString("N")+".partial");
+        lock (gate) {
+            if (Directory.EnumerateFiles(root,"file-*.pending").Take(64).Count()>=64) throw new FileFailure("remote-busy");
+            CreateRecord(journal,new PendingFile {receipt=receipt,temp=staging});
+        }
+        bool opened=false;
+        try {
+            using (var f=new FileStream(staging,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
+                opened=true;
+                try { Frame(tls,Version,"FILE1_READY",id,receipt.sender_id,receipt.id); }
+                catch (IOException) { throw new FileFailure("connection-lost"); }
+                if (CopyFileBytes(tls,f,receipt.attachment.size,true)!=receipt.attachment.sha256)
+                    throw new FileFailure("remote-integrity");
+                f.Flush(true);
+            }
+            lock (gate) {
+                Require(AssertBinding(receipt.sender_id,receipt.sender_fingerprint)==receipt.sender_name,"Sender binding changed");
+                FileInboxSpace();
+                PublishFile(receipt,staging,folder);
+            }
+        } finally {
+            // After rename, retain any uncommitted journal for recovery on retry.
+            if (!opened) File.Delete(journal);
+            else if (File.Exists(staging)) {
+                File.Delete(staging);
+                File.Delete(journal);
+            }
         }
     }
     void Receive(TcpClient client,Timer deadline) {
@@ -968,9 +1078,9 @@ public sealed class PeerWireV1 : IDisposable {
                             Require(pin==b.Pin,"Attachment recipient binding changed");
                             Frame(tls,Version,op,id,recipient,uuid,B64(name),B64(body),B64(offer.name),
                                   offer.size.ToString(CultureInfo.InvariantCulture),offer.sha256);
+                            deadline.Change(FileDeadlineMs,Timeout.Infinite);
                             if (!FileReply(tls,recipient,uuid,true)) {
                                 lock (gate) AssertBinding(recipient,pin);
-                                deadline.Change(FileDeadlineMs,Timeout.Infinite);
                                 CopyFileBytes(source,tls,offer.size,false);
                                 tls.Flush();
                                 FileReply(tls,recipient,uuid,false);

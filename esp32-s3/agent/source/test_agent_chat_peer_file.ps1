@@ -6,6 +6,18 @@ function Reject([scriptblock]$action,$label) {
     try { $null = & $action } catch { return }
     throw "Expected rejection for $label"
 }
+function Expect-FileReason([scriptblock]$action,[string]$expected) {
+    try { $null = & $action } catch {
+        $errorRecord = $_.Exception
+        Check (-not $errorRecord.ToString().Contains($root)) 'Attachment failure disclosed a local path'
+        while ($errorRecord -and -not $errorRecord.Data['ChatFileReason']) { $errorRecord = $errorRecord.InnerException }
+        Check ($errorRecord -and $errorRecord.Data['ChatFileReason'] -ceq $expected) "Wrong attachment error, expected $expected"
+        $row = $a.SendErrors() | Where-Object id -ceq $bid
+        Check ($row.reason -ceq $expected -and $row.detail -ceq $expected) 'Sender diagnostic mismatch'
+        return
+    }
+    throw "Expected attachment error $expected"
+}
 function New-FixtureId {
     do {
         $id = [guid]::NewGuid().ToString('N').Substring(0,8).ToUpperInvariant()
@@ -15,42 +27,7 @@ function New-FixtureId {
 function Send-File($uuid,$leaf,$digest=$sha,$length=$size,$caption='fixture caption') {
     Send-ChatPeerAttachment $a $bid $uuid $source $leaf $length $digest $caption
 }
-$root = Join-Path ([IO.Path]::GetTempPath()) ('lf-file-' + [guid]::NewGuid().ToString('N'))
-$aid = New-FixtureId
-$bid = New-FixtureId
-$downloads = Join-Path $root 'b-downloads'
-$inbox = Join-Path $root 'b\inbox'
-$seen = Join-Path $root 'b\seen'
-$a=$null
-$b=$null
-try {
-    foreach ($sub in 'a\inbox','a\seen','b\inbox','b\seen','b-downloads') {
-        [void][IO.Directory]::CreateDirectory((Join-Path $root $sub))
-    }
-    $reserve = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]'127.0.0.2',0))
-    $port = $reserve.Client.LocalEndPoint.Port
-    $reserve.Close()
-    $a = Start-ChatPeerRuntime "$root\a" $aid 'Sender' '127.0.0.2' '127.0.0.3' $port 0 -DownloadsDirectory "$root\a-downloads"
-    $b = Start-ChatPeerRuntime "$root\b" $bid 'Receiver' '127.0.0.3' '127.0.0.2' $port 0 -DownloadsDirectory $downloads
-    $a.Trust($bid,'Receiver',$b.Pin)
-    $source = Join-Path $root 'staged.bin'
-    $data = New-Object byte[] (2MB+73)
-    [Random]::new(42).NextBytes($data)
-    [IO.File]::WriteAllBytes($source,$data)
-    $size = $data.Length
-    $sha = (Get-FileHash -LiteralPath $source).Hash.ToLowerInvariant()
-    $uuid = [guid]::NewGuid().ToString()
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    while (-not $a.Roster()[0].online) {
-        Check ($clock.Elapsed.TotalSeconds -lt 12) 'Discovery timed out'
-        Start-Sleep -Milliseconds 100
-    }
-    Reject { Send-File $uuid 'report.bin' } 'one-sided trust'
-    $b.Trust($aid,'Sender',$a.Pin)
-    foreach ($name in 'CON.txt','aux .txt','..\report','a/b','bad:name','bad.','bad ','LPT1',('X'*121)) {
-        Reject { Send-File $uuid $name } "unsafe name $name"
-    }
-    # Drop a real authenticated stream after READY and before its declared end.
+function Invoke-InterruptedUpload($uuid,$leaf,[bool]$blockInbox) {
     $client = [Net.Sockets.TcpClient]::new([Net.IPEndPoint]::new([ipaddress]'127.0.0.2',0))
     try {
         $client.Connect('127.0.0.3',$b.TcpPort)
@@ -66,7 +43,7 @@ try {
             [void]$certs.Add($cert)
             $tls.AuthenticateAsClient('fixture',$certs,
                 [Security.Authentication.SslProtocols]::Tls12,$false)
-            $fields='LFPEER1','FILE1',$aid,$bid,$uuid,'U2VuZGVy','','cmVwb3J0LmJpbg==',$size,$sha
+            $fields='LFPEER1','FILE1',$aid,$bid,$uuid,'U2VuZGVy','',([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($leaf))),$size,$sha
             $header=[Text.Encoding]::UTF8.GetBytes(($fields -join '|'))
             $tls.WriteByte($header.Length -shr 8)
             $tls.WriteByte($header.Length -band 255)
@@ -74,22 +51,106 @@ try {
             $reader=[IO.BinaryReader]::new($tls)
             $n=256*$reader.ReadByte()+$reader.ReadByte()
             Check ([Text.Encoding]::UTF8.GetString($reader.ReadBytes($n)) -ceq "LFPEER1|FILE1_READY|$bid|$aid|$uuid") 'Missing READY'
+            if ($blockInbox) {
+                # Make inbox publication fail after the receiver has promised READY.
+                $inboxEntry = Join-Path $inbox "$uuid.json"
+                [void][IO.Directory]::CreateDirectory($inboxEntry)
+                try {
+                    $tls.Write($data,0,$size)
+                    $n=256*$reader.ReadByte()+$reader.ReadByte()
+                    $errorFrame=[Text.Encoding]::UTF8.GetString($reader.ReadBytes($n))
+                    Check ($errorFrame -ceq "LFPEER1|FILE1_ERROR|$bid|$aid|$uuid|remote-save-io") 'Incorrect post-READY error frame'
+                } finally { [IO.Directory]::Delete($inboxEntry) }
+                return
+            }
             $tls.Write($data,0,12345)
             Check (-not [IO.File]::Exists("$downloads\report.bin")) 'Partial file visible at final name'
             Check (-not [IO.File]::Exists("$inbox\$uuid.json")) 'Premature inbox publication'
         } finally { $tls.Dispose() }
     } finally { $client.Close() }
+}
+$root = Join-Path ([IO.Path]::GetTempPath()) ('lf-file-' + [guid]::NewGuid().ToString('N'))
+$aid = New-FixtureId
+$bid = New-FixtureId
+$downloads = Join-Path $root 'b-downloads'
+$redirect = Join-Path $root 'redirected Downloads'
+$inbox = Join-Path $root 'b\inbox'
+$seen = Join-Path $root 'b\seen'
+$a=$null
+$b=$null
+try {
+    foreach ($sub in 'a\inbox','a\seen','b\inbox','b\seen','b-downloads') {
+        [void][IO.Directory]::CreateDirectory((Join-Path $root $sub))
+    }
+    $reserve = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]'127.0.0.2',0))
+    $port = $reserve.Client.LocalEndPoint.Port
+    $reserve.Close()
+    $a = Start-ChatPeerRuntime "$root\a" $aid 'Sender' '127.0.0.2' '127.0.0.3' $port 0 -DownloadsDirectory "$root\a-downloads"
+    $b = Start-ChatPeerRuntime "$root\b" $bid 'Receiver' '127.0.0.3' '127.0.0.2' $port 0 -DownloadsDirectory ($redirect + [IO.Path]::DirectorySeparatorChar)
+    $a.Trust($bid,'Receiver',$b.Pin)
+    $source = Join-Path $root 'staged.bin'
+    $data = New-Object byte[] (2MB+73)
+    [Random]::new(42).NextBytes($data)
+    [IO.File]::WriteAllBytes($source,$data)
+    $size = $data.Length
+    $sha = (Get-FileHash -LiteralPath $source).Hash.ToLowerInvariant()
+    $uuid = [guid]::NewGuid().ToString()
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $a.Roster()[0].online) {
+        Check ($clock.Elapsed.TotalSeconds -lt 12) 'Discovery timed out'
+        Start-Sleep -Milliseconds 100
+    }
+    Reject { Send-File $uuid 'report.bin' } 'one-sided trust'
+    $b.Trust($aid,'Sender',$a.Pin)
+    # Even a pinned peer can only return a known reason for this recipient and UUID.
+    $readReply=$a.GetType().GetMethod('FileReply',[Reflection.BindingFlags]'Instance,NonPublic')
+    foreach ($frame in @("LFPEER1|FILE1_ERROR|$bid|$aid|$uuid|$source",
+                         "LFPEER1|FILE1_ERROR|$bid|$aid|$([guid]::NewGuid())|remote-save-io")) {
+        $bytes=[Text.Encoding]::UTF8.GetBytes($frame)
+        $stream=[IO.MemoryStream]::new()
+        try {
+            $stream.WriteByte($bytes.Length -shr 8)
+            $stream.WriteByte($bytes.Length -band 255)
+            $stream.Write($bytes,0,$bytes.Length)
+            $stream.Position=0
+            try { $null=$readReply.Invoke($a,@($stream,$bid,$uuid,$true)); throw 'Accepted invalid remote reason' }
+            catch {
+                $ex=$_.Exception.GetBaseException()
+                Check ($ex.Data['ChatFileReason'] -ceq 'invalid-receipt' -and $ex.Message -ceq 'invalid-receipt') 'Untrusted error frame surfaced'
+            }
+        } finally { $stream.Dispose() }
+    }
+    [IO.File]::WriteAllText($redirect,'occupied')
+    Expect-FileReason { Send-File $uuid 'report.bin' } 'remote-save-io'
+    Check ($b.LastReceiveError -ceq 'remote-save-io') 'Receiver leaked native IO error'
+    [IO.File]::Delete($redirect)
+    $null = New-Item -ItemType Junction -Path $redirect -Target $downloads
+    Check ((Get-ChatDownloadsDirectory ("\\?\" + $redirect)) -ieq $downloads) 'Extended Downloads path'
+    Check ((Get-ChatDownloadsDirectory $redirect) -ieq $downloads) 'Downloads junction target'
+    Check ((Get-ChatDownloadsDirectory ([IO.Path]::GetPathRoot($root))) -eq [IO.Path]::GetPathRoot($root)) 'Drive root truncated'
+    $originalSource=$source
+    $source=Join-Path $root 'missing-private-file.bin'
+    try { Expect-FileReason { Send-File $uuid 'report.bin' } 'local-source-io' }
+    finally { $source=$originalSource }
+    foreach ($n in 1..64) { [IO.File]::WriteAllText("$inbox\fixture-$n.json",'{}') }
+    Expect-FileReason { Send-File $uuid 'report.bin' } 'remote-inbox-full'
+    foreach ($n in 1..64) { [IO.File]::Delete("$inbox\fixture-$n.json") }
+    foreach ($name in 'CON.txt','aux .txt','..\report','a/b','bad:name','bad.','bad ','LPT1',('X'*121)) {
+        Reject { Send-File $uuid $name } "unsafe name $name"
+    }
+    Invoke-InterruptedUpload $uuid 'report.bin' $false
     $clock.Restart()
     while ([IO.File]::Exists("$root\b\file-$uuid.pending")) {
         Check ($clock.Elapsed.TotalSeconds -lt 5) 'Interrupted stream did not clean up'
         Start-Sleep -Milliseconds 20
     }
-    Reject { Send-File $uuid 'report.bin' ('0'*64) } 'digest mismatch'
+    Expect-FileReason { Send-File $uuid 'report.bin' ('0'*64) } 'remote-integrity'
     Reject { Send-File $uuid 'report.bin' $sha (100MB+1) } 'oversize'
     Check (@(Get-ChildItem -Force $downloads).Count -eq 0) 'Failed stream left download bytes'
     Check (@(Get-ChildItem $inbox).Count -eq 0) 'Failed stream published a receipt'
     [IO.File]::WriteAllText("$downloads\report.bin",'original')
     Check ((Send-File $uuid 'report.bin') -ceq $uuid) 'Missing receipt'
+    Check (($a.SendErrors() | Where-Object id -ceq $bid).reason -ceq 'ok') 'Successful retry left stale sender diagnostic'
     $record = Get-Content -LiteralPath "$inbox\$uuid.json" -Raw -Encoding UTF8 | ConvertFrom-Json
     $saved = "$downloads\report (1).bin"
     Check ($record.attachment.path -ceq $saved -and $record.attachment.sha256 -ceq $sha -and
@@ -109,11 +170,16 @@ try {
     [IO.File]::Move("$inbox\$uuid.json","$seen\$uuid.json")
     Check ((Send-File $uuid 'report.bin') -ceq $uuid) 'Retry after tray consumed receipt failed'
     Check (@(Get-ChildItem -Force $downloads).Count -eq 2) 'Retry duplicated download'
-    Reject { Send-File $uuid 'other.bin' } 'conflicting filename'
+    Expect-FileReason { Send-File $uuid 'other.bin' } 'remote-conflict'
     Reject { Send-ChatPeerMessage $a $bid $uuid 'fixture caption' } 'text/file ID conflict'
     $textId = [guid]::NewGuid().ToString()
     $null = Send-ChatPeerMessage $a $bid $textId 'fixture caption'
     Reject { Send-File $textId 'report.bin' } 'file/text ID conflict'
+    $recoverId = [guid]::NewGuid().ToString()
+    Invoke-InterruptedUpload $recoverId 'recover.bin' $true
+    Check ([IO.File]::Exists("$downloads\recover.bin")) 'Expected download rename before inbox failure'
+    Check ((Send-File $recoverId 'recover.bin' $sha $size '') -ceq $recoverId) 'Post-READY save failure did not recover'
+    Check (-not [IO.File]::Exists("$downloads\recover (1).bin")) 'Post-READY retry duplicated file'
     [IO.File]::WriteAllBytes($source,[byte[]]@())
     $emptyId = [guid]::NewGuid().ToString()
     $emptySha = (Get-FileHash -LiteralPath $source).Hash.ToLowerInvariant()
@@ -128,6 +194,7 @@ try {
             Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $_.Thumbprint) -DeleteKey -Force
         }
     }
+    if ([IO.Directory]::Exists($redirect)) { [IO.Directory]::Delete($redirect) }
     $full = [IO.Path]::GetFullPath($root)
     if ([IO.Path]::GetDirectoryName($full) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
         [IO.Path]::GetFileName($full) -match '^lf-file-[a-f0-9]{32}$' -and [IO.Directory]::Exists($full)) {

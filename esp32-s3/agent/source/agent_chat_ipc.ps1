@@ -801,16 +801,28 @@ function Remove-ChatOrphanAttachments($Root,$Context) {
     }
 }
 
+function Copy-ChatAttachmentPrefix([IO.Stream]$Source,[IO.Stream]$Destination,[long]$Length) {
+    # Read only the initially observed extent. A rotating log may grow or
+    # disappear by name while its original handle remains readable.
+    $buffer = [byte[]]::new(65536)
+    while ($Length -gt 0) {
+        $count = $Source.Read($buffer,0,[int][Math]::Min([long]$buffer.Length,$Length))
+        if ($count -eq 0) { throw 'Під час копіювання файл скоротився. Спробуйте ще раз.' }
+        $Destination.Write($buffer,0,$count)
+        $Length -= $count
+    }
+}
+
 function New-ChatAttachmentDraft([string]$Root,[string[]]$RecipientIds,[string]$Text,[string]$SourcePath,[string]$FileName) {
     $body = $Text.Replace([Environment]::NewLine,[string][char]10)
-    if ($body.Length -and -not (Test-ChatText $body)) { throw 'Invalid attachment caption' }
+    if ($body.Length -and -not (Test-ChatText $body)) { throw 'Перевірте текст повідомлення (до 512 байтів).' }
     if (-not $RecipientIds.Count -or $RecipientIds.Count -gt 13 -or
-        @($RecipientIds | Select-Object -Unique).Count -ne $RecipientIds.Count) { throw 'Invalid attachment recipients' }
+        @($RecipientIds | Select-Object -Unique).Count -ne $RecipientIds.Count) { throw 'Оберіть від 1 до 13 різних отримувачів.' }
     foreach ($recipient in $RecipientIds) {
-        if ($recipient -cnotmatch '\A[0-9A-F]{8}\z') { throw 'Attachments require PC recipients' }
+        if ($recipient -cnotmatch '\A[0-9A-F]{8}\z') { throw 'Для файлу оберіть лише ПК.' }
     }
     if (-not $FileName) { $FileName = [IO.Path]::GetFileName($SourcePath) }
-    if (-not (Test-ChatAttachmentName $FileName)) { throw 'Invalid attachment filename' }
+    if (-not (Test-ChatAttachmentName $FileName)) { throw 'Перейменуйте файл і спробуйте ще раз.' }
     $outbox = Join-Path $Root 'outbox'
     Assert-AgentPlainPath $outbox
     if (@([IO.Directory]::EnumerateFiles($outbox,'*.json') | Select-Object -First 32).Count -ge 32) { throw 'Outbox full' }
@@ -820,14 +832,26 @@ function New-ChatAttachmentDraft([string]$Root,[string[]]$RecipientIds,[string]$
     Assert-AgentPlainPath $staged
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($staged))
     Assert-AgentPlainPath $SourcePath
-    $source = [IO.File]::Open($SourcePath,'Open','Read','Read')
+    try {
+        $source = [IO.File]::Open($SourcePath,'Open','Read',[IO.FileShare]'ReadWrite,Delete')
+    } catch {
+        $cause = $_.Exception.GetBaseException()
+        switch ($cause.HResult -band 0xffff) {
+            2  { throw 'Файл більше не існує. Оберіть його знову.' }
+            3  { throw 'Папка файлу більше не існує. Оберіть файл знову.' }
+            5  { throw 'Немає дозволу на читання файлу.' }
+            32 { throw 'Інша програма блокує читання файлу.' }
+            33 { throw 'Інша програма блокує читання файлу.' }
+            default { throw "Не вдалося відкрити файл. $($cause.Message)" }
+        }
+    }
     try {
         $size = $source.Length
-        if ($size -gt 100MB) { throw 'Attachment exceeds 100 MiB' }
+        if ($size -gt 100MB) { throw 'Оберіть файл розміром до 100 МіБ.' }
         $copy = [IO.File]::Open($staged,'CreateNew','ReadWrite','None')
         try {
             try {
-                $source.CopyTo($copy)
+                Copy-ChatAttachmentPrefix $source $copy $size
                 $copy.Flush($true)
                 $copy.Position = 0
                 $hash = [Security.Cryptography.SHA256]::Create()
@@ -918,7 +942,20 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now) 
                         if ($receipt -isnot [string] -or $receipt -cne $Message.id) { throw 'Invalid peer receipt' }
                     }
                     $Target.state = 'delivered'
-                } catch { return }
+                    $Target.PSObject.Properties.Remove('file_error')
+                } catch {
+                    if ($null -ne $Message.attachment) {
+                        $why = 'no-receipt'
+                        for ($ex = $_.Exception; $ex; $ex = $ex.InnerException) {
+                            if ($ex.Data['ChatFileReason']) { $why = [string]$ex.Data['ChatFileReason']; break }
+                            if ($ex -is [System.Security.Authentication.AuthenticationException]) { $why = 'tls-rejected' }
+                            if ($ex -is [Net.Sockets.SocketException]) { $why = 'connect-failed' }
+                        }
+                        $Target | Add-Member -NotePropertyName file_error -NotePropertyValue $why -Force
+                        Write-ChatObject $Journal $Record
+                    }
+                    return
+                }
             }
         }
     }

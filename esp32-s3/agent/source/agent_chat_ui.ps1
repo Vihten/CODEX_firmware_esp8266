@@ -510,6 +510,7 @@ public sealed class OfficeChatCaption : Label {
 
 public class OfficeChatWindow : Form {
     public OfficeChatWindow() { SetStyle(ControlStyles.ResizeRedraw, true); }
+    public Action<IntPtr, bool> TaskbarIdentity { get; set; }
     public Control CaptionStrip { get; set; }
     public Control MaximizeAction { get; set; }
     public bool MovingOrSizing { get; private set; }
@@ -533,6 +534,7 @@ public class OfficeChatWindow : Form {
 
     protected override void OnHandleCreated(EventArgs e) {
         base.OnHandleCreated(e);
+        if (TaskbarIdentity != null) TaskbarIdentity(Handle, true);
         const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
         int round = 2; // DWMWCP_ROUND
         // Unsupported attributes return an HRESULT and leave the rectangular HWND intact.
@@ -541,6 +543,7 @@ public class OfficeChatWindow : Form {
         catch (EntryPointNotFoundException) { }
     }
     protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x0002 && TaskbarIdentity != null) TaskbarIdentity(m.HWnd, false); // WM_DESTROY
         // Keep the native sizing style for keyboard commands and snap, but draw to the edge.
         if (m.Msg == 0x83 && WindowState == FormWindowState.Normal) {
             // Our client area includes the frame. Discard stale client pixels on resize.
@@ -975,6 +978,22 @@ function New-FingerprintField($readOnly,$label) {
 
 function Add-ChatWindowCaption([OfficeChatWindow]$window,[switch]$TitleInContent) {
     if ($window.ShowInTaskbar) {
+        # A source checkout or incomplete install can still run ordinary chat.
+        $launcher = Join-Path $PSScriptRoot 'open_office_chat.vbs'
+        if ([IO.File]::Exists($launcher)) {
+            try {
+                . (Join-Path $PSScriptRoot 'agent_update.ps1')
+                Assert-AgentUninstallRoot $PSScriptRoot
+                Assert-AgentPlainPath $launcher
+                if ([IO.File]::ReadAllText($launcher) -ceq (Get-AgentChatLauncherContent $PSScriptRoot)) {
+                    Initialize-AgentChatTaskbar
+                    $command = '"{0}" //B //Nologo "{1}"' -f (Join-Path $env:SystemRoot 'System32\wscript.exe'), $launcher
+                    $resource = (Join-Path $PSScriptRoot 'office-chat.ico') + ',0'
+                    $window.TaskbarIdentity = [LedForge.OfficeChatTaskbar]::WindowHandler($command,$resource,'Офісний чат')
+                    if ($window.IsHandleCreated) { $window.TaskbarIdentity.Invoke($window.Handle,$true) }
+                }
+            } catch { Write-Verbose "Office Chat taskbar setup unavailable: $_" }
+        }
         $windowIcon = [OfficeChatIcon]::Create($chatColors.Accent,$chatColors.Surface,$false)
         $window.Icon = $windowIcon
         $window.Add_Disposed({ $windowIcon.Dispose() }.GetNewClosure())
@@ -1439,7 +1458,6 @@ function Set-ComposerMode([bool]$expanded) {
 }
 
 function Open-ChatWindow {
-    if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
     Update-Seats
     if (-not $form.Visible) {
         # Keep a dragged window where the user left it. Recover if its monitor disappeared.
@@ -1458,6 +1476,7 @@ function Open-ChatWindow {
         }
     }
     $form.Show()
+    if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
     Update-ComposerSize
     $form.Activate()
 }

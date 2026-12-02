@@ -36,6 +36,17 @@ try {
     $launcher = Join-Path $root 'open_office_chat.vbs'
     $shell = New-Object -ComObject WScript.Shell
     $link = $shell.CreateShortcut($path)
+    $iconPath = Join-Path $root 'office-chat.ico'
+    $savedBytes = [IO.File]::ReadAllBytes($iconPath)
+    Assert ([BitConverter]::ToUInt16($savedBytes,2) -eq 1 -and [BitConverter]::ToUInt16($savedBytes,4) -eq 10) 'Missing multi-size chat icon'
+    Assert (($link.IconLocation -replace ',\s*0$',',0') -ieq "$iconPath,0") 'Incorrect shortcut icon'
+    $link.IconLocation = "$env:SystemRoot\System32\wscript.exe,0"
+    $link.Save()
+    Sync-AgentChatShortcut $root
+    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($link)
+    $link = $shell.CreateShortcut($path)
+    Assert (($link.IconLocation -replace ',\s*0$',',0') -ieq "$iconPath,0") 'Existing shortcut did not migrate'
+
     Assert ($link.TargetPath -ieq (Join-Path $env:SystemRoot 'System32\wscript.exe')) 'Shortcut must use GUI subsystem'
     Assert ($link.Arguments -ceq ('//B //Nologo "' + $launcher + '"') -and $link.WorkingDirectory -ieq $root) 'Incorrect owned shortcut arguments or directory'
 

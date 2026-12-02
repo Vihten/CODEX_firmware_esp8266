@@ -751,9 +751,244 @@ function Get-AgentChatShortcutPath {
     Join-Path ([Environment]::GetFolderPath('Programs')) 'Офісний чат.lnk'
 }
 
+# Multi-resolution shell asset rendered from OfficeChatIcon's tray artwork.
+# Kept in the signed helper so existing ten-file update clients receive it.
+function Get-AgentChatIconBytes {
+    return ,([Convert]::FromBase64String(@'
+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
+nxE//urP8IGB9t2kF+UhfV75AcoHBVYivSoP6fM6/kvvEw8MNC9fwbsqlwBhxa69FGgAwIpdOwD8AAis2PUD4N3wQYF1MAAgMAMA
+AjMAIDADAAIzACAwAwACMwAgMAMAAjMAIDADAAIzACAwAwACMwAgMAMAAjMAIDADAAIzACAwAwACMwAgMAMAAjMAIDADAAIzAEYp
+duX+sD0GwCjFrtwftscAGKXYlfvD9hgAoxS7cn/YHgNglGJX7g/bYwCMUuzK/WF7DIBRil25P2yPATBKsSv3h+0xAEYpduX+sD0G
+wCjFrtwftscAGKXYlfvD9hgAoxS7cn/YHgNglGJX7g/bYwCMUuzK/WF7DIBRil25P2yPATBKsSv3h+0xACAwAwACMwAgMAMAAjMA
+IDADAAIzACAwAwACMwAgMAMAAjMAIDADAAIzACAwAwACMwAgMAMAAjMAIDADAAIzACAwAwACMwAgMAMAAjMAIDADAAIzACAwAwAC
+MwAgMAMAAjMAIDADAAIzACAwAwACMwBGqW7l9mZuBsAo1a3c3szNABilupXbm7kZAKNUt3J7MzcDYJTqVm5v5mYAjFLdyu3N3AyA
+Uapbub2ZmwEwSnUrtzdzMwBGqW7l9mZuBsAo1a3c3szNABilupXbm7kZAKNUt3J7MzcDYJTqVm5v5mYAjFLdyu3N3AyAUapbub2Z
+mwEwSnUrtzdzMwAgMAMAAjMAIDADAAIzACAwAwACMwAgMAMAAjMAIDADAAIzACAwAwACMwAgMAMAAjMAIDADAAIzACAwAwACMwAg
+MAMAAjMAIDADAAIzACAwAwACu3YA9Ont8EGBdbh+AHTDBwXWwQCAwK4dAK/Tj8MHBVbhdbopD+nz2qeXgwcF1iGfwV/Vm/Td4EGB
+dejTD+UhfX777nHwwED7+vRNeTif3767Gzww0La++7M8lC+r7/4YPDjQutvyUL6sffrlxIMDLeu7X8tD+bIsBML6TLIA+NS+ux88
+AdCqx11KX5WH8eXtu99PPAnQor77VB7C15VPJ8onAdp09R2Ap9p3D4MnAlrzuPs5fV0evteXVxWHTwa05UN56E5Tn74/8WRAS/IX
++KrlLABaVund/6l8b7HvBkCb8ll69ZwFQIsqv/s/lW8wcEUAWvI4zTf/npvvB0A7Jrvv/7k5C4BWzPzu/9Tx58IsCMKi0qvy0Jyv
+fMvh4AUBM3lfHpLz56oALGGmVf/ntO8+nniBQA1993nar/teW/7yQX5R5QsFppV/6++n9G15CC5fflH5xZUvGJjK42Hxvdnyz4c5
+E4DpHd5cWz74nzp+HPg0+AOAy+Q31SZP+8d60/02+EOAc32o8wMfc+Q+Abjc7Lf41ih/brE4COfIi30L3uE3dfkUJv+vcrcOw7j8
+rr/Ivf1zlP8wawNwyof1LfRd2vG/DX04sREglnzF7Ca9KA+RGB3XB/zzUSL6WPcHPNfU4d6B1Ll/gI27O/yYzmY/409R/pJD/k9E
+x28Z3p7YiLAWd8c1r/RqvdfyWygvjhw+LqS3x6sJ/xH9jOHw8emL7cHy8ptXXuPSDB02+okDY/vup/33z9IaizkA3rf1XXBpqWIN
+gFunltKXRRgA+TbqKv/uWVp7Wx8AeZHPJSPpH9ruALDIJ/1r2xwAFvmkZ7WtAWCRTzqrLQwAi3zSha19AFjkk65ovQPAIp90desc
+ABb5pEla1wCwyCdN2hoGgEU+qVKtDwCLfFLF2h0AFvmk6rU5ACzySbPU1gCwyCfNWgsDwCKftFBLDwCLfNKCLTcALPJJi7fMALDI
+JzXRvAPAIp/UVHMMAIt8UqPVHgAW+aSGqzcALPJJzVdnAFjkk1bRtAPAIp+0qqYYABb5pJV27QCwyCetuMsHgEU+afVdNgAs8kmb
+6LwBYJFP2lTPGQAW+aSN9m8DwCKftOH+eQBY5JM23+kBYJFPCtH/DwCLfFKo8gCwyCcFbZ9eWuSTJEmSJEmSJEmSJOnQ301LZ4GD
+IS8wAAAAAElFTkSuQmCC
+'@))
+}
+
+function Initialize-AgentChatTaskbar {
+    if ('LedForge.OfficeChatTaskbar' -as [type]) { return }
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+namespace LedForge {
+    public static class OfficeChatTaskbar {
+        public const string AppId = "LEDForge.OfficeChat";
+        static readonly Guid group = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+        [StructLayout(LayoutKind.Sequential)]
+        struct Key {
+            public Guid group;
+            public uint id;
+            public Key(uint id) { this.group = OfficeChatTaskbar.group; this.id = id; }
+        }
+        // PROPVARIANT reserves two pointer widths for the largest union member.
+        [StructLayout(LayoutKind.Sequential)]
+        struct Value {
+            public ushort type, reserved1, reserved2, reserved3;
+            public IntPtr data, padding;
+        }
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IPropertyStore {
+            void GetCount(out uint count);
+            void GetAt(uint index, out Key key);
+            void GetValue(ref Key key, out Value value);
+            void SetValue(ref Key key, ref Value value);
+            void Commit();
+        }
+        [DllImport("shell32.dll", PreserveSig=false)]
+        static extern void SHGetPropertyStoreForWindow(IntPtr hwnd, ref Guid iid, out IPropertyStore store);
+        [DllImport("shell32.dll", CharSet=CharSet.Unicode, PreserveSig=false)]
+        static extern void SHGetPropertyStoreFromParsingName(string path, IntPtr bind, uint flags, ref Guid iid, out IPropertyStore store);
+        [DllImport("ole32.dll")]
+        static extern int PropVariantClear(ref Value value);
+        static IPropertyStore Window(IntPtr hwnd) {
+            var iid = typeof(IPropertyStore).GUID;
+            IPropertyStore store;
+            SHGetPropertyStoreForWindow(hwnd, ref iid, out store);
+            return store;
+        }
+        static string Read(IPropertyStore store, uint id) {
+            var key = new Key(id);
+            Value value;
+            store.GetValue(ref key, out value);
+            try { return value.type == 31 ? Marshal.PtrToStringUni(value.data) : null; }
+            finally { PropVariantClear(ref value); }
+        }
+        static void Write(IPropertyStore store, uint id, string text) {
+            var key = new Key(id);
+            var value = new Value();
+            if (text != null) {
+                value.type = 31; // VT_LPWSTR
+                value.data = Marshal.StringToCoTaskMemUni(text);
+            }
+            try { store.SetValue(ref key, ref value); }
+            finally { PropVariantClear(ref value); }
+        }
+        [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
+        static extern void SHChangeNotify(uint change, uint flags, string path, IntPtr unused);
+        public static void SetLinkId(string path) {
+            var iid = typeof(IPropertyStore).GUID;
+            IPropertyStore store;
+            SHGetPropertyStoreFromParsingName(path, IntPtr.Zero, 2, ref iid, out store); // GPS_READWRITE
+            try {
+                if (Read(store, 5) != AppId) {
+                    Write(store, 5, AppId);
+                    store.Commit();
+                    SHChangeNotify(0x2000, 5, path, IntPtr.Zero); // SHCNE_UPDATEITEM, SHCNF_PATHW
+                }
+            } finally { Marshal.ReleaseComObject(store); }
+        }
+        public static string ReadWindow(IntPtr hwnd, uint id) {
+            var store = Window(hwnd);
+            try { return Read(store, id); }
+            finally { Marshal.ReleaseComObject(store); }
+        }
+        public static Action<IntPtr, bool> WindowHandler(string command, string icon, string name) {
+            return delegate(IntPtr hwnd, bool created) {
+                try { SetWindow(hwnd, created ? command : null, created ? icon : null, created ? name : null); }
+                catch (COMException) { } // Shell integration is optional for the chat UI.
+            };
+        }
+        static void SetWindow(IntPtr hwnd, string command, string icon, string name) {
+            var store = Window(hwnd);
+            try {
+                Write(store, 2, command);
+                Write(store, 3, icon);
+                Write(store, 4, name);
+                Write(store, 5, command == null ? null : AppId); // Publish identity last.
+            } finally { Marshal.ReleaseComObject(store); }
+        }
+    }
+}
+"@
+}
+
+function Get-AgentChatPinsDirectory {
+    Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
+}
+
+function Set-AgentChatShortcutIdentity($Shell, [string]$Path, [string]$Target, [string]$Arguments, [string]$Root) {
+    Initialize-AgentChatTaskbar
+    [LedForge.OfficeChatTaskbar]::SetLinkId($Path)
+    $directory = Get-AgentChatPinsDirectory
+    if (-not [IO.Directory]::Exists($directory)) { return }
+    try {
+        Assert-AgentPlainPath $directory
+        $shortcuts = Get-ChildItem -LiteralPath $directory -File -Filter '*.lnk' -ErrorAction Stop
+    } catch { Write-Verbose "Taskbar shortcuts unavailable: $_"; return }
+    foreach ($pin in $shortcuts) {
+        try {
+            Assert-AgentPlainPath $pin.FullName
+            $candidate = $Shell.CreateShortcut($pin.FullName)
+            try {
+                if ($candidate.TargetPath -ine $Target -or $candidate.Arguments -cne $Arguments -or
+                    $candidate.WorkingDirectory -ine $Root) { continue }
+                $icon = (Join-Path $Root 'office-chat.ico') + ',0'
+                if (($candidate.IconLocation -replace ',\s*0$',',0') -ine $icon) {
+                    $candidate.IconLocation = $icon
+                    $candidate.Save()
+                }
+            } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($candidate) }
+            [LedForge.OfficeChatTaskbar]::SetLinkId($pin.FullName)
+        } catch { Write-Verbose "Skipped taskbar shortcut '$($pin.Name)': $_" }
+    }
+}
+
 function Sync-AgentChatShortcut([string]$Root, [switch]$Remove) {
     Assert-AgentUninstallRoot $Root
     $path = Get-AgentChatShortcutPath
+    $iconPath = Join-Path $Root 'office-chat.ico'
+    Assert-AgentPlainPath $iconPath
+    $iconBytes = Get-AgentChatIconBytes
+    $hasIcon = [IO.File]::Exists($iconPath)
+    $ownedIcon = $hasIcon -and ([IO.FileInfo]$iconPath).Length -eq $iconBytes.Length -and
+        [System.Collections.StructuralComparisons]::StructuralEqualityComparer.Equals([IO.File]::ReadAllBytes($iconPath), $iconBytes)
     $launcher = Join-Path $Root 'open_office_chat.vbs'
     Assert-AgentPlainPath $path
     Assert-AgentPlainPath $launcher
@@ -771,25 +1006,31 @@ function Sync-AgentChatShortcut([string]$Root, [switch]$Remove) {
                 $link.Arguments -ceq $arguments -and $link.WorkingDirectory -ieq $Root
             if ($Remove) {
                 if ($ownedLink) { [IO.File]::Delete($path) }
+                if ($ownedIcon) { [IO.File]::Delete($iconPath) }
                 if ($ownedLauncher) { [IO.File]::Delete($launcher) }
                 return
             }
             if (($hasLink -and -not $ownedLink) -or ($hasLauncher -and -not $ownedLauncher)) {
                 throw 'Office chat launcher name already in use'
             }
+            if ($hasIcon -and -not $ownedIcon) { throw 'Office chat icon name already in use' }
+            if (-not $hasIcon) { Write-AgentDurable $iconPath $iconBytes }
             if (-not $hasLauncher) {
                 $encoding = [Text.Encoding]::Unicode
                 $bytes = $encoding.GetPreamble() + $encoding.GetBytes($content)
                 $stream = [IO.File]::Open($launcher, 'CreateNew', 'Write', 'None')
                 try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
             }
-            if (-not $hasLink) {
+            $iconLocation = "$iconPath,0"
+            if (-not $hasLink -or ($link.IconLocation -replace ',\s*0$', ',0') -ine $iconLocation) {
                 $link.TargetPath = $target
                 $link.Arguments = $arguments
                 $link.WorkingDirectory = $Root
+                $link.IconLocation = $iconLocation
                 $link.Save()
             }
         } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($link) }
+        Set-AgentChatShortcutIdentity $shell $path $target $arguments $Root
     } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
 }
 

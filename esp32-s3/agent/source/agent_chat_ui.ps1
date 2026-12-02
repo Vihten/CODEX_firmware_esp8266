@@ -256,7 +256,11 @@ public sealed class OfficeChatGlyphButton : Button {
                     g.FillEllipse(dot,7,8,2.5f,2.5f); g.FillEllipse(dot,14.5f,8,2.5f,2.5f);
                 }
                 g.DrawArc(pen,6,9,12,8,15,150);
-            } else if (glyph == "Done") {
+              } else if (glyph == "Send") {
+                  using (var fill = new SolidBrush(ink))
+                      g.FillPolygon(fill,new PointF[]{new PointF(2,3),new PointF(23,12),new PointF(2,21),
+                          new PointF(4,13),new PointF(15,12),new PointF(4,11)});
+              } else if (glyph == "Done") {
                 g.DrawLines(pen,new PointF[]{ new PointF(3,12),new PointF(9,18),new PointF(21,5) });
             } else {
                 g.DrawLines(pen,new PointF[]{new PointF(6,16),new PointF(3,16),new PointF(3,3),new PointF(15,3)});
@@ -1769,49 +1773,81 @@ function Test-ToastReplySender($message) {
         $peer.online -is [bool] -and (Test-BindingMatches $peer) -and -not (Test-CandidateConflict $snapshot $peer)
 }
 
+function Set-ToastHeight($window,[int]$height) {
+    # Resize first: changing both bounds at once can leave native children at their old screen positions.
+    $bottom = $window.Bottom
+    $window.Height = $height
+    $window.Top = $bottom - $window.Height
+}
+
 function Add-ToastReply($toast,$message,$left,$top,$width,$height) {
     $reply = [Windows.Forms.LinkLabel]::new()
     $reply.Name = 'ReplyLink'
-    $reply.Text = 'Відповісти'
+    $reply.Text = 'ВІДПОВІСТИ'
+    $reply.Font = Get-ChatFont Label
     $reply.LinkColor = $chatColors.Accent
-    $reply.AutoSize = $true
-    $reply.Location = [Drawing.Point]::new($left,$top)
+    $reply.ActiveLinkColor = $chatColors.Accent
+    $reply.LinkBehavior = 'HoverUnderline'
+    $reply.TextAlign = 'MiddleRight'
+    $linkWidth = [Math]::Min($width,[Windows.Forms.TextRenderer]::MeasureText($reply.Text,$reply.Font).Width + 4)
+    $reply.SetBounds(($left + $width - $linkWidth),$top,$linkWidth,$height)
     $toast.Controls.Add($reply)
 
-    $sendReply = [OfficeChatButton]::new()
-    Set-ChatButtonStyle $sendReply -Primary
+    $sendReply = [OfficeChatGlyphButton]::new()
+    Set-ChatIconButton $sendReply 'Send' 'Надіслати'
     $sendReply.Name = 'ReplySend'
-    $sendReply.Text = 'Надіслати'
     $sendReply.Visible = $false
     $toast.Controls.Add($sendReply)
-    $buttonWidth = $sendReply.GetPreferredSize([Drawing.Size]::Empty).Width
-    $sendReply.SetBounds(($left + $width - $buttonWidth),$top,$buttonWidth,$height)
     $sendReply.Tag = $message
 
-    $editor = [Windows.Forms.TextBox]::new()
+    $editor = [OfficeChatDraft]::new()
     $editor.Name = 'ReplyDraft'
     $editor.AccessibleName = 'Текст відповіді'
+    $editor.BorderStyle = 'None'
+    $editor.Font = $toast.Font
+    $editor.ForeColor = $chatColors.Ink
+    $editor.BackColor = $toast.BackColor
+    $editor.HintColor = $chatColors.Muted
     $editor.Visible = $false
-    $editor.SetBounds($left,$top,($width - $buttonWidth - 4),$height)
+    $editor.Left = $left
     $toast.Controls.Add($editor)
     $feedback = [Windows.Forms.Label]::new()
     $feedback.Name = 'ReplyError'
     $feedback.AccessibleRole = 'Alert'
     $feedback.AutoSize = $true
     $feedback.MaximumSize = [Drawing.Size]::new($width,0)
-    $feedback.Location = [Drawing.Point]::new($left,($top + $height + 2))
+    $feedback.Left = $left
     $feedback.Visible = $false
     $toast.Controls.Add($feedback)
     $editor.Add_TextChanged({ param($field,$e)
         $field.Parent.Controls['ReplySend'].Enabled = -not [string]::IsNullOrWhiteSpace($field.Text)
+        $feedback = $field.Parent.Controls['ReplyError']
+        if ($feedback.Visible) {
+            $window = $field.FindForm()
+            $normalHeight = [int]$feedback.Tag
+            $feedback.Visible = $false
+            $feedback.Text = ''
+            Set-ToastHeight $window $normalHeight
+        }
     })
     $sendReply.Enabled = $false
     $reply.Add_LinkClicked({ param($link,$e)
         $window = $link.FindForm()
+        if ($window.Composing) { return }
         $window.BeginReply()
-        $link.Visible = $false
+        $graphics = $window.CreateGraphics()
+        try { $extra = [int][Math]::Round(32 * $graphics.DpiY / 96) } finally { $graphics.Dispose() }
         $field = $window.Controls['ReplyDraft']
         $action = $window.Controls['ReplySend']
+        $feedback = $window.Controls['ReplyError']
+        $side = [Math]::Max($link.Height,$extra)
+        $center = $link.Top + [int](($link.Height + $extra) / 2)
+        $action.SetBounds(($link.Right - $side),($center - [int]($side / 2)),$side,$side)
+        $field.SetBounds($field.Left,($center - [int]($field.PreferredHeight / 2)),($action.Left - $field.Left),$field.PreferredHeight)
+        Set-ToastHeight $window ($window.Height + $extra)
+        $feedback.Top = $link.Bottom + $extra
+        $feedback.Tag = $window.Height
+        $link.Visible = $false
         $field.Visible = $action.Visible = $true
         $window.AcceptButton = $action
         [void]$field.Focus()
@@ -1826,8 +1862,8 @@ function Add-ToastReply($toast,$message,$left,$top,$width,$height) {
             $feedback = $window.Controls['ReplyError']
             $feedback.Text = $_.Exception.Message
             $feedback.Visible = $true
-            $window.Height = $feedback.Bottom + $feedback.Left
-            Place-ChatWindow $window ([Windows.Forms.Screen]::FromControl($window).WorkingArea)
+            $newHeight = [Math]::Max([int]$feedback.Tag,($feedback.Bottom + $feedback.Left))
+            Set-ToastHeight $window $newHeight
             [void]$field.Focus()
             return
         }
@@ -1851,15 +1887,16 @@ function Show-Incoming($message) {
     $area = [Windows.Forms.Screen]::FromPoint([Windows.Forms.Cursor]::Position).WorkingArea
     $toast.Location = $area.Location
     $lineHeight = $toast.Font.Height
-    $pad = [Math]::Max(8,[int]($lineHeight / 2))
-    $actionSize = [Math]::Max(28,$lineHeight + 8)
-    $left = $pad
+    $graphics = [Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+    try { $scale = $graphics.DpiX / 96.0 } finally { $graphics.Dispose() }
+    $pad = [int](6 * $scale)
+    $left = [int](12 * $scale)
+    $actionSize = [Math]::Max($lineHeight + 2,[int](22 * $scale))
     $fullText = [regex]::Replace([string]$message.text,'\r\n|\r|\n',[Environment]::NewLine)
-    $textWidth = [Windows.Forms.TextRenderer]::MeasureText($fullText,$toast.Font,[Drawing.Size]::Empty,'NoPrefix').Width
-    $senderWidth = [Windows.Forms.TextRenderer]::MeasureText($senderName,(Get-ChatFont Heading)).Width
-    $width = $left + $pad + [Math]::Max($textWidth + 4,$senderWidth + 2 * $actionSize)
-    $width = [Math]::Min([Math]::Min($lineHeight * 23,$area.Width - 24),[Math]::Max(220,$width))
-    $bodyWidth = $width - $left - $pad
+    $nameFont = Get-ChatFont Label
+
+    $width = [Math]::Min([int](320 * $scale),$area.Width - 24)
+    $bodyWidth = $width - 2 * $left
     $toast.Width = $width
     $toast.Tag = [string]$message.id
     $openMessage = {
@@ -1924,10 +1961,10 @@ function Show-Incoming($message) {
     $heading.AccessibleName = "$senderName — Відкрити в журналі"
     $heading.UseMnemonic = $false
     $heading.AutoEllipsis = $true
-    $heading.SetBounds(0,0,[Math]::Min($senderWidth,$bodyWidth - 2 * $actionSize),$actionSize)
+    $heading.SetBounds(0,0,($bodyWidth - 2 * $actionSize),$actionSize)
     $heading.TextAlign = 'MiddleLeft'
     $heading.Text = $senderName
-    $heading.Font = Get-ChatFont Heading
+    $heading.Font = $nameFont
     $heading.LinkBehavior = 'HoverUnderline'
     $heading.LinkColor = $chatColors.Ink
     $heading.ActiveLinkColor = $chatColors.Accent

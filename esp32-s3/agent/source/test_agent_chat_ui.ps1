@@ -371,15 +371,15 @@ public static class ToastCaretProbe {
     Check $journalLink.Visible 'Expanded header missing journal'
     ([Windows.Forms.IButtonControl]$journalLink).PerformClick()
     Check ([object]::ReferenceEquals($firstJournal,$historyWindow)) 'Header opened a duplicate journal'
-    $historyWindow.CaptionStrip.Controls['WindowMaximize'].PerformClick()
+    $historyWindow.WindowState = 'Maximized'
     Check ($historyWindow.WindowState -eq 'Maximized' -and $null -eq $historyWindow.Region) 'Journal maximize'
-    $historyWindow.CaptionStrip.Controls['WindowMaximize'].PerformClick()
+    $historyWindow.WindowState = 'Normal'
     Check ($historyWindow.WindowState -eq 'Normal' -and $null -eq $historyWindow.Region) 'Journal restore reintroduced a binary clipping region'
-    $historyWindow.CaptionStrip.Controls['WindowMinimize'].PerformClick()
+    $historyWindow.WindowState = 'Minimized'
     Check ($historyWindow.WindowState -eq 'Minimized') 'Journal minimize'
     Show-History
     Check ($historyWindow.WindowState -eq 'Normal') 'Reopening minimized journal'
-    $historyWindow.CaptionStrip.Controls['WindowClose'].PerformClick()
+    $historyWindow.Close()
     Check ($null -eq $historyWindow) 'Journal close action'
     $popup.Close()
     $emoji = '👩🏽‍💻'

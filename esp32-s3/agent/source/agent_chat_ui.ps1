@@ -525,12 +525,14 @@ public sealed class OfficeChatCaption : Label {
 
 public class OfficeChatWindow : Form {
     public OfficeChatWindow() { SetStyle(ControlStyles.ResizeRedraw, true); }
+    public OfficeChatWindow(bool nativeCaption) : this() { NativeCaption = nativeCaption; }
+    public bool NativeCaption { get; private set; }
     public Action<IntPtr, bool> TaskbarIdentity { get; set; }
     public Control CaptionStrip { get; set; }
     public Control MaximizeAction { get; set; }
     public bool MovingOrSizing { get; private set; }
     protected override CreateParams CreateParams {
-        get { var cp = base.CreateParams; cp.Style &= ~0x00C00000; return cp; } // WS_CAPTION
+        get { var cp = base.CreateParams; if (!NativeCaption) cp.Style &= ~0x00C00000; return cp; } // WS_CAPTION
     }
     protected override void OnResizeBegin(EventArgs e) { MovingOrSizing = true; base.OnResizeBegin(e); }
     protected override void OnResizeEnd(EventArgs e) { MovingOrSizing = false; base.OnResizeEnd(e); }
@@ -560,7 +562,7 @@ public class OfficeChatWindow : Form {
     protected override void WndProc(ref Message m) {
         if (m.Msg == 0x0002 && TaskbarIdentity != null) TaskbarIdentity(m.HWnd, false); // WM_DESTROY
         // Keep the native sizing style for keyboard commands and snap, but draw to the edge.
-        if (m.Msg == 0x83 && WindowState == FormWindowState.Normal) {
+        if (!NativeCaption && m.Msg == 0x83 && WindowState == FormWindowState.Normal) {
             // Our client area includes the frame. Discard stale client pixels on resize.
             const int WVR_REDRAW = 0x0300;
             m.Result = m.WParam == IntPtr.Zero ? IntPtr.Zero : (IntPtr)WVR_REDRAW;
@@ -1018,6 +1020,7 @@ function Add-ChatWindowCaption([OfficeChatWindow]$window,[switch]$TitleInContent
         $window.Icon = $windowIcon
         $window.Add_Disposed({ $windowIcon.Dispose() }.GetNewClosure())
     }
+    if ($window.NativeCaption) { return }
     $strip = [OfficeChatCaption]::new()
     $strip.Name = 'WindowCaption'
     $strip.AccessibleName = $window.Text
@@ -2323,7 +2326,7 @@ function Show-History {
         $historyWindow.Activate()
         return
     }
-    $script:historyWindow = [OfficeChatWindow]::new()
+    $script:historyWindow = [OfficeChatWindow]::new($true)
     $historyWindow.Text = 'Журнал повідомлень'
     $historyWindow.Font = Get-ChatFont Body
     $historyWindow.AutoScaleMode = 'Dpi'
@@ -2495,7 +2498,6 @@ function Show-History {
         $script:historyCopy = $null
     })
     Add-ChatWindowCaption $historyWindow
-    $historyWindow.Height += $historyWindow.CaptionStrip.Height
     $historyWindow.Show()
     $historyList.BeginUpdate()
     try {

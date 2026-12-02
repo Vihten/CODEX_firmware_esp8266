@@ -84,6 +84,21 @@ try {
     $popup = Show-Incoming $message
     $file = $popup.Controls['ReceivedFile']
     $data = Get-ReceivedFileDrop $file
+    $script:opened = @()
+    function Open-ReceivedFile([string]$path) { $script:opened += $path }
+    function Send-FileMouse($label,$event,$button) {
+        $mouse = [Windows.Forms.MouseEventArgs]::new($button,1,3,3,0)
+        $method = [Windows.Forms.Control].GetMethod("OnMouse$event",[Reflection.BindingFlags]'Instance,NonPublic')
+        $method.Invoke($label,@($mouse))
+    }
+    $label = $file.Controls['FileName']
+    Send-FileMouse $label Down Left
+    Assert ($opened.Count -eq 0) 'Pressed file opened before release'
+    Send-FileMouse $label Up Left
+    Send-FileMouse $label Up Left
+    Send-FileMouse $label Down Right
+    Send-FileMouse $label Up Right
+    Assert ($opened.Count -eq 1 -and $opened[0] -ceq $path) 'File click opened the wrong path or opened twice'
     Assert ($file.Visible -and $data.GetFileDropList().Count -eq 1 -and $data.GetFileDropList()[0] -ceq $path) 'Native file drop did not contain downloaded file'
     Assert (-not $popup.Controls['MessageBody'].Visible -and $file.Top -ge $popup.CaptionStrip.Bottom) 'File-only toast layout'
     Save-Preview $popup toast

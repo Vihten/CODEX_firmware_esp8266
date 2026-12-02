@@ -2046,6 +2046,15 @@ function Get-ReceivedFileDrop($row) {
     return $data
 }
 
+function Open-ReceivedFile([string]$path) {
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $path
+    $info.UseShellExecute = $true
+    $info.Verb = 'open'
+    $app = [Diagnostics.Process]::Start($info)
+    if ($app) { $app.Dispose() }
+}
+
 function New-ReceivedFileRow {
     $row = [Windows.Forms.Panel]::new()
     $row.Name = 'ReceivedFile'
@@ -2057,7 +2066,7 @@ function New-ReceivedFileRow {
     $label.AutoEllipsis = $true
     $label.Font = Get-ChatFont Label
     $label.Padding = [Windows.Forms.Padding]::new(6,0,0,0)
-    $label.AccessibleDescription = 'Перетягніть файл, щоб скопіювати.'
+    $label.AccessibleDescription = 'Натисніть, щоб відкрити. Утримуйте та перетягніть, щоб скопіювати.'
     $tip = [Windows.Forms.ToolTip]::new()
     $tip.SetToolTip($label,$label.AccessibleDescription)
     $row.Add_Disposed({ $tip.Dispose() }.GetNewClosure())
@@ -2085,7 +2094,18 @@ function New-ReceivedFileRow {
         $source.Parent.Tag.DragBounds = [Drawing.Rectangle]::new(
             ($e.X - [int]($size.Width / 2)),($e.Y - [int]($size.Height / 2)),$size.Width,$size.Height)
     })
-    $label.Add_MouseUp({ param($source,$e) $source.Parent.Tag.DragBounds = $null })
+    $label.Add_MouseUp({ param($source,$e)
+        if ($e.Button -ne 'Left') { return }
+        $row = $source.Parent
+        $bounds = $row.Tag.DragBounds
+        $row.Tag.DragBounds = $null
+        if (-not $bounds -or -not $bounds.Contains($e.Location) -or -not $source.ClientRectangle.Contains($e.Location)) { return }
+        $path = Update-ReceivedFile $row
+        if ($path) {
+            try { Open-ReceivedFile $path }
+            catch { Show-ChatNotice 'Windows не вдалося відкрити файл. Перевірте програму для цього типу файлів.' $source.FindForm() }
+        }
+    })
     $label.Add_MouseMove({ param($source,$e)
         $row = $source.Parent
         if ($e.Button -ne 'Left' -or -not $row.Tag.DragBounds -or $row.Tag.DragBounds.Contains($e.Location)) { return }

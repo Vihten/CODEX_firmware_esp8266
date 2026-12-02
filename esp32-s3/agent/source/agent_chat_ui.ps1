@@ -619,12 +619,18 @@ public sealed class OfficeChatToast : OfficeChatWindow {
         }
         return text.Substring(0, boundary).TrimEnd() + "…";
     }
-    protected override bool ShowWithoutActivation { get { return true; } }
+    public bool Composing { get; private set; }
+    public void BeginReply() {
+        Composing = true;
+        UpdateStyles();
+        Activate();
+    }
+    protected override bool ShowWithoutActivation { get { return !Composing; } }
     protected override CreateParams CreateParams {
-        get { var cp = base.CreateParams; cp.ExStyle |= 0x08000080; return cp; }
+        get { var cp = base.CreateParams; cp.ExStyle |= 0x80; if (!Composing) cp.ExStyle |= 0x08000000; return cp; }
     }
     protected override void WndProc(ref Message m) {
-        if (m.Msg == 0x21) { m.Result = (System.IntPtr)3; return; }
+        if (!Composing && m.Msg == 0x21) { m.Result = (System.IntPtr)3; return; }
         base.WndProc(ref m);
     }
 }
@@ -770,15 +776,22 @@ function Initialize-Mailbox {
 }
 
 function Update-Send {
-    $selected = @($buttons.Values | Where-Object { $_.Checked -and $_.Enabled })
+    $hasRecipient = $hasPeer = $hasSelection = $false
+    foreach ($recipient in $buttons.Values) {
+        if ($recipient.Enabled) {
+            $hasRecipient = $true
+            if ($recipient -ne $board) { $hasPeer = $true }
+            if ($recipient.Checked) { $hasSelection = $true }
+        }
+    }
     $body = $draft.Text.Replace([Environment]::NewLine,"`n")
     $bytes = [Text.Encoding]::UTF8.GetByteCount($body)
     $counter.Text = "$bytes / 512 Б"
     $counter.Visible = $composerExpanded -and $bytes -ge 460
     $valid = $bytes -le 512 -and $body -notmatch '[\x00-\x09\x0b-\x1f\x7f]'
-    $writeAll.Enabled = @($buttons.Values | Where-Object Enabled).Count -gt 0
-    $writePeers.Enabled = @($buttons.Values | Where-Object { $_.Enabled -and $_ -ne $board }).Count -gt 0
-    $send.Enabled = $selected.Count -gt 0 -and $valid -and -not [string]::IsNullOrWhiteSpace($body)
+    $writeAll.Enabled = $hasRecipient
+    $writePeers.Enabled = $hasPeer
+    $send.Enabled = $hasSelection -and $valid -and -not [string]::IsNullOrWhiteSpace($body)
 }
 
 function Get-TrustRoster {
@@ -1143,16 +1156,25 @@ function Update-Seats {
     if ($snapshot.self_id -and $snapshot.self_name -and -not ($rows | Where-Object { $_.id -eq $snapshot.self_id })) {
         $rows += [pscustomobject]@{id=$snapshot.self_id;name=$snapshot.self_name;online=$true}
     }
+    # Count IDs once per fresh snapshot, including rows outside the named seats.
+    $idCounts = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
+    foreach ($row in $rows) {
+        if ($row.id) { $idCounts[[string]$row.id]++ }
+    }
     foreach ($seat in $seats) {
         $button = $buttons[$seat.Name]
         $names = @($seat.Name) + $seat.Aliases
-        $peers = @($rows | Where-Object { $_.id -and $_.id -ne 'board' -and $names -contains ([string]$_.name).Trim() })
+        $peers = @(foreach ($row in $rows) {
+            if ($row.id -and $row.id -ne 'board' -and $names -contains ([string]$row.name).Trim()) { $row }
+        })
         $id = $null
         $fingerprint = $null
         $state = 'Поза мережею'
         $enabled = $false
-        if (-not $peers.Count -and ($snapshot.candidates | Where-Object { $names -contains $_.name })) {
-            $state = 'Не перевірено'
+        if (-not $peers.Count) {
+            foreach ($candidate in $snapshot.candidates) {
+                if ($names -contains $candidate.name) { $state = 'Не перевірено'; break }
+            }
         }
         if ($peers.Count -gt 1) { $state = "Неоднозначне ім’я" }
         elseif ($peers.Count -eq 1) {
@@ -1161,7 +1183,7 @@ function Update-Seats {
             elseif ((Test-CandidateConflict $snapshot $peers[0])) { $state = 'Ключ змінено' }
             elseif ($peers[0].trusted -isnot [bool] -or -not $peers[0].trusted -or
                     -not (Test-BindingMatches $peers[0]) -or
-                    @($rows | Where-Object { $_.id -ceq $id }).Count -ne 1) { $state = 'Не перевірено' }
+                    $idCounts[$id] -ne 1) { $state = 'Не перевірено' }
             elseif ($peers[0].online -is [bool]) {
                 $state = if ($peers[0].online) { 'У мережі' } else { 'Очікує мережу' }
                 $fingerprint = $peers[0].fingerprint
@@ -1179,7 +1201,7 @@ function Update-Seats {
         $button.Text = $seat.Name + [Environment]::NewLine + $state
         $button.AccessibleName = $seat.Name + ', ' + $state
     }
-    $boardRows = @($snapshot.agents | Where-Object { $_.id -ceq 'board' })
+    $boardRows = @(foreach ($row in $snapshot.agents) { if ($row.id -ceq 'board') { $row } })
     $board.Enabled = $snapshot.self_id -and $boardRows.Count -eq 1 -and $boardRows[0].online -is [bool] -and $boardRows[0].online
     if ($recoveredPath -and $lastDelivery -and $lastDelivery.states['board'] -ceq 'delivered') { $board.Enabled = $false }
     if (-not $board.Enabled) { $board.Checked = $false }
@@ -1259,6 +1281,27 @@ function Show-DeliveryResults {
     [void]$deliveryLink.Focus()
 }
 
+function Write-ChatOutgoingEnvelope([string[]]$RecipientIds, [string]$Text) {
+    $body = $Text.Replace([Environment]::NewLine,"`n")
+    if ([string]::IsNullOrWhiteSpace($body) -or [Text.Encoding]::UTF8.GetByteCount($body) -gt 512 -or
+        $body -match '[\x00-\x09\x0b-\x1f\x7f]') { throw 'Перевірте текст повідомлення (до 512 байтів).' }
+    if (-not $RecipientIds.Count) { throw 'Оберіть отримувача.' }
+    foreach ($recipient in $RecipientIds) {
+        if ($recipient -cnotmatch '\A([0-9A-F]{8}|board)\z') { throw 'Невідомий отримувач.' }
+    }
+    $outbox = Join-Path $MailboxRoot 'outbox'
+    $count = @([IO.Directory]::EnumerateFiles($outbox,'*.json') | Select-Object -First 32).Count
+    if ($count -ge 32) { throw 'Чергу заповнено. Спробуйте пізніше.' }
+    $id = [guid]::NewGuid().ToString()
+    $path = Join-Path $outbox "$id.json"
+    try {
+        $json = @{id=$id;recipient_ids=$RecipientIds;text=$body} | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText("$path.tmp",$json,(New-Object Text.UTF8Encoding($false)))
+        [IO.File]::Move("$path.tmp",$path)
+    } finally { [IO.File]::Delete("$path.tmp") }
+    return $id
+}
+
 function Submit-Draft {
     $chosen = @($buttons.Values | Where-Object Checked | ForEach-Object Tag | Sort-Object -Unique)
     Update-Seats
@@ -1267,14 +1310,8 @@ function Submit-Draft {
         $status.Text = 'Перевірте вибір отримувачів.'
         return
     }
-    $id = [guid]::NewGuid().ToString()
-    $path = Join-Path $MailboxRoot "outbox\$id.json"
     try {
-        $count = @([IO.Directory]::EnumerateFiles((Join-Path $MailboxRoot 'outbox'),'*.json') | Select-Object -First 32).Count
-        if ($count -ge 32) { $status.Text = 'Чергу заповнено. Спробуйте пізніше.'; return }
-        $json = @{id=$id;recipient_ids=$ids;text=$draft.Text.Replace([Environment]::NewLine,"`n")} | ConvertTo-Json -Compress
-        [IO.File]::WriteAllText("$path.tmp",$json,(New-Object Text.UTF8Encoding($false)))
-        [IO.File]::Move("$path.tmp",$path)
+        $id = Write-ChatOutgoingEnvelope $ids $draft.Text
         if ($script:recoveredPath) {
             [IO.File]::Delete($script:recoveredPath)
             $script:recoveredPath = $null
@@ -1291,9 +1328,8 @@ function Submit-Draft {
             try { Set-ComposerMode $true } finally { $main.ResumeLayout($true) }
         }
     } catch {
-        $status.Text = 'Запис не вдався. Спробуйте ще раз.'
-    } finally {
-        if ([IO.File]::Exists("$path.tmp")) { [IO.File]::Delete("$path.tmp") }
+        $status.Text = if ($_.Exception.Message -eq 'Чергу заповнено. Спробуйте пізніше.') { $_.Exception.Message }
+                       else { 'Запис не вдався. Спробуйте ще раз.' }
     }
 }
 
@@ -1403,8 +1439,13 @@ function Open-ChatWindow {
     if (-not $form.Visible) {
         # Keep a dragged window where the user left it. Recover if its monitor disappeared.
         $caption = [Drawing.Rectangle]::new($form.Left, $form.Top, $form.Width, $form.CaptionStrip.Height)
-        $reachable = [Windows.Forms.Screen]::AllScreens | Where-Object { $_.WorkingArea.IntersectsWith($caption) }
-        if (-not $script:chatPositioned -or -not $reachable) {
+        $reachable = $false
+        if ($script:chatPositioned) {
+            foreach ($screen in [Windows.Forms.Screen]::AllScreens) {
+                if ($screen.WorkingArea.IntersectsWith($caption)) { $reachable = $true; break }
+            }
+        }
+        if (-not $reachable) {
             $area = [Windows.Forms.Screen]::FromPoint([Windows.Forms.Cursor]::Position).WorkingArea
             $form.Location = [Drawing.Point]::new($area.Left + [Math]::Max(0, [int](($area.Width - $form.Width)/2)),
                 $area.Top + [Math]::Max(0, [int](($area.Height - $form.Height)/2)))
@@ -1430,7 +1471,9 @@ function New-ChatWindow {
     $form.MaximizeBox = $false
     $form.StartPosition = 'Manual'
     $form.Padding = [Windows.Forms.Padding]::new(12,4,12,10)
+    $form.SuspendLayout()
     $script:main = New-ChatGrid
+    $main.SuspendLayout()
     $form.Controls.Add($main)
     foreach ($height in 40,156,0,52,0) {
         [void]$main.RowStyles.Add((New-Object Windows.Forms.RowStyle('Absolute',$height)))
@@ -1498,6 +1541,7 @@ function New-ChatWindow {
     }
     $main.Controls.Add($presenceRow,0,0)
     $script:grid = New-ChatGrid
+    $grid.SuspendLayout()
     $grid.BackColor = $chatColors.Surface
     $grid.Padding = [Windows.Forms.Padding]::new(8)
     $main.Controls.Add($grid,0,1)
@@ -1661,6 +1705,9 @@ function New-ChatWindow {
     })
     Add-ChatWindowCaption $form
     $form.CaptionStrip.Font = Get-ChatFont Heading
+    $grid.ResumeLayout($false)
+    $main.ResumeLayout($false)
+    $form.ResumeLayout($true)
     Set-ComposerMode $false
     Update-Seats
 }
@@ -1707,6 +1754,85 @@ function New-ChatCopyAction([Windows.Forms.TextBox]$source) {
         $sender.Tag.Timer.Start()
     })
     $button
+}
+
+function Test-ToastReplySender($message) {
+    if ($message.sender_id -isnot [string] -or $message.sender_id -cnotmatch '\A[0-9A-F]{8}\z' -or
+        -not (Test-PeerFingerprint $message.sender_fingerprint)) { return $false }
+    $snapshot = Get-TrustRoster
+    if ($snapshot.self_id -cnotmatch '\A[0-9A-F]{8}\z' -or -not (Test-PeerFingerprint $snapshot.self_fingerprint) -or
+        $snapshot.self_id -ceq $message.sender_id -or $snapshot.self_fingerprint -ceq $message.sender_fingerprint) { return $false }
+    $matches = @($snapshot.agents | Where-Object { $_.id -ceq $message.sender_id })
+    if ($matches.Count -ne 1) { return $false }
+    $peer = $matches[0]
+    return $peer.fingerprint -ceq $message.sender_fingerprint -and $peer.trusted -is [bool] -and $peer.trusted -and
+        $peer.online -is [bool] -and (Test-BindingMatches $peer) -and -not (Test-CandidateConflict $snapshot $peer)
+}
+
+function Add-ToastReply($toast,$message,$left,$top,$width,$height) {
+    $reply = [Windows.Forms.LinkLabel]::new()
+    $reply.Name = 'ReplyLink'
+    $reply.Text = 'Відповісти'
+    $reply.LinkColor = $chatColors.Accent
+    $reply.AutoSize = $true
+    $reply.Location = [Drawing.Point]::new($left,$top)
+    $toast.Controls.Add($reply)
+
+    $sendReply = [OfficeChatButton]::new()
+    Set-ChatButtonStyle $sendReply -Primary
+    $sendReply.Name = 'ReplySend'
+    $sendReply.Text = 'Надіслати'
+    $sendReply.Visible = $false
+    $toast.Controls.Add($sendReply)
+    $buttonWidth = $sendReply.GetPreferredSize([Drawing.Size]::Empty).Width
+    $sendReply.SetBounds(($left + $width - $buttonWidth),$top,$buttonWidth,$height)
+    $sendReply.Tag = $message
+
+    $editor = [Windows.Forms.TextBox]::new()
+    $editor.Name = 'ReplyDraft'
+    $editor.AccessibleName = 'Текст відповіді'
+    $editor.Visible = $false
+    $editor.SetBounds($left,$top,($width - $buttonWidth - 4),$height)
+    $toast.Controls.Add($editor)
+    $feedback = [Windows.Forms.Label]::new()
+    $feedback.Name = 'ReplyError'
+    $feedback.AccessibleRole = 'Alert'
+    $feedback.AutoSize = $true
+    $feedback.MaximumSize = [Drawing.Size]::new($width,0)
+    $feedback.Location = [Drawing.Point]::new($left,($top + $height + 2))
+    $feedback.Visible = $false
+    $toast.Controls.Add($feedback)
+    $editor.Add_TextChanged({ param($field,$e)
+        $field.Parent.Controls['ReplySend'].Enabled = -not [string]::IsNullOrWhiteSpace($field.Text)
+    })
+    $sendReply.Enabled = $false
+    $reply.Add_LinkClicked({ param($link,$e)
+        $window = $link.FindForm()
+        $window.BeginReply()
+        $link.Visible = $false
+        $field = $window.Controls['ReplyDraft']
+        $action = $window.Controls['ReplySend']
+        $field.Visible = $action.Visible = $true
+        $window.AcceptButton = $action
+        [void]$field.Focus()
+    })
+    $sendReply.Add_Click({ param($action,$e)
+        $window = $action.FindForm()
+        $field = $window.Controls['ReplyDraft']
+        try {
+            if (-not (Test-ToastReplySender $action.Tag)) { throw 'Перевірте довіру до відправника.' }
+            [void](Write-ChatOutgoingEnvelope -RecipientIds @($action.Tag.sender_id) -Text $field.Text)
+        } catch {
+            $feedback = $window.Controls['ReplyError']
+            $feedback.Text = $_.Exception.Message
+            $feedback.Visible = $true
+            $window.Height = $feedback.Bottom + $feedback.Left
+            Place-ChatWindow $window ([Windows.Forms.Screen]::FromControl($window).WorkingArea)
+            [void]$field.Focus()
+            return
+        }
+        $window.Close()
+    })
 }
 
 function Show-Incoming($message) {
@@ -1768,7 +1894,9 @@ function Show-Incoming($message) {
     [void]$body.Handle
     $rowHeight = [Math]::Max($lineHeight,$body.PreferredHeight)
     $maxHeight = [Math]::Min($area.Height - 24,[Math]::Max(100,[int]($area.Height / 3)))
-    $maxLines = [Math]::Max(2,[Math]::Min(8,[Math]::Floor(($maxHeight - $body.Top - $pad) / $rowHeight)))
+    $canReply = Test-ToastReplySender $message
+    $replyHeight = if ($canReply) { $actionSize + 4 } else { 0 }
+    $maxLines = [Math]::Max(2,[Math]::Min(8,[Math]::Floor(($maxHeight - $body.Top - $pad - $replyHeight) / $rowHeight)))
     $shortened = $body.GetFirstCharIndexFromLine($maxLines) -ge 0
     if ($shortened) {
         # Reserve one line for the journal link and room for the ellipsis.
@@ -1818,6 +1946,10 @@ function Show-Incoming($message) {
         $toast.Controls.Add($link)
         $bottom = $link.Bottom
     }
+    if ($canReply) {
+        Add-ToastReply $toast $message $left ($bottom + 4) $bodyWidth $actionSize
+        $bottom += $replyHeight
+    }
     $toast.Height = $pad + $bottom
     Place-ChatWindow $toast $area
     $toast.Show()
@@ -1828,6 +1960,7 @@ function Show-Incoming($message) {
 function Receive-Incoming {
     if ($script:popup -and $script:popup.IsDisposed) { $script:popup = $null }
     if ($script:popup) {
+        if ($script:popup.Composing) { return }
         $body = $script:popup.Controls['MessageBody']
         if ($script:popup.MovingOrSizing -or $body.Capture -or ($body.SelectionLength -gt 0 -and $script:popup.Bounds.Contains([Windows.Forms.Cursor]::Position))) {
             $script:hideAt = [datetime]::UtcNow.AddSeconds(8)

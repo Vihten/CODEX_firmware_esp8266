@@ -1,6 +1,7 @@
 ﻿#requires -Version 5.1
 [CmdletBinding()]
-param([string]$MailboxRoot = (Join-Path $env:LOCALAPPDATA 'CodexLanAgent\chat'), [Threading.WaitHandle]$ChatStopEvent)
+param([string]$MailboxRoot = (Join-Path $env:LOCALAPPDATA 'CodexLanAgent\chat'), [Threading.WaitHandle]$ChatStopEvent,
+      [Threading.WaitHandle]$ChatOpenEvent, [switch]$ShowComposer)
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 if (-not ('OfficeChatToast' -as [type])) {
@@ -2540,8 +2541,14 @@ if ($MyInvocation.InvocationName -ne '.') {
         $timer = New-Object Windows.Forms.Timer
         $timer.Interval = 1500
         $timer.Add_Tick({ Update-TrayCheckFeedback $menu.Items['UpdateCheck'] $tray })
-        $timer.Add_Tick({ if ($ChatStopEvent -and $ChatStopEvent.WaitOne(0)) { [Windows.Forms.Application]::ExitThread(); return }; if ($form.Visible) { Update-Seats; Update-DeliveryView }; Receive-Incoming })
+        $timer.Add_Tick({
+            if ($ChatStopEvent -and $ChatStopEvent.WaitOne(0)) { [Windows.Forms.Application]::ExitThread(); return }
+            if ($ChatOpenEvent -and $ChatOpenEvent.WaitOne(0)) { Open-ChatWindow }
+            if ($form.Visible) { Update-Seats; Update-DeliveryView }
+            Receive-Incoming
+        })
         $timer.Start()
+        if ($ShowComposer -and (-not $ChatStopEvent -or -not $ChatStopEvent.WaitOne(0))) { Open-ChatWindow }
         [Windows.Forms.Application]::Run()
     } finally {
         try {

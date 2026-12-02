@@ -1081,6 +1081,49 @@ function Show-AgentChatPairing($Root,$EndpointPath) {
     }
 }
 
+function Get-ChatOpenEventName([string]$Root) {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $name = "Local\LedForgeChatOpen-$sid"
+    $profileData = [Environment]::GetFolderPath('LocalApplicationData','DoNotVerify')
+    $path = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+    if ($profileData -and $path -ieq (Join-Path $profileData 'CodexLanAgent\chat')) { return $name }
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($path.ToUpperInvariant())
+        return "$name-$([BitConverter]::ToString($hash.ComputeHash($bytes),0,8))"
+    } finally { $hash.Dispose() }
+}
+
+function Start-ChatTrayRole($Directory,$Root,$Stop) {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $security = [Security.AccessControl.EventWaitHandleSecurity]::new()
+    $security.SetOwner($sid)
+    $security.SetAccessRuleProtection($true,$false)
+    $security.AddAccessRule([Security.AccessControl.EventWaitHandleAccessRule]::new($sid,'FullControl','Allow'))
+    $created = $false
+    $open = [Threading.EventWaitHandle]::new($false,'AutoReset',(Get-ChatOpenEventName $Root),[ref]$created,$security)
+    try {
+        # Windows ignores the supplied descriptor when a sender still holds the old event.
+        if (-not $created) {
+            $acl = $open.GetAccessControl()
+            $sidType = [Security.Principal.SecurityIdentifier]
+            $rules = $acl.GetAccessRules($true,$true,$sidType)
+            if (-not $acl.GetOwner($sidType).Equals($sid) -or $rules.Count -ne 1 -or
+                -not $rules[0].IdentityReference.Equals($sid) -or $rules[0].AccessControlType -ne 'Allow') {
+                throw 'Unexpected chat reopen event permissions'
+            }
+        }
+        $handles = [Threading.WaitHandle[]]@($Stop,$open)
+        $showComposer = $false
+        while (-not $Stop.WaitOne(0)) {
+            & (Join-Path $Directory 'agent_chat_ui.ps1') -MailboxRoot $Root -ChatStopEvent $Stop -ChatOpenEvent $open -ShowComposer:$showComposer
+            # Exit returned the message pump. Only this background tray role waits.
+            if ([Threading.WaitHandle]::WaitAny($handles) -eq 0) { break }
+            $showComposer = $true
+        }
+    } finally { $open.Dispose() }
+}
+
 function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$env:COMPUTERNAME,[hashtable]$PeerOptions=@{},[string]$LogPath='') {
     Initialize-ChatMailbox $Root
     $lockPath = Join-Path $Root 'worker.lock'
@@ -1106,7 +1149,7 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                 . (Join-Path $directory 'agent_update.ps1')
                 . (Join-Path $directory 'agent_chat_ipc.ps1')
                 if ($role -eq 'tray') {
-                    & (Join-Path $directory 'agent_chat_ui.ps1') -MailboxRoot $root -ChatStopEvent $stop
+                    Start-ChatTrayRole $directory $root $stop
                     return
                 }
                 $version = $null

@@ -9,7 +9,8 @@ param(
     [ValidateRange(1, 65535)] [int]$DirectHttpPort = 80,
     [string]$LogPath = '',
     [ValidatePattern('\A[a-zA-Z0-9_-]+\z')]
-    [string]$InstanceName = 'LEDForgeCodexLanAgentSupervisor'
+    [string]$InstanceName = 'LEDForgeCodexLanAgentSupervisor',
+    [switch]$OpenOfficeChat
 )
 
 function Start-AgentUpdateDownloader([string]$Root, [bool]$Direct = $false) {
@@ -73,6 +74,11 @@ function Start-AgentUpdateDownloader([string]$Root, [bool]$Direct = $false) {
 }
 
 $ErrorActionPreference = 'Stop'
+if ($OpenOfficeChat) {
+    . (Join-Path $PSScriptRoot 'agent_update.ps1')
+    if (Open-AgentOfficeChat $PSScriptRoot) { exit 0 }
+    exit 1
+}
 $worker = Join-Path $PSScriptRoot 'codex_lan_agent.ps1'
 if (-not (Test-Path -LiteralPath $worker)) { throw "Missing worker: $worker" }
 if ([string]::IsNullOrWhiteSpace($LogPath)) { $LogPath = Join-Path $PSScriptRoot 'agent.log' }
@@ -116,6 +122,10 @@ try {
         try { Repair-AgentGuiRecoveryTask $PSScriptRoot }
         catch { Add-Content -LiteralPath $LogPath -Value "Recovery launcher migration failed: $($_.Exception.Message)" }
         $updatesEnabled = Test-AgentUpdateReady $PSScriptRoot
+    }
+    if ($installedTray -and $InstanceName -eq 'LEDForgeCodexLanAgentSupervisor' -and $loadedHelper) {
+        try { Sync-AgentChatShortcut $PSScriptRoot }
+        catch { Add-Content -LiteralPath $LogPath -Value "Office chat shortcut unavailable: $($_.Exception.Message)" }
     }
     $arguments = @(
         '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden'

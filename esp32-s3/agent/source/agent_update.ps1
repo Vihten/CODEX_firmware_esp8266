@@ -738,7 +738,136 @@ function Remove-AgentStartupShortcut([string]$Root) {
     [IO.File]::Delete($path)
 }
 
+function Get-AgentChatLauncherContent([string]$Root) {
+    if ($Root -match '["%\r\n]') { throw 'Invalid launcher root' }
+    $exe = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    $script = Join-Path $Root 'start_agent_supervisor.ps1'
+    $command = ('"' + $exe + '" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $script + '" -OpenOfficeChat').Replace('"', '""')
+    @('Option Explicit', 'If WScript.Arguments.Count <> 0 Then WScript.Quit 64',
+      ('WScript.Quit CreateObject("WScript.Shell").Run("' + $command + '", 0, True)')) -join "`r`n"
+}
+
+function Get-AgentChatShortcutPath {
+    Join-Path ([Environment]::GetFolderPath('Programs')) 'Офісний чат.lnk'
+}
+
+function Sync-AgentChatShortcut([string]$Root, [switch]$Remove) {
+    Assert-AgentUninstallRoot $Root
+    $path = Get-AgentChatShortcutPath
+    $launcher = Join-Path $Root 'open_office_chat.vbs'
+    Assert-AgentPlainPath $path
+    Assert-AgentPlainPath $launcher
+    $content = Get-AgentChatLauncherContent $Root
+    $hasLauncher = [IO.File]::Exists($launcher)
+    $ownedLauncher = $hasLauncher -and [IO.File]::ReadAllText($launcher) -ceq $content
+    $shell = New-Object -ComObject WScript.Shell
+    try {
+        $link = $shell.CreateShortcut($path)
+        try {
+            $target = Join-Path $env:SystemRoot 'System32/wscript.exe'
+            $arguments = '//B //Nologo "' + $launcher + '"'
+            $hasLink = [IO.File]::Exists($path)
+            $ownedLink = $hasLink -and $link.TargetPath -ieq $target -and
+                $link.Arguments -ceq $arguments -and $link.WorkingDirectory -ieq $Root
+            if ($Remove) {
+                if ($ownedLink) { [IO.File]::Delete($path) }
+                if ($ownedLauncher) { [IO.File]::Delete($launcher) }
+                return
+            }
+            if (($hasLink -and -not $ownedLink) -or ($hasLauncher -and -not $ownedLauncher)) {
+                throw 'Office chat launcher name already in use'
+            }
+            if (-not $hasLauncher) {
+                $encoding = [Text.Encoding]::Unicode
+                $bytes = $encoding.GetPreamble() + $encoding.GetBytes($content)
+                $stream = [IO.File]::Open($launcher, 'CreateNew', 'Write', 'None')
+                try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+            }
+            if (-not $hasLink) {
+                $link.TargetPath = $target
+                $link.Arguments = $arguments
+                $link.WorkingDirectory = $Root
+                $link.Save()
+            }
+        } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($link) }
+    } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
+}
+
+function Test-AgentChatSingleton {
+    foreach ($name in @('Local\LEDForgeCodexLanAgentSupervisor', 'Local\LEDForgeCodexLanAgent')) {
+        $handle = $null
+        if ([Threading.Mutex]::TryOpenExisting($name, [ref]$handle)) {
+            $handle.Dispose()
+            return $true
+        }
+    }
+    return $false
+}
+
+function Start-AgentInstalledChatRoute([string]$Root) {
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    if ([IO.File]::Exists((Join-Path $Root 'start_agent_hidden.vbs'))) {
+        Assert-AgentGuiLauncher $Root
+        $info.FileName = Join-Path $env:SystemRoot 'System32/wscript.exe'
+        $info.Arguments = Get-AgentGuiLauncherArguments $Root
+    } else {
+        $path = Join-Path ([Environment]::GetFolderPath('Startup')) 'LED Forge Codex LAN Agent.lnk'
+        Assert-AgentPlainPath $path
+        if (-not [IO.File]::Exists($path)) { throw 'Missing installed startup route' }
+        $shell = New-Object -ComObject WScript.Shell
+        try {
+            $link = $shell.CreateShortcut($path)
+            try {
+                Assert-AgentAutostartOwner $Root $link
+                $info.FileName = $link.TargetPath
+                $info.Arguments = $link.Arguments
+            } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($link) }
+        } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
+    }
+    $info.WorkingDirectory = $Root
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    [Diagnostics.Process]::Start($info).Dispose()
+}
+
+function Open-AgentOfficeChat([string]$Root) {
+    Assert-AgentUninstallRoot $Root
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    # Two clicks can arrive before the supervisor has created its singleton.
+    # Keep one startup owner until the worker is ready or the retry budget ends.
+    $gate = [Threading.Mutex]::new($false, "Local\LedForgeChatStart-$sid")
+    $owner = $false
+    $started = $false
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $timeoutMs = 90000
+    try {
+        do {
+            $event = $null
+            if ([Threading.EventWaitHandle]::TryOpenExisting("Local\LedForgeChatOpen-$sid",
+                [Security.AccessControl.EventWaitHandleRights]::Modify, [ref]$event)) {
+                try { return $event.Set() } finally { $event.Dispose() }
+            }
+            if (-not $owner) {
+                try { $owner = $gate.WaitOne(0) }
+                catch [Threading.AbandonedMutexException] { $owner = $true }
+            }
+            if ($owner -and -not $started -and -not (Test-AgentChatSingleton)) {
+                Start-AgentInstalledChatRoute $Root
+                $started = $true
+            }
+            $remaining = $timeoutMs - $clock.ElapsedMilliseconds
+            if ($remaining -le 0) { break }
+            Start-Sleep -Milliseconds ([int][Math]::Min(500, $remaining))
+        } while ($clock.ElapsedMilliseconds -lt $timeoutMs)
+        return $false
+    } finally {
+        if ($owner) { $gate.ReleaseMutex() }
+        $gate.Dispose()
+    }
+}
+
 function Remove-AgentAutostart([string]$Root) {
+    Sync-AgentChatShortcut $Root -Remove
     Remove-AgentRecoveryTask $Root
     Remove-AgentStartupShortcut $Root
 }

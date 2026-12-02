@@ -3,6 +3,8 @@
 param([string]$MailboxRoot = (Join-Path $env:LOCALAPPDATA 'CodexLanAgent\chat'), [Threading.WaitHandle]$ChatStopEvent,
       [Threading.WaitHandle]$ChatOpenEvent, [switch]$ShowComposer)
 
+. (Join-Path $PSScriptRoot 'agent_update.ps1')
+. (Join-Path $PSScriptRoot 'agent_chat_ipc.ps1')
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 if (-not ('OfficeChatToast' -as [type])) {
     Add-Type -WarningAction SilentlyContinue -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition @"
@@ -251,7 +253,20 @@ public sealed class OfficeChatGlyphButton : Button {
         using (var pen = new Pen(ink,1.8f)) {
             pen.StartCap = pen.EndCap = LineCap.Round;
             pen.LineJoin = LineJoin.Round;
-            if (glyph == "Emoji") {
+            if (glyph == "Attach") {
+                g.TranslateTransform(12,12);
+                g.RotateTransform(35);
+                g.TranslateTransform(-12,-12);
+                g.DrawArc(pen,7,1,10,10,180,180);
+                g.DrawLine(pen,17,6,17,15);
+                g.DrawArc(pen,10,11.5f,7,7,0,180);
+                g.DrawLine(pen,10,15,10,6);
+                g.DrawArc(pen,10,4,4,4,180,180);
+                g.DrawLine(pen,14,6,14,14);
+                g.DrawLine(pen,7,6,7,15);
+            } else if (glyph == "Remove") {
+                g.DrawLine(pen,6,6,18,18); g.DrawLine(pen,6,18,18,6);
+            } else if (glyph == "Emoji") {
                 g.DrawEllipse(pen,2,2,20,20);
                 using (var dot = new SolidBrush(ink)) {
                     g.FillEllipse(dot,7,8,2.5f,2.5f); g.FillEllipse(dot,14.5f,8,2.5f,2.5f);
@@ -797,9 +812,14 @@ function Update-Send {
     $counter.Text = "$bytes / 512 Б"
     $counter.Visible = $composerExpanded -and $bytes -ge 460
     $valid = $bytes -le 512 -and $body -notmatch '[\x00-\x09\x0b-\x1f\x7f]'
-    $writeAll.Enabled = $hasRecipient
+    $writeAll.Enabled = $hasRecipient -and -not $pendingAttachment
     $writePeers.Enabled = $hasPeer
-    $send.Enabled = $hasSelection -and $valid -and -not [string]::IsNullOrWhiteSpace($body)
+    $hasContent = -not [string]::IsNullOrWhiteSpace($body)
+    if ($pendingAttachment) {
+        $hasContent = [IO.File]::Exists($pendingAttachment.Path)
+        $draftFileName.Text = if ($hasContent) { $pendingAttachment.Name } else { "Файл недоступний — $($pendingAttachment.Name)" }
+    }
+    $send.Enabled = $hasSelection -and $valid -and $hasContent
 }
 
 function Get-TrustRoster {
@@ -1226,7 +1246,7 @@ function Update-Seats {
         $button.AccessibleName = $seat.Name + ', ' + $state
     }
     $boardRows = @(foreach ($row in $snapshot.agents) { if ($row.id -ceq 'board') { $row } })
-    $board.Enabled = $snapshot.self_id -and $boardRows.Count -eq 1 -and $boardRows[0].online -is [bool] -and $boardRows[0].online
+    $board.Enabled = -not $pendingAttachment -and $snapshot.self_id -and $boardRows.Count -eq 1 -and $boardRows[0].online -is [bool] -and $boardRows[0].online
     if ($recoveredPath -and $lastDelivery -and $lastDelivery.states['board'] -ceq 'delivered') { $board.Enabled = $false }
     if (-not $board.Enabled) { $board.Checked = $false }
     if (-not $snapshot.self_id) { $presence.Text = 'Очікуємо список учасників' }
@@ -1335,7 +1355,13 @@ function Submit-Draft {
         return
     }
     try {
-        $id = Write-ChatOutgoingEnvelope $ids $draft.Text
+        if ($pendingAttachment) {
+            $body = $draft.Text.Replace([Environment]::NewLine,"`n")
+            if ([string]::IsNullOrWhiteSpace($body)) { $body = '' }
+            $id = New-ChatAttachmentDraft -Root $MailboxRoot -RecipientIds $ids -Text $body -SourcePath $pendingAttachment.Path -FileName $pendingAttachment.Name
+        } else {
+            $id = Write-ChatOutgoingEnvelope $ids $draft.Text
+        }
         if ($script:recoveredPath) {
             [IO.File]::Delete($script:recoveredPath)
             $script:recoveredPath = $null
@@ -1345,6 +1371,7 @@ function Submit-Draft {
         try {
             $script:deferComposerSize = $true
             Set-DeliveryView $id $ids $false
+            if ($pendingAttachment) { Set-DraftAttachment $null }
             $draft.Clear()
             $status.Text = ''
         } finally {
@@ -1352,13 +1379,14 @@ function Submit-Draft {
             try { Set-ComposerMode $true } finally { $main.ResumeLayout($true) }
         }
     } catch {
-        $status.Text = if ($_.Exception.Message -eq 'Чергу заповнено. Спробуйте пізніше.') { $_.Exception.Message }
+        $status.Text = if ($_.Exception.Message -in 'Outbox full','Чергу заповнено. Спробуйте пізніше.') { 'Чергу заповнено. Спробуйте пізніше.' }
+                       elseif ($pendingAttachment) { 'Не вдалося додати файл до черги. Перевірте доступ до файлу.' }
                        else { 'Запис не вдався. Спробуйте ще раз.' }
     }
 }
 
 function Restore-ChatDraft {
-    if ($draft.TextLength) {
+    if ($draft.TextLength -or $pendingAttachment) {
         Open-ChatWindow
         Set-ComposerMode $true
         $status.Text = 'Спершу завершіть поточну чернетку.'
@@ -1378,6 +1406,10 @@ function Restore-ChatDraft {
     if ($msg.text -isnot [string]) { return }
     Open-ChatWindow
     foreach ($button in $buttons.Values) { $button.Checked = $false }
+    if ($msg.attachment) {
+        $path = Get-ChatAttachmentPath $MailboxRoot $msg.id $msg.attachment
+        Set-DraftAttachment @{Name=$msg.attachment.name;Path=[string]$path}
+    }
     $draft.Text = $msg.text.Replace([string][char]10,[Environment]::NewLine)
     $script:recoveredPath = $entry.FullName
     Set-DeliveryView $msg.id $msg.recipient_ids $true
@@ -1408,6 +1440,26 @@ function Place-ChatWindow($window,$area) {
     $window.Location = New-Object Drawing.Point($x,$y)
 }
 
+function Set-DraftAttachment($file) {
+    $script:pendingAttachment = $file
+    $draftFileRow.Visible = [bool]$file
+    Update-Seats
+    Update-ComposerSize
+}
+
+function Select-DraftAttachment([string]$path) {
+    try {
+        $file = [IO.FileInfo]::new($path)
+        if (-not $file.Exists) { throw 'Файл недоступний. Оберіть інший.' }
+        if ($file.Length -gt 100MB) { throw 'Оберіть файл розміром до 100 МіБ.' }
+        if ($file.Name.Length -gt 120) { throw 'Скоротіть назву файлу до 120 символів.' }
+        if (-not (Test-ChatAttachmentName $file.Name)) { throw 'Перейменуйте файл і спробуйте ще раз.' }
+        if ($board.Checked) { throw 'Для файлу оберіть отримувачів без табло.' }
+        Set-DraftAttachment @{Path=$file.FullName;Name=$file.Name}
+        $status.Text = ''
+    } catch { $status.Text = $_.Exception.Message }
+}
+
 function Update-ComposerSize {
     if ($script:deferComposerSize -or $script:resizingComposer -or -not $form.CaptionStrip) { return }
     $script:resizingComposer = $true
@@ -1419,6 +1471,7 @@ function Update-ComposerSize {
             $height = $draft.Parent.Padding.Vertical + $draft.Parent.Margin.Vertical +
                 $draft.Parent.Controls['FieldIndicator'].Height + [Math]::Max($emojiButton.Height,$lines * $draft.LinePixels + 2)
         }
+        if ($composerExpanded -and $pendingAttachment) { $height += $draftFileRow.Height }
         $receiptHeight = if ($composerExpanded -and $lastDelivery) {
             $width = [Math]::Max(1,$main.ClientSize.Width - $deliveryResults.Margin.Horizontal)
             $deliveryResults.GetPreferredSize([Drawing.Size]::new($width,0)).Height + $deliveryResults.Margin.Vertical
@@ -1642,6 +1695,54 @@ function New-ChatWindow {
     $editor.Padding = [Windows.Forms.Padding]::new(12,6,8,4)
     $editor.BackColor = $chatColors.Surface
     $editor.Controls.Add($draft)
+    foreach ($target in $draft,$editor) {
+        $target.AllowDrop = $true
+        $target.Add_DragEnter({ param($source,$e)
+            if ($e.Data.GetDataPresent([Windows.Forms.DataFormats]::FileDrop) -and ($e.AllowedEffect -band [Windows.Forms.DragDropEffects]::Copy)) {
+                $e.Effect = [Windows.Forms.DragDropEffects]::Copy
+            }
+        })
+        $target.Add_DragDrop({ param($source,$e)
+            $paths = $e.Data.GetData([Windows.Forms.DataFormats]::FileDrop)
+            if ($paths.Count -eq 1) { Select-DraftAttachment $paths[0] }
+            else { $status.Text = 'Оберіть один файл.' }
+        })
+    }
+    $script:pendingAttachment = $null
+    $script:draftFileRow = [Windows.Forms.Panel]::new()
+    $draftFileRow.Dock = 'Bottom'
+    $draftFileRow.Height = 32
+    $draftFileRow.Visible = $false
+    $draftFileRow.BackColor = $chatColors.Soft
+    $script:draftFileName = New-ChatLabel ''
+    $draftFileName.AutoEllipsis = $true
+    $draftFileName.Padding = [Windows.Forms.Padding]::new(6,0,0,0)
+    $draftFileName.Font = Get-ChatFont Label
+    $draftFileName.UseMnemonic = $false
+    $draftFileRow.Controls.Add($draftFileName)
+    $removeFile = [OfficeChatGlyphButton]::new()
+    Set-ChatIconButton $removeFile 'Remove' 'Прибрати файл'
+    $removeFile.Dock = 'Right'
+    $removeFile.Width = 32
+    $removeFile.Add_Click({ Set-DraftAttachment $null; [void]$draft.Focus() })
+    $draftFileRow.Controls.Add($removeFile)
+    $editor.Controls.Add($draftFileRow)
+    $attachRail = [Windows.Forms.Panel]::new()
+    $attachRail.Dock = 'Right'
+    $attachRail.Width = 36
+    $editor.Controls.Add($attachRail)
+    $attach = [OfficeChatGlyphButton]::new()
+    Set-ChatIconButton $attach 'Attach' 'Прикріпити файл'
+    $attach.Dock = 'Top'
+    $attach.Height = 28
+    $attachRail.Controls.Add($attach)
+    $attach.Add_Click({
+        $picker = [Windows.Forms.OpenFileDialog]::new()
+        try {
+            $picker.Title = 'Прикріпити файл'
+            if ($picker.ShowDialog($form) -eq 'OK') { Select-DraftAttachment $picker.FileName }
+        } finally { $picker.Dispose() }
+    })
     $emojiRail = [Windows.Forms.Panel]::new()
     $emojiRail.Dock = 'Right'
     $emojiRail.Width = 40
@@ -1891,6 +1992,81 @@ function Add-ToastReply($toast,$message,$left,$top,$width,$height) {
     })
 }
 
+function Update-ReceivedFile($row) {
+    $message = $row.Tag.Message
+    $path = if ($message.attachment) {
+        Get-ChatAttachmentPath $MailboxRoot $message.id $message.attachment -Received
+    }
+    $label = $row.Controls['FileName']
+    $available = $path -and [IO.File]::Exists($path)
+    $label.Text = if ($available) { $message.attachment.name } else { "Файл недоступний — $($message.attachment.name)" }
+    $label.Cursor = if ($available) { [Windows.Forms.Cursors]::Hand } else { [Windows.Forms.Cursors]::Default }
+    $row.Controls['CopyFile'].Enabled = [bool]$available
+    if ($available) { return $path }
+}
+
+function Get-ReceivedFileDrop($row) {
+    $path = Update-ReceivedFile $row
+    if (-not $path) { return }
+    $data = [Windows.Forms.DataObject]::new()
+    $data.SetData([Windows.Forms.DataFormats]::FileDrop,$false,[string[]]@($path))
+    return $data
+}
+
+function New-ReceivedFileRow {
+    $row = [Windows.Forms.Panel]::new()
+    $row.Name = 'ReceivedFile'
+    $row.BackColor = $chatColors.Soft
+    $row.Tag = @{Message=$null;DragBounds=$null;Dragging=$false}
+    $label = New-ChatLabel ''
+    $label.Name = 'FileName'
+    $label.UseMnemonic = $false
+    $label.AutoEllipsis = $true
+    $label.Font = Get-ChatFont Label
+    $label.Padding = [Windows.Forms.Padding]::new(6,0,0,0)
+    $label.AccessibleDescription = 'Перетягніть файл, щоб скопіювати.'
+    $tip = [Windows.Forms.ToolTip]::new()
+    $tip.SetToolTip($label,$label.AccessibleDescription)
+    $row.Add_Disposed({ $tip.Dispose() }.GetNewClosure())
+    $row.Controls.Add($label)
+    $copy = [OfficeChatGlyphButton]::new()
+    Set-ChatIconButton $copy 'Copy' 'Копіювати файл'
+    $copy.Name = 'CopyFile'
+    $copy.Dock = 'Right'
+    $copy.Width = 32
+    $row.Controls.Add($copy)
+    $copy.Add_Click({ param($button,$e)
+        $data = Get-ReceivedFileDrop $button.Parent
+        if ($data) {
+            try {
+                [Windows.Forms.Clipboard]::SetDataObject($data,$true)
+                $button.Hint = 'Файл скопійовано'
+                $button.Glyph = 'Done'
+            } catch { Show-ChatNotice 'Не вдалося скопіювати файл. Спробуйте ще раз.' $button.FindForm() }
+        }
+    })
+    $label.Add_MouseEnter({ param($source,$e) [void](Update-ReceivedFile $source.Parent) })
+    $label.Add_MouseDown({ param($source,$e)
+        if ($e.Button -ne 'Left') { return }
+        $size = [Windows.Forms.SystemInformation]::DragSize
+        $source.Parent.Tag.DragBounds = [Drawing.Rectangle]::new(
+            ($e.X - [int]($size.Width / 2)),($e.Y - [int]($size.Height / 2)),$size.Width,$size.Height)
+    })
+    $label.Add_MouseUp({ param($source,$e) $source.Parent.Tag.DragBounds = $null })
+    $label.Add_MouseMove({ param($source,$e)
+        $row = $source.Parent
+        if ($e.Button -ne 'Left' -or -not $row.Tag.DragBounds -or $row.Tag.DragBounds.Contains($e.Location)) { return }
+        $row.Tag.DragBounds = $null
+        $data = Get-ReceivedFileDrop $row
+        if ($data) {
+            $row.Tag.Dragging = $true
+            try { [void]$source.DoDragDrop($data,[Windows.Forms.DragDropEffects]::Copy) }
+            finally { $row.Tag.Dragging = $false }
+        }
+    })
+    return $row
+}
+
 function Show-Incoming($message) {
     $toast = New-Object OfficeChatToast
     $toast.Font = Get-ChatFont Body
@@ -1953,7 +2129,8 @@ function Show-Incoming($message) {
     $maxHeight = [Math]::Min($area.Height - 24,[Math]::Max(100,[int]($area.Height / 3)))
     $canReply = Test-ToastReplySender $message
     $replyHeight = if ($canReply) { $actionSize + 4 } else { 0 }
-    $maxLines = [Math]::Max(2,[Math]::Min(8,[Math]::Floor(($maxHeight - $body.Top - $pad - $replyHeight) / $rowHeight)))
+    $fileHeight = if ($message.attachment) { [Math]::Max($actionSize,[int](32 * $scale)) + $pad } else { 0 }
+    $maxLines = [Math]::Max(2,[Math]::Min(8,[Math]::Floor(($maxHeight - $body.Top - $pad - $replyHeight - $fileHeight) / $rowHeight)))
     $shortened = $body.GetFirstCharIndexFromLine($maxLines) -ge 0
     if ($shortened) {
         # Reserve one line for the journal link and room for the ellipsis.
@@ -1973,6 +2150,7 @@ function Show-Incoming($message) {
     $copy.Tag.FullText = $fullText
     $copy.Width = $actionSize
     $copy.Enabled = $body.TextLength -gt 0
+    $copy.Visible = $copy.Enabled
     $copy.Add_Click({ $script:hideAt = [datetime]::UtcNow.AddSeconds(8) })
     $header.Controls.Add($copy)
     $copy.BringToFront()
@@ -1991,7 +2169,8 @@ function Show-Incoming($message) {
     $heading.Add_LinkClicked($openMessage)
     $header.Controls.Add($heading)
     $heading.BringToFront()
-    $bottom = $body.Bottom
+    $bottom = if ($message.attachment -and -not $fullText) { $header.Bottom } else { $body.Bottom }
+    if ($message.attachment -and -not $fullText) { $body.Visible = $false }
     if ($shortened) {
         $link = [Windows.Forms.LinkLabel]::new()
         $link.Name = 'OpenJournalMessage'
@@ -2002,6 +2181,15 @@ function Show-Incoming($message) {
         $link.Add_LinkClicked($openMessage)
         $toast.Controls.Add($link)
         $bottom = $link.Bottom
+    }
+    if ($message.attachment) {
+        $fileRow = New-ReceivedFileRow
+        $fileRow.Tag.Message = $message
+        $fileRow.SetBounds($left,($bottom + $pad),$bodyWidth,($fileHeight - $pad))
+        $fileRow.Controls['CopyFile'].Width = $fileRow.Height
+        $toast.Controls.Add($fileRow)
+        [void](Update-ReceivedFile $fileRow)
+        $bottom = $fileRow.Bottom
     }
     if ($canReply) {
         Add-ToastReply $toast $message $left ($bottom + 4) $bodyWidth $actionSize
@@ -2019,6 +2207,11 @@ function Receive-Incoming {
     if ($script:popup) {
         if ($script:popup.Composing) { return }
         $body = $script:popup.Controls['MessageBody']
+        $fileRow = $script:popup.Controls['ReceivedFile']
+        if ($fileRow -and ($fileRow.Tag.Dragging -or $fileRow.ClientRectangle.Contains($fileRow.PointToClient([Windows.Forms.Cursor]::Position)))) {
+            $script:hideAt = [datetime]::UtcNow.AddSeconds(8)
+            return
+        }
         if ($script:popup.MovingOrSizing -or $body.Capture -or ($body.SelectionLength -gt 0 -and $script:popup.Bounds.Contains([Windows.Forms.Cursor]::Position))) {
             $script:hideAt = [datetime]::UtcNow.AddSeconds(8)
             return
@@ -2051,9 +2244,11 @@ function Add-HistoryMessage($message,[datetime]$received,[bool]$prepend) {
     if (-not $message.sender_name -or $message.text -isnot [string] -or $historyList.Items.ContainsKey($message.id)) { return }
     $row = [Windows.Forms.ListViewItem]::new([string]$message.sender_name)
     $row.Name = $message.id
-    $row.Tag = $message.text
+    $row.Tag = $message
     [void]$row.SubItems.Add($received.ToString('dd.MM.yyyy HH:mm'))
-    [void]$row.SubItems.Add(($message.text -replace '\s+',' ').Trim())
+    $snippet = ($message.text -replace '\s+',' ').Trim()
+    if ($message.attachment) { $snippet = ("$($message.attachment.name)  $snippet").TrimEnd() }
+    [void]$row.SubItems.Add($snippet)
     if ($prepend) { [void]$historyList.Items.Insert(0,$row) } else { [void]$historyList.Items.Add($row) }
     if ($historyList.Items.Count -eq 1) {
         $historyList.Parent.Visible = $true
@@ -2188,6 +2383,11 @@ function Show-History {
     $historyBody.HideSelection = $false
     $historyBody.Dock = 'Fill'
     $reader.Controls.Add($historyBody)
+    $fileRow = New-ReceivedFileRow
+    $fileRow.Dock = 'Top'
+    $fileRow.Height = 34
+    $fileRow.Visible = $false
+    $reader.Controls.Add($fileRow)
     $fitBody = { param($body,$e)
         if (-not $body.IsHandleCreated -or $body.Height -le 0) { return }
         $lines = 1 + $body.GetLineFromCharIndex($body.TextLength)
@@ -2223,7 +2423,17 @@ function Show-History {
         $row = $historyList.SelectedItems | Select-Object -First 1
         $reader.Controls.Find('Sender',$true)[0].Text = if ($row) { $row.Text } else { '' }
         $reader.Controls['Received'].Text = if ($row) { $row.SubItems[1].Text } else { '' }
-        $historyBody.Text = if ($row) { $row.Tag -replace '\r\n|\r|\n',[Environment]::NewLine } else { '' }
+        $fileRow = $reader.Controls['ReceivedFile']
+        $fileRow.Tag.Message = $row.Tag
+        $fileRow.Visible = [bool]$row.Tag.attachment
+        if ($row.Tag.attachment) {
+            $copy = $fileRow.Controls['CopyFile']
+            $copy.Glyph = 'Copy'
+            $copy.Hint = $copy.AccessibleName
+            [void](Update-ReceivedFile $fileRow)
+        }
+        $historyCopy.Visible = $historyCopy.Enabled = [bool]$row.Tag.text
+        $historyBody.Text = if ($row) { $row.Tag.text -replace '\r\n|\r|\n',[Environment]::NewLine } else { '' }
     })
     $historyWindow.Add_FormClosed({
         $script:historyWindow = $null

@@ -7,6 +7,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Net;
 using System.Net.Security;
 using System.Net.NetworkInformation;
@@ -166,8 +168,27 @@ public sealed class PeerWireV1 : IDisposable {
     }
     static string B64(string s) { return Convert.ToBase64String(Utf8.GetBytes(s)); }
     static string Decode(string s) { return Utf8.GetString(Convert.FromBase64String(s)); }
+    readonly string downloadsOverride;
+    [DllImport("shell32.dll")]
+    static extern int SHGetKnownFolderPath(ref Guid folder, uint flags, IntPtr token, out IntPtr path);
+    public static string DownloadsDirectory(string fixture) {
+        if (!String.IsNullOrEmpty(fixture)) {
+            Require(Path.IsPathRooted(fixture) && Path.GetFullPath(fixture).TrimEnd('\\')==fixture.TrimEnd('\\'),"Invalid Downloads override");
+            return fixture.TrimEnd('\\');
+        }
+        Guid downloads = new Guid("374DE290-123F-4565-9164-39C4925E467B");
+        IntPtr path;
+        int hr = SHGetKnownFolderPath(ref downloads,0x8000,IntPtr.Zero,out path);
+        try {
+            Marshal.ThrowExceptionForHR(hr);
+            return Marshal.PtrToStringUni(path);
+        } finally { Marshal.FreeCoTaskMem(path); }
+    }
     public PeerWireV1(string mailbox, string client, string displayName, X509Certificate2 certificate,
-                      IPAddress local, IPAddress target, int discoveryPort, int tcpPort, string[] adapterIds) {
+                      IPAddress local, IPAddress target, int discoveryPort, int tcpPort, string[] adapterIds) : this(mailbox,client,displayName,certificate,local,target,discoveryPort,tcpPort,adapterIds,null) { }
+    public PeerWireV1(string mailbox, string client, string displayName, X509Certificate2 certificate,
+                      IPAddress local, IPAddress target, int discoveryPort, int tcpPort, string[] adapterIds,string downloadsDirectory) {
+        downloadsOverride = downloadsDirectory;
         Require(ValidId(client) && ValidName(displayName), "Invalid local identity");
         root = Path.GetFullPath(mailbox);
         foreach (var sub in new [] {"inbox","seen"}) {
@@ -477,7 +498,7 @@ public sealed class PeerWireV1 : IDisposable {
                 var record = new JavaScriptSerializer {MaxJsonLength=8192,RecursionLimit=4}
                     .Deserialize<Dictionary<string,object>>(json);
                 Require((string)record["id"]==uuid && (string)record["sender_id"]==sender &&
-                    record.ContainsKey("sender_fingerprint") && (string)record["sender_fingerprint"]==pin && (string)record["text"]==body, "Message ID conflict");
+                    record.ContainsKey("sender_fingerprint") && (string)record["sender_fingerprint"]==pin && !record.ContainsKey("attachment") && (string)record["text"]==body, "Message ID conflict");
                 return true;
             }
         } catch (FileNotFoundException) { return false; }
@@ -486,6 +507,7 @@ public sealed class PeerWireV1 : IDisposable {
         string inbox = Path.Combine(root,"inbox");
         string path = Path.Combine(inbox,uuid+".json");
         string seen = Path.Combine(root,"seen",uuid+".json");
+        Require(!receivingFiles.Contains(uuid) && !File.Exists(FileJournal(uuid)),"Message ID conflict");
         // The tray moves inbox to seen in this direction. Hold an open read handle across the move.
         if (AlreadyDelivered(path,uuid,sender,pin,body) || AlreadyDelivered(seen,uuid,sender,pin,body)) return;
         Require(Directory.EnumerateFiles(inbox,"*.json").Take(64).Count()<64,"Inbox full");
@@ -536,7 +558,7 @@ public sealed class PeerWireV1 : IDisposable {
         Require((dir.Attributes & FileAttributes.ReparsePoint)==0, "Invalid chime directory");
         return Path.Combine(dir.FullName,device+"-"+sender+"-"+uuid+".json");
     }
-    static void CreateRecord(string path, object record) {
+    static void CreateRecord(string path, object record,bool replace=false) {
         string temp = Path.Combine(Path.GetDirectoryName(path),Guid.NewGuid().ToString("N")+".tmp");
         try {
             byte[] data = Utf8.GetBytes(new JavaScriptSerializer().Serialize(record));
@@ -544,7 +566,8 @@ public sealed class PeerWireV1 : IDisposable {
                 f.Write(data,0,data.Length);
                 f.Flush(true);
             }
-            File.Move(temp,path);
+            if (replace) File.Replace(temp,path,null);
+            else File.Move(temp,path);
         } finally { File.Delete(temp); }
     }
     // A retry of an existing claim needs no new mailbox space.
@@ -652,7 +675,198 @@ public sealed class PeerWireV1 : IDisposable {
             return null;
         }
     }
-    void Receive(TcpClient client) {
+    const long MaxFileBytes = 100L * 1024 * 1024;
+    const int FileDeadlineMs = 180000;
+    readonly HashSet<string> receivingFiles = new HashSet<string>();
+    public sealed class FileOffer {
+        public string name, sha256, path;
+        public long size;
+    }
+    public sealed class FileReceipt {
+        public string id, sender_id, sender_name, sender_fingerprint, text;
+        public FileOffer attachment;
+    }
+    public sealed class PendingFile {
+        public FileReceipt receipt;
+        public string temp;
+    }
+    static void CheckOffer(FileOffer offer,string uuid,string caption) {
+        CheckUuid(uuid);
+        if (caption!="") CheckMessage(uuid,caption);
+        string leaf = offer.name;
+        Require(!String.IsNullOrWhiteSpace(leaf) && leaf.Length<=120 && leaf==leaf.Trim() &&
+            !leaf.EndsWith(".",StringComparison.Ordinal) && leaf.IndexOfAny(Path.GetInvalidFileNameChars())<0 &&
+            !leaf.Any(c=>Char.IsControl(c) || Char.GetUnicodeCategory(c)==UnicodeCategory.Format) &&
+            !Regex.IsMatch(leaf,@"\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9\u00b9\u00b2\u00b3]) *(?:\.|\z)",
+                RegexOptions.IgnoreCase|RegexOptions.CultureInvariant),"Invalid attachment name");
+        Require(offer.size>=0 && offer.size<=MaxFileBytes && offer.sha256!=null &&
+            Regex.IsMatch(offer.sha256,@"\A[0-9a-f]{64}\z"),"Invalid attachment metadata");
+    }
+    static string CopyFileBytes(Stream input,Stream output,long length,bool verify) {
+        var buffer = new byte[65536];
+        using (var hash = verify ? SHA256.Create() : null) {
+            while (length>0) {
+                int read = input.Read(buffer,0,(int)Math.Min(length,buffer.Length));
+                if (read==0) throw new EndOfStreamException("Truncated attachment");
+                if (hash!=null) hash.TransformBlock(buffer,0,read,buffer,0);
+                output.Write(buffer,0,read);
+                length-=read;
+            }
+            if (hash==null) return null;
+            hash.TransformFinalBlock(buffer,0,0);
+            return BitConverter.ToString(hash.Hash).Replace("-","").ToLowerInvariant();
+        }
+    }
+    bool FileReply(Stream tls,string peer,string uuid,bool allowReady) {
+        var ack = ReadFrame(tls);
+        Require(ack.Length==5 && ack[0]==Version && ack[2]==peer && ack[3]==id && ack[4]==uuid &&
+            (ack[1]=="FILE1_ACK" || (allowReady && ack[1]=="FILE1_READY")),"Invalid attachment receipt");
+        return ack[1]=="FILE1_ACK";
+    }
+    public string SendFile(string recipient,string uuid,string path,string leaf,long size,string sha,string caption) {
+        var offer = new FileOffer {name=leaf,size=size,sha256=sha};
+        CheckOffer(offer,uuid,caption);
+        using (var source = new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read)) {
+            Require(source.Length==size && (File.GetAttributes(path)&FileAttributes.ReparsePoint)==0,"Invalid staged attachment");
+            IPAddress target;
+            return ExchangeCore(recipient,uuid,caption,out target,"FILE1",null,null,DeadlineMs,source,offer);
+        }
+    }
+    string FileJournal(string uuid) { return Path.Combine(root,"file-"+uuid+".pending"); }
+    static T ReadFileRecord<T>(string path) where T:class {
+        try {
+            using (var f=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete)) {
+                Require(f.Length>0 && f.Length<=8192 && (File.GetAttributes(path)&FileAttributes.ReparsePoint)==0,
+                    "Invalid attachment record");
+                return new JavaScriptSerializer {MaxJsonLength=8192,RecursionLimit=6}
+                    .Deserialize<T>(Utf8.GetString(Exact(f,(int)f.Length)).TrimStart('\uFEFF'));
+            }
+        } catch (FileNotFoundException) { return null; }
+    }
+    static void MatchFile(FileReceipt actual,FileReceipt offered) {
+        Require(actual!=null && actual.id==offered.id && actual.sender_id==offered.sender_id &&
+            actual.sender_fingerprint==offered.sender_fingerprint && actual.text==offered.text &&
+            actual.attachment!=null && actual.attachment.name==offered.attachment.name &&
+            actual.attachment.size==offered.attachment.size && actual.attachment.sha256==offered.attachment.sha256,
+            "Attachment ID conflict");
+    }
+    string FileInbox(string uuid) { return Path.Combine(root,"inbox",uuid+".json"); }
+    void FileInboxSpace() {
+        Require(Directory.EnumerateFiles(Path.Combine(root,"inbox"),"*.json").Take(64).Count()<64,"Inbox full");
+    }
+    static void CheckDownloads(string folder) {
+        for (var dir=new DirectoryInfo(folder);dir!=null;dir=dir.Parent)
+            if (dir.Exists) Require((dir.Attributes&FileAttributes.ReparsePoint)==0,"Reparse Downloads rejected");
+        Directory.CreateDirectory(folder);
+    }
+    // Journal precedes the no-replace rename. If the process exits between the
+    // two moves, the staging name tells the retry which rename still needs doing.
+    void PublishFile(FileReceipt receipt,string temp,string folder) {
+        string journal = FileJournal(receipt.id);
+        string leaf = receipt.attachment.name;
+        for (int suffix=0;suffix<1000;suffix++) {
+            string candidate = suffix==0 ? leaf : Path.GetFileNameWithoutExtension(leaf)+" ("+
+                suffix.ToString(CultureInfo.InvariantCulture)+")"+Path.GetExtension(leaf);
+            string dest = Path.Combine(folder,candidate);
+            if (File.Exists(dest) || Directory.Exists(dest)) continue;
+            receipt.attachment.path=dest;
+            CreateRecord(journal,new PendingFile {receipt=receipt,temp=temp},true);
+            try { File.Move(temp,dest); }
+            catch (IOException) {
+                if (!File.Exists(dest) && !Directory.Exists(dest)) throw;
+                continue;
+            }
+            CreateRecord(FileInbox(receipt.id),receipt);
+            File.Delete(journal);
+            return;
+        }
+        throw new IOException("Too many Downloads filename collisions");
+    }
+    bool ExistingFile(FileReceipt receipt,string folder) {
+        string journal = FileJournal(receipt.id);
+        var found = ReadFileRecord<FileReceipt>(FileInbox(receipt.id)) ??
+            ReadFileRecord<FileReceipt>(Path.Combine(root,"seen",receipt.id+".json"));
+        if (found!=null) {
+            MatchFile(found,receipt);
+            File.Delete(journal);
+            return true;
+        }
+        var pending = ReadFileRecord<PendingFile>(journal);
+        FileInboxSpace();
+        if (pending==null) return false;
+        MatchFile(pending.receipt,receipt);
+        string dest = pending.receipt.attachment.path;
+        Require((dest==null || Path.GetDirectoryName(dest)==folder) && Path.GetDirectoryName(pending.temp)==folder &&
+            Regex.IsMatch(Path.GetFileName(pending.temp),@"\A\.lf-[a-f0-9]{32}\.partial\z"),"Invalid attachment journal");
+        if (dest==null || File.Exists(pending.temp)) {
+            // The rename never committed. Discard staging and request a clean stream.
+            File.Delete(pending.temp);
+            File.Delete(journal);
+            return false;
+        }
+        // A user may replace or edit the destination before the peer retries.
+        using (var saved=new FileStream(dest,FileMode.Open,FileAccess.Read,FileShare.Read)) {
+            Require(saved.Length==receipt.attachment.size && (File.GetAttributes(dest)&FileAttributes.ReparsePoint)==0 &&
+                CopyFileBytes(saved,Stream.Null,saved.Length,true)==receipt.attachment.sha256,"Pending download changed");
+            lock (gate) {
+                Require(AssertBinding(receipt.sender_id,receipt.sender_fingerprint)==receipt.sender_name,"Sender binding changed");
+                FileInboxSpace();
+                CreateRecord(FileInbox(receipt.id),pending.receipt);
+                File.Delete(journal);
+            }
+        }
+        return true;
+    }
+    void ReceiveFile(SslStream tls,string[] fields,Timer deadline) {
+        long size;
+        Require(fields.Length==10,"Invalid attachment frame");
+        Require(Int64.TryParse(fields[8],NumberStyles.None,CultureInfo.InvariantCulture,out size),"Invalid attachment size");
+        var receipt = new FileReceipt {id=fields[4],sender_id=fields[2],sender_name=Decode(fields[5]),
+            sender_fingerprint=Fingerprint(tls.RemoteCertificate),text=Decode(fields[6]),
+            attachment=new FileOffer {name=Decode(fields[7]),size=size,sha256=fields[9]}};
+        CheckOffer(receipt.attachment,receipt.id,receipt.text);
+        lock (gate) {
+            Require(AssertBinding(receipt.sender_id,receipt.sender_fingerprint)==receipt.sender_name,"Sender name mismatch");
+            Require(receivingFiles.Count<2 && receivingFiles.Add(receipt.id),"Attachment receiver busy");
+        }
+        string temp=null;
+        try {
+            string folder=DownloadsDirectory(downloadsOverride);
+            CheckDownloads(folder);
+            bool done=ExistingFile(receipt,folder);
+            if (!done) {
+                deadline.Change(FileDeadlineMs,Timeout.Infinite);
+                tls.ReadTimeout=15000;
+                string staging=Path.Combine(folder,".lf-"+Guid.NewGuid().ToString("N")+".partial");
+                lock (gate) {
+                    Require(Directory.EnumerateFiles(root,"file-*.pending").Take(64).Count()<64,"Attachment journal full");
+                    CreateRecord(FileJournal(receipt.id),new PendingFile {receipt=receipt,temp=staging});
+                }
+                using (var f=new FileStream(staging,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
+                    temp=staging;
+                    Frame(tls,Version,"FILE1_READY",id,receipt.sender_id,receipt.id);
+                    Require(CopyFileBytes(tls,f,size,true)==receipt.attachment.sha256,"Attachment digest mismatch");
+                    f.Flush(true);
+                }
+                lock (gate) {
+                    Require(AssertBinding(receipt.sender_id,receipt.sender_fingerprint)==receipt.sender_name,"Sender binding changed");
+                    FileInboxSpace();
+                    PublishFile(receipt,temp,folder);
+                }
+            }
+            Frame(tls,Version,"FILE1_ACK",id,receipt.sender_id,receipt.id);
+        } finally {
+            try {
+                // Once renamed, leave the journal for retry if inbox publication failed.
+                if (temp!=null && File.Exists(temp)) {
+                    File.Delete(temp);
+                    File.Delete(FileJournal(receipt.id));
+                }
+            }
+            finally { lock (gate) receivingFiles.Remove(receipt.id); }
+        }
+    }
+    void Receive(TcpClient client,Timer deadline) {
         using (var tls = new SslStream(client.GetStream(),false,
                 (s,c,ch,e)=>AcceptCert(c,null))) {
             tls.AuthenticateAsServer(cert,true,SslProtocols.Tls12,false);
@@ -660,6 +874,7 @@ public sealed class PeerWireV1 : IDisposable {
             var p = ReadFrame(tls);
             Require(p.Length>=4 && p[0]==Version && ValidId(p[2]) && p[3]==id, "Invalid recipient or frame");
             var sender = p[2];
+            if (p[1]=="FILE1") { ReceiveFile(tls,p,deadline); return; }
             if (p[1]=="CHIME_QUERY_V2" || p[1]=="CHIME_QUERY" || p[1]=="CHIME") {
                 Require(p.Length==7,"Invalid chime frame");
                 CheckChime(p[6],p[4]);
@@ -696,7 +911,7 @@ public sealed class PeerWireV1 : IDisposable {
                         active.Add(client);
                     }
                     try {
-                        using (var deadline = new Timer(Close,client,DeadlineMs,Timeout.Infinite)) Receive(client);
+                        using (var deadline = new Timer(Close,client,DeadlineMs,Timeout.Infinite)) Receive(client,deadline);
                     } finally { lock (gate) active.Remove(client); }
                 }
             } catch (Exception ex) {
@@ -720,6 +935,10 @@ public sealed class PeerWireV1 : IDisposable {
         }
     }
     string Exchange(string recipient,string uuid,string body,out IPAddress target,string op,string device,string selectedPin,int timeoutMs=DeadlineMs) {
+        return ExchangeCore(recipient,uuid,body,out target,op,device,selectedPin,timeoutMs,null,null);
+    }
+    string ExchangeCore(string recipient,string uuid,string body,out IPAddress target,string op,string device,string selectedPin,
+                        int timeoutMs,FileStream source,FileOffer offer) {
         target = null;
         if (op=="SEND") CheckMessage(uuid,body);
         Binding b;
@@ -745,6 +964,19 @@ public sealed class PeerWireV1 : IDisposable {
                         string pin = Fingerprint(tls.RemoteCertificate);
                         lock (gate) AssertBinding(recipient,pin);
                         Require(selectedPin==null || selectedPin==pin,"Selected peer certificate changed");
+                        if (op=="FILE1") {
+                            Require(pin==b.Pin,"Attachment recipient binding changed");
+                            Frame(tls,Version,op,id,recipient,uuid,B64(name),B64(body),B64(offer.name),
+                                  offer.size.ToString(CultureInfo.InvariantCulture),offer.sha256);
+                            if (!FileReply(tls,recipient,uuid,true)) {
+                                lock (gate) AssertBinding(recipient,pin);
+                                deadline.Change(FileDeadlineMs,Timeout.Infinite);
+                                CopyFileBytes(source,tls,offer.size,false);
+                                tls.Flush();
+                                FileReply(tls,recipient,uuid,false);
+                            }
+                            return uuid;
+                        }
                         if (op!="SEND") {
                             Frame(tls,Version,op,id,recipient,uuid,B64(name),device);
                             var reply = ReadFrame(tls);
@@ -803,7 +1035,7 @@ function Get-ChatPeerCertificate([string]$Client) {
 function Start-ChatPeerRuntime {
     param([string]$Root,[string]$Client,[string]$Name,[ipaddress]$BindAddress='0.0.0.0',
           [ipaddress]$DiscoveryAddress,[ValidateRange(1,65535)][int]$DiscoveryPort=4214,
-          [ValidateRange(0,65535)][int]$TcpPort=4215)
+          [ValidateRange(0,65535)][int]$TcpPort=4215,[string]$DownloadsDirectory)
     Initialize-ChatPeerWire
     $certificate = Get-ChatPeerCertificate $Client
     $adapterIds = @()
@@ -811,7 +1043,7 @@ function Start-ChatPeerRuntime {
         Import-Module (Join-Path $PSHOME 'Modules/NetAdapter/NetAdapter.psd1') -ErrorAction Stop
         $adapterIds = @(Get-NetAdapter -Physical -ErrorAction Stop | ForEach-Object { [string]$_.InterfaceGuid })
     }
-    [CodexLan.PeerWireV1]::new($Root,$Client,$Name,$certificate,$BindAddress,$DiscoveryAddress,$DiscoveryPort,$TcpPort,[string[]]$adapterIds)
+    [CodexLan.PeerWireV1]::new($Root,$Client,$Name,$certificate,$BindAddress,$DiscoveryAddress,$DiscoveryPort,$TcpPort,[string[]]$adapterIds,$DownloadsDirectory)
 }
 function Stop-ChatPeerRuntime($Runtime) { if ($Runtime) { $Runtime.Dispose() } }
 function Set-ChatPeerTrust($Runtime,$PeerId,$Name,$Pin) { $Runtime.Trust($PeerId,$Name,$Pin) }
@@ -821,3 +1053,10 @@ function Get-ChatPeerCandidates($Runtime) { $Runtime.Candidates() }
 function Send-ChatPeerMessage($Runtime,$RecipientId,$Id,$Text) { $Runtime.Send($RecipientId,$Id,$Text) }
 function Set-ChatPeerChimeEligible($Runtime,[bool]$Eligible,[bool]$Active=$false) { $Runtime.SetChimeEligible($Eligible,$Active) }
 function Send-ChatBoardChime($Runtime,$Device,$Id) { $Runtime.SendBoardChime($Device,$Id) }
+function Get-ChatDownloadsDirectory([string]$DownloadsDirectory) {
+    Initialize-ChatPeerWire
+    [CodexLan.PeerWireV1]::DownloadsDirectory($DownloadsDirectory)
+}
+function Send-ChatPeerAttachment($Runtime,$RecipientId,$Id,$Path,$FileName,[long]$Size,$Sha256,[string]$Text) {
+    $Runtime.SendFile($RecipientId,$Id,$Path,$FileName,$Size,$Sha256,$Text)
+}

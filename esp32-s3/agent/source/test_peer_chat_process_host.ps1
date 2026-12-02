@@ -20,7 +20,8 @@ if (Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -ceq "CN=Codex-LAN
 }
 $cert = Get-ChatPeerCertificate $Client
 try {
-    $options = @{BindAddress=$BindAddress; DiscoveryAddress=$DiscoveryAddress; DiscoveryPort=$DiscoveryPort; TcpPort=0}
+    $downloads = [IO.Directory]::CreateDirectory((Join-Path $Root 'Downloads'))
+    $options = @{BindAddress=$BindAddress; DiscoveryAddress=$DiscoveryAddress; DiscoveryPort=$DiscoveryPort; TcpPort=0; DownloadsDirectory=$downloads.FullName}
     if ($Session) {
         $sessionHandle = Start-AgentChatSession $HeadlessDirectory "$Root/endpoint.json" $Client $Root $Name $options
         while (-not [IO.File]::Exists("$Root/stop")) {
@@ -38,6 +39,12 @@ try {
     Write-ChatObject "$Root/ready.json" @{pid=$PID;pin=$peer.Pin;key=[Convert]::ToBase64String($key)}
     $ctx = @{Client=$Client;Name=$Name;Seq=0L;Peer=$peer}
     while (-not [IO.File]::Exists("$Root/stop")) {
+        if ([IO.File]::Exists("$Root/attach.json")) {
+            $draft = Read-ChatObject "$Root/attach.json"
+            [IO.File]::Delete("$Root/attach.json")
+            $fileId = New-ChatAttachmentDraft $Root @($draft.to) '' $draft.path
+            Write-ChatObject "$Root/attachment-id.json" @{id=$fileId}
+        }
         if ([IO.File]::Exists("$Root/retry.json")) {
             $m = Read-ChatObject "$Root/retry.json"
             [IO.File]::Delete("$Root/retry.json")

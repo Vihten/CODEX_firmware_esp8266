@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import uuid
+from zipfile import ZipFile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = Path(__file__).resolve().parent
@@ -190,6 +191,22 @@ def verify(base, board, children, logs):
     time.sleep(2)
     assert board.paths == ["/chat/state"] and board.connections == 1, board.paths
     startup_connections = board.connections
+
+    # Includes binary data, Unicode and a pre-existing file with the same name.
+    archive = base / "Креслення 💾.zip"
+    with ZipFile(archive, "w") as zipped:
+        zipped.writestr("деталь.bin", os.urandom(1024 * 1024))
+    existing = b / "Downloads" / archive.name
+    existing.write_bytes(b"previous download")
+    put(a / "attach.json", {"to": bid, "path": str(archive)})
+    file_id = until("attachment staged", lambda: read(a / "attachment-id.json"), children)["id"]
+    until("attachment receipt", lambda: states(a, file_id).get(bid) == "delivered", children)
+    envelope = read(b / "inbox" / (file_id + ".json"))
+    saved = Path(envelope["attachment"]["path"])
+    assert saved.parent == existing.parent and saved != existing
+    assert existing.read_bytes() == b"previous download" and saved.read_bytes() == archive.read_bytes()
+    assert envelope["sender_id"] == aid and envelope["attachment"]["name"] == archive.name
+    assert board.connections == startup_connections
 
     mid = queue(a, [bid])
     inbox = b / "inbox" / (mid + ".json")

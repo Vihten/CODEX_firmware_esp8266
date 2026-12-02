@@ -16,6 +16,14 @@ replacement in the destination directory. Readers ignore temporary files.
 | `seen/<uuid>.json` | Tray | Original inbox record moved after display. The receiver consults both directories when handling a retry. |
 | `failed/<uuid>.json` | Worker | Original draft retained when one or more deliveries failed or became uncertain. The delivery journal identifies recipients that already received it. |
 
+A PC-to-PC draft can include an `attachment` with `name`, byte `size` and
+hexadecimal `sha256`. Its optional text is the caption. The sender stages a
+snapshot in `outgoing-attachments/<uuid>.bin` before publishing the draft.
+File bytes stream over the authenticated peer connection. After checking the
+size and digest, the receiver publishes the saved file in Windows Downloads
+and records the receiver-local `attachment.path` in the inbox. The toast and
+history use this path for a Windows file-copy drag.
+
 Peer IDs are eight uppercase hexadecimal characters. Message IDs are lowercase
 hyphenated UUIDs. A worker rejects self-delivery and duplicate recipients.
 Discovery supplies candidates. The tray requires explicit fingerprint

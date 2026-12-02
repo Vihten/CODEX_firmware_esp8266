@@ -1,0 +1,172 @@
+﻿#requires -Version 5.1
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'agent_update.ps1')
+. (Join-Path $PSScriptRoot 'agent_chat_ipc.ps1')
+
+function Check($Condition,$Label) { if (-not $Condition) { throw $Label } }
+function Reject([scriptblock]$Action) {
+    try { $null = & $Action } catch { return }
+    throw 'Expected attachment rejection'
+}
+$root = Join-Path ([IO.Path]::GetTempPath()) ('chat-attachment-' + [guid]::NewGuid())
+$source = Join-Path $root 'report [2].dat'
+$downloads = Join-Path $root 'Downloads'
+$first = '1234ABCD'
+$second = '1234ABCE'
+$ctx = @{Client='87654321';Peer=@{Pin='local'};Online=@{};Bindings=@{}}
+$calls = @{}
+$ctx.Bindings[$first] = @{fingerprint=('1'*64)}
+$ctx.Bindings[$second] = @{fingerprint=('2'*64)}
+function Send-ChatPeerAttachment($Runtime,$RecipientId,$Id,$Path,$FileName,$Size,$Sha256,$Text) {
+    $calls[$RecipientId] = @{id=$Id;file=$FileName;size=$Size;hash=$Sha256;text=$Text;bytes=[IO.File]::ReadAllBytes($Path)}
+    if ($RecipientId -ceq $second -and $loseAck) { return 'wrong UUID' }
+    return $Id
+}
+function Test-PackagedAttachmentDelivery {
+    . (Join-Path $PSScriptRoot 'agent_chat_package.ps1')
+    $ipc = [Text.Encoding]::UTF8.GetString((Get-AgentChatIpcInstallBytes $PSScriptRoot)).TrimStart([char]0xfeff)
+    . ([scriptblock]::Create($ipc))
+    $peerRoots = @((Join-Path $root 'alpha'),(Join-Path $root 'bravo'))
+    $ids = @()
+    while ($ids.Count -lt 2) {
+        $candidate = [guid]::NewGuid().ToString('N').Substring(0,8).ToUpperInvariant()
+        if ($ids -notcontains $candidate -and -not (Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -ceq "CN=Codex-LAN-Peer-v1-$candidate")) {
+            $ids += $candidate
+        }
+    }
+    $addresses = '127.0.0.2','127.0.0.3'
+    $probe = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]$addresses[0],0))
+    try { $port = $probe.Client.LocalEndPoint.Port } finally { $probe.Close() }
+    $peers = @()
+    try {
+        for ($i=0; $i -lt 2; $i++) {
+            Initialize-ChatMailbox $peerRoots[$i]
+            $peers += Start-ChatPeerRuntime $peerRoots[$i] $ids[$i] "Desk $i" -BindAddress $addresses[$i] -DiscoveryAddress $addresses[1-$i] -DiscoveryPort $port -TcpPort 0 -DownloadsDirectory $downloads
+        }
+        Set-ChatPeerTrust $peers[0] $ids[1] 'Desk 1' $peers[1].Pin
+        Set-ChatPeerTrust $peers[1] $ids[0] 'Desk 0' $peers[0].Pin
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while (-not ((Get-ChatPeerRoster $peers[0]).online -and (Get-ChatPeerRoster $peers[1]).online)) {
+            if ($clock.Elapsed.TotalSeconds -gt 20) { throw 'Fixture discovery timed out' }
+            Start-Sleep -Milliseconds 100
+        }
+        $context = @{Peer=$peers[0];Client=$ids[0];Bindings=@{};Online=@{}}
+        $context.Bindings[$ids[1]] = @{fingerprint=$peers[1].Pin}
+        $context.Online[$ids[1]] = $true
+        $payload = [byte[]]::new(160000)
+        [Random]::new(23).NextBytes($payload)
+        [IO.File]::WriteAllBytes($source,$payload)
+        $id = New-ChatAttachmentDraft $peerRoots[0] @($ids[1]) 'from sender' $source
+        [IO.File]::Delete($source)
+        Send-ChatOutbox $peerRoots[0] $context
+        $record = Read-ChatObject (Join-Path $peerRoots[0] "deliveries/$id.json")
+        Check ($record.targets[0].state -ceq 'delivered') 'No transport receipt for staged attachment'
+        $inbox = Join-Path $peerRoots[1] "inbox/$id.json"
+        $seen = Join-Path $peerRoots[1] "seen/$id.json"
+        [IO.File]::Move($inbox,$seen)
+        $history = Read-ChatObject $seen
+        $path = Join-Path $downloads ([IO.Path]::GetFileName($source))
+        Check ($history.id -ceq $id -and $history.sender_id -ceq $ids[0] -and $history.text -ceq 'from sender' -and
+            $history.attachment.path -ceq $path -and $history.attachment.size -eq $payload.Length -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -ceq [Convert]::ToBase64String($payload)) 'Received file or history metadata differed'
+    } finally {
+        foreach ($peer in $peers) { Stop-ChatPeerRuntime $peer }
+        foreach ($id in $ids) {
+            foreach ($cert in (Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -ceq "CN=Codex-LAN-Peer-v1-$id")) {
+                Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $cert.Thumbprint) -DeleteKey
+            }
+        }
+    }
+}
+function Get-ChatDownloadsDirectory { return $downloads }
+try {
+    Initialize-ChatMailbox $root
+    [void][IO.Directory]::CreateDirectory($downloads)
+    $bytes = [byte[]]@(0,128,255,13,10)
+    [IO.File]::WriteAllBytes($source,$bytes)
+    Reject { New-ChatAttachmentDraft $root @($first,'board') '' $source }
+    Reject { New-ChatAttachmentDraft $root @($first,$first) '' $source }
+    Reject { New-ChatAttachmentDraft $root @($first) ('a'*513) $source }
+    foreach ($name in '../bad','a:b','con.txt','a.','x\y',('x'*121)) {
+        Reject { New-ChatAttachmentDraft $root @($first) '' $source $name }
+    }
+    $large = [IO.File]::Open((Join-Path $root 'large.bin'),'CreateNew','Write','None')
+    try { $large.SetLength(100MB + 1) } finally { $large.Dispose() }
+    Reject { New-ChatAttachmentDraft $root @($first) '' (Join-Path $root 'large.bin') }
+    Check (@([IO.Directory]::EnumerateFiles((Join-Path $root 'outgoing-attachments'))).Count -eq 0 -and
+        @([IO.Directory]::EnumerateFiles((Join-Path $root 'outbox'))).Count -eq 0) 'Rejected draft left data behind'
+    $id = New-ChatAttachmentDraft $root @($first,$second) '' $source
+    $outbox = Join-Path $root "outbox/$id.json"
+    $journal = Join-Path $root "deliveries/$id.json"
+    $draft = Read-ChatObject $outbox
+    $stage = Get-ChatAttachmentPath $root $id $draft.attachment
+    $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+    Check ($stage -and $draft.attachment.sha256 -ceq $hash) 'Incorrect staged copy'
+    [IO.File]::Delete($source)
+    $ctx.Online[$first] = $true
+    Send-ChatOutbox $root $ctx
+    Check ($calls.Count -eq 1 -and $calls[$first].id -ceq $id -and $calls[$first].file -ceq 'report [2].dat' -and
+        $calls[$first].size -eq 5 -and $calls[$first].hash -ceq $hash -and $calls[$first].text -ceq '' -and
+        [Convert]::ToBase64String($calls[$first].bytes) -ceq [Convert]::ToBase64String($bytes)) 'Incorrect peer arguments'
+    $ctx.Online[$second] = $true
+    $loseAck = $true
+    Send-ChatOutbox $root $ctx
+    $record = Read-ChatObject $journal
+    Check (($record.targets.state -join ',') -ceq 'delivered,pending' -and [IO.File]::Exists($stage)) 'Lost ACK discarded the snapshot'
+    $record.targets[1].retry = 0
+    Write-ChatObject $journal $record
+    $loseAck = $false
+    $calls.Clear()
+    Send-ChatOutbox $root $ctx
+    Check ($calls.Count -eq 1 -and $calls[$second].id -ceq $id -and -not [IO.File]::Exists($stage) -and
+        -not [IO.File]::Exists($outbox)) 'Retry or successful queue cleanup failed'
+
+    [IO.File]::WriteAllBytes($source,[byte[]]@())
+    $ctx.Online.Clear()
+    $id = New-ChatAttachmentDraft $root @($first) 'caption' $source 'report.csv'
+    $path = Join-Path $root "outbox/$id.json"
+    Send-ChatOutbox $root $ctx
+    $draft = Read-ChatObject $path
+    $draft.attachment.name = 'changed.csv'
+    Write-ChatObject $path $draft
+    Send-ChatOutbox $root $ctx
+    $failed = Join-Path $root "failed/$id.json"
+    $stage = Get-ChatAttachmentPath $root $id $draft.attachment
+    Check ([IO.File]::Exists($failed) -and $stage) 'Changed metadata bypassed journal or lost recovery bytes'
+    [IO.File]::SetLastWriteTimeUtc($stage,[DateTime]::UtcNow.AddDays(-2))
+    Remove-ChatOrphanAttachments $root $ctx
+    Check ([IO.File]::Exists($stage)) 'Deleted staged bytes owned by failed draft'
+    [IO.File]::Delete($failed)
+    $ctx.NextAttachmentCleanup = $null
+    Remove-ChatOrphanAttachments $root $ctx
+    Check (-not [IO.File]::Exists($stage)) 'Orphaned bytes retained'
+
+    $id = New-ChatAttachmentDraft $root @($first) '' $source
+    $path = Join-Path $root "outbox/$id.json"
+    $draft = Read-ChatObject $path
+    $draft.recipient_ids = @($first,'board')
+    Write-ChatObject $path $draft
+    Send-ChatOutbox $root $ctx
+    Check ([IO.File]::Exists((Join-Path $root "failed/$id.json")) -and
+        -not [IO.File]::Exists((Join-Path $root "deliveries/$id.json"))) 'Mixed board attachment accepted'
+
+    $receivedPath = Join-Path $downloads 'report (2).csv'
+    [IO.File]::WriteAllBytes($receivedPath,[byte[]]@())
+    $attachment = @{name='report.csv';size=0;sha256=$draft.attachment.sha256;path=$receivedPath}
+    $inbox = Join-Path $root "inbox/$id.json"
+    $seen = Join-Path $root "seen/$id.json"
+    Write-ChatObject $inbox @{id=$id;sender_id=$first;sender_name='Desk';text='';attachment=$attachment}
+    [IO.File]::Move($inbox,$seen)
+    $message = Read-ChatObject $seen
+    Check ((Get-ChatAttachmentPath $root $id $message.attachment -Received) -ceq $receivedPath) 'History lost Downloads path'
+    $message.attachment.path = $source
+    Check (-not (Get-ChatAttachmentPath $root $id $message.attachment -Received)) 'History accepted a foreign folder'
+    Test-PackagedAttachmentDelivery
+    'PASS: packaged peer round trip, attachment stage, routing, retries, recovery, cleanup and history paths'
+} finally {
+    $expected = [IO.Path]::GetFullPath($root)
+    if ([IO.Path]::GetDirectoryName($expected) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
+        [IO.Path]::GetFileName($expected) -match '^chat-attachment-[0-9a-f-]{36}$') {
+        Remove-Item -LiteralPath $expected -Recurse -Force
+    }
+}

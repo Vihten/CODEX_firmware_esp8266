@@ -61,7 +61,7 @@ function Initialize-ChatMailbox($Root) {
     foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRuleAll($rule) }
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
     [IO.Directory]::SetAccessControl($Root,$acl)
-    foreach ($name in 'inbox','outbox','seen','attempts','failed','deliveries','board-attempts','trusted','routes') {
+    foreach ($name in 'inbox','outbox','seen','attempts','failed','outgoing-attachments','deliveries','board-attempts','trusted','routes') {
         $path = Join-Path $Root $name
         Assert-AgentPlainPath $path
         [void][IO.Directory]::CreateDirectory($path)
@@ -752,10 +752,106 @@ function Get-ChatBoardBoot($Root,$Context,$Target) {
     $Context.Boot = $state.boot
 }
 
+function Test-ChatAttachmentName($Name) {
+    $Name -is [string] -and -not [string]::IsNullOrWhiteSpace($Name) -and $Name.Length -le 120 -and
+        $Name -ceq $Name.Trim() -and $Name -notmatch '[<>:"/\\|?*\p{Cc}\p{Cf}]|\.$' -and
+        $Name -notmatch '^(CON|AUX|NUL|PRN|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9\u00b9\u00b2\u00b3]) *(?:\.|$)'
+}
+
+function Test-ChatAttachmentDescriptor($Attachment) {
+    $null -ne $Attachment -and (Test-ChatAttachmentName $Attachment.name) -and
+        ($Attachment.size -is [int] -or $Attachment.size -is [long]) -and
+        $Attachment.size -ge 0 -and $Attachment.size -le 100MB -and
+        $Attachment.sha256 -is [string] -and $Attachment.sha256 -cmatch '\A[0-9a-f]{64}\z'
+}
+
+function Get-ChatAttachmentPath($Root,$Id,$Attachment,[switch]$Received) {
+    if ($Id -isnot [string] -or $Id -cnotmatch $chatUuid -or -not (Test-ChatAttachmentDescriptor $Attachment)) { return }
+    try {
+        if ($Received) {
+            $path = [IO.Path]::GetFullPath($Attachment.path)
+            if ($path -cne $Attachment.path -or
+                [IO.Path]::GetDirectoryName($path) -ine ([IO.Path]::GetFullPath((Get-ChatDownloadsDirectory))).TrimEnd('\') -or
+                [IO.Path]::GetFileName($path).IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) { return }
+        } else {
+            $path = Join-Path $Root "outgoing-attachments/$Id.bin"
+        }
+        Assert-AgentPlainPath $path
+        $file = [IO.FileInfo]::new($path)
+        if ($file.Exists -and $file.Length -eq $Attachment.size) { return $file.FullName }
+    } catch { return }
+}
+
+# A failed draft owns its copy until recovery. A crash can leave a copy before
+# publication or after delivery. Age out only UUID files with neither owner.
+function Remove-ChatOrphanAttachments($Root,$Context) {
+    $now = [DateTime]::UtcNow
+    if ($Context.NextAttachmentCleanup -gt $now) { return }
+    $Context.NextAttachmentCleanup = $now.AddHours(1)
+    $folder = Join-Path $Root 'outgoing-attachments'
+    Assert-AgentPlainPath $folder
+    if (-not [IO.Directory]::Exists($folder)) { return }
+    foreach ($file in ([IO.DirectoryInfo]::new($folder)).EnumerateFiles('*.bin')) {
+        $id = [IO.Path]::GetFileNameWithoutExtension($file.Name)
+        if ($id -cnotmatch $chatUuid -or $file.LastWriteTimeUtc -gt $now.AddDays(-1)) { continue }
+        if ([IO.File]::Exists((Join-Path $Root "outbox/$id.json")) -or
+            [IO.File]::Exists((Join-Path $Root "failed/$id.json"))) { continue }
+        Assert-AgentPlainPath $file.FullName
+        $file.Delete()
+    }
+}
+
+function New-ChatAttachmentDraft([string]$Root,[string[]]$RecipientIds,[string]$Text,[string]$SourcePath,[string]$FileName) {
+    $body = $Text.Replace([Environment]::NewLine,[string][char]10)
+    if ($body.Length -and -not (Test-ChatText $body)) { throw 'Invalid attachment caption' }
+    if (-not $RecipientIds.Count -or $RecipientIds.Count -gt 13 -or
+        @($RecipientIds | Select-Object -Unique).Count -ne $RecipientIds.Count) { throw 'Invalid attachment recipients' }
+    foreach ($recipient in $RecipientIds) {
+        if ($recipient -cnotmatch '\A[0-9A-F]{8}\z') { throw 'Attachments require PC recipients' }
+    }
+    if (-not $FileName) { $FileName = [IO.Path]::GetFileName($SourcePath) }
+    if (-not (Test-ChatAttachmentName $FileName)) { throw 'Invalid attachment filename' }
+    $outbox = Join-Path $Root 'outbox'
+    Assert-AgentPlainPath $outbox
+    if (@([IO.Directory]::EnumerateFiles($outbox,'*.json') | Select-Object -First 32).Count -ge 32) { throw 'Outbox full' }
+    $id = [guid]::NewGuid().ToString()
+    $staged = Join-Path $Root "outgoing-attachments/$id.bin"
+    $record = Join-Path $outbox "$id.json"
+    Assert-AgentPlainPath $staged
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($staged))
+    Assert-AgentPlainPath $SourcePath
+    $source = [IO.File]::Open($SourcePath,'Open','Read','Read')
+    try {
+        $size = $source.Length
+        if ($size -gt 100MB) { throw 'Attachment exceeds 100 MiB' }
+        $copy = [IO.File]::Open($staged,'CreateNew','ReadWrite','None')
+        try {
+            try {
+                $source.CopyTo($copy)
+                $copy.Flush($true)
+                $copy.Position = 0
+                $hash = [Security.Cryptography.SHA256]::Create()
+                try { $digest = [BitConverter]::ToString($hash.ComputeHash($copy)).Replace('-','').ToLowerInvariant() }
+                finally { $hash.Dispose() }
+            } finally { $copy.Dispose() }
+            Write-ChatObject $record @{id=$id;recipient_ids=$RecipientIds;text=$body;attachment=@{name=$FileName;size=$size;sha256=$digest}}
+        } catch {
+            [IO.File]::Delete($staged)
+            [IO.File]::Delete("$record.new")
+            throw
+        }
+    } finally { $source.Dispose() }
+    return $id
+}
+
 function Get-ChatDraftDigest($Message) {
     $hash = [Security.Cryptography.SHA256]::Create()
     try {
         $value = ($Message.recipient_ids -join ',') + [char]10 + $Message.text
+        if ($null -ne $Message.attachment) {
+            $a = $Message.attachment
+            $value = "file1" + [char]0 + $value + [char]0 + $a.name + [char]0 + $a.size + [char]0 + $a.sha256
+        }
         [BitConverter]::ToString($hash.ComputeHash($chatUtf8.GetBytes($value)))
     } finally { $hash.Dispose() }
 }
@@ -813,7 +909,12 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now) 
                             }
                         }
                     } else {
-                        $receipt = Send-ChatPeerMessage $Context.Peer $Target.id $Message.id $Message.text
+                        if ($null -ne $Message.attachment) {
+                            $a = $Message.attachment
+                            $receipt = Send-ChatPeerAttachment $Context.Peer $Target.id $Message.id $Message.AttachmentPath $a.name $a.size $a.sha256 $Message.text
+                        } else {
+                            $receipt = Send-ChatPeerMessage $Context.Peer $Target.id $Message.id $Message.text
+                        }
                         if ($receipt -isnot [string] -or $receipt -cne $Message.id) { throw 'Invalid peer receipt' }
                     }
                     $Target.state = 'delivered'
@@ -825,7 +926,7 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now) 
 }
 
 function Send-ChatBoardDraft($Root,$Context,$Message,$Record) {
-    if ($Record.digest -cne (Get-ChatDraftDigest $Message)) { return }
+    if ($null -ne $Message.attachment -or $Record.digest -cne (Get-ChatDraftDigest $Message)) { return }
     $board = $Record.targets | Where-Object id -ceq 'board'
     if ($board.state -cne 'pending') { return }
     $path = Join-Path $Root "board-attempts/$($Message.id).json"
@@ -965,8 +1066,14 @@ function Send-ChatOutbox($Root,$Context) {
         $journal = Join-Path $Root "deliveries/$name"
         try {
             $msg = Read-ChatObject $path
-            if ($id -cnotmatch $chatUuid -or $msg.id -cne $id -or -not (Test-ChatText $msg.text) -or
+            if ($id -cnotmatch $chatUuid -or $msg.id -cne $id -or
                 $msg.recipient_ids -isnot [array] -or $msg.recipient_ids.Count -lt 1 -or $msg.recipient_ids.Count -gt 13) { throw 'Invalid draft' }
+            if ($msg.PSObject.Properties['attachment']) {
+                $staged = Get-ChatAttachmentPath $Root $id $msg.attachment
+                if (-not $staged -or $msg.recipient_ids -ccontains 'board' -or
+                    ($msg.text -isnot [string] -or ($msg.text.Length -and -not (Test-ChatText $msg.text)))) { throw 'Invalid attachment draft' }
+                $msg | Add-Member NoteProperty AttachmentPath $staged -Force
+            } elseif (-not (Test-ChatText $msg.text)) { throw 'Invalid draft text' }
             if ([IO.File]::Exists($journal)) {
                 $record = Read-ChatObject $journal
                 if ($record.id -cne $id -or $record.digest -cne (Get-ChatDraftDigest $msg) -or
@@ -999,7 +1106,10 @@ function Send-ChatOutbox($Root,$Context) {
         if ($record.targets.state -ccontains 'pending') { continue }
         if (@($record.targets | Where-Object state -cne 'delivered').Count) {
             if (-not [IO.File]::Exists($failed)) { [IO.File]::Move($path,$failed) }
-        } else { [IO.File]::Delete($path) }
+        } else {
+            [IO.File]::Delete($path)
+            if ($null -ne $msg.attachment) { [IO.File]::Delete($msg.AttachmentPath) }
+        }
     }
 }
 
@@ -1008,6 +1118,7 @@ function Invoke-ChatCycle($Root,$EndpointPath,$Context) {
     Sync-ChatTrust $Root $Context
     Publish-ChatRoster $Root $Context $EndpointPath
     Send-ChatOutbox $Root $Context
+    try { Remove-ChatOrphanAttachments $Root $Context } catch { }
     # Diagnostics are advisory and must never interrupt delivery.
     try { Publish-ChatDiagnostics $Root $Context } catch { }
 }

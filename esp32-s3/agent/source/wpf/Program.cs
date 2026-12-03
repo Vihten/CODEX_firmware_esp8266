@@ -155,31 +155,52 @@ namespace OfficeChat {
                 if(tray!=null) tray.ShowBalloonTip(4000,"Офісний чат",ex.Message,Forms.ToolTipIcon.Warning);
             }
         }
-        Forms.ToolStripMenuItem AddAction(Forms.ContextMenuStrip menu,string label,Action action) {
-            var item=new Forms.ToolStripMenuItem(label);
+        Forms.ToolStripMenuItem AddAction(Forms.ContextMenuStrip menu,string name,string label,Action action) {
+            var item=new Forms.ToolStripMenuItem(label) {Name=name,Padding=new Forms.Padding(10,8,16,8)};
             item.Click+=delegate {Guard(action);};
             menu.Items.Add(item);
             return item;
         }
         void BuildTray() {
-            var menu=new Forms.ContextMenuStrip();
-            AddAction(menu,"Написати повідомлення",OpenComposer);
-            journalItem=AddAction(menu,"Журнал",delegate {ShowJournal();});
-            recoverItem=AddAction(menu,"Відновити непідтверджене повідомлення",RecoverDraft);
+            // The signed wrapper loads the original glyph renderer into this AppDomain.
+            var renderer=(Forms.ToolStripRenderer)Execute(s=>s.AddScript(
+                "[OfficeChatTrayRenderer]::new($chatColors.Soft,$chatColors.Line,$chatColors.Accent)"));
+            var applyCorners=(Action<IntPtr,bool>)Delegate.CreateDelegate(typeof(Action<IntPtr,bool>),
+                renderer.GetType().GetMethod("ApplyCorners"));
+            var canvas=(Color)Execute(s=>s.AddScript("$chatColors.Canvas"));
+            var ink=(Color)Execute(s=>s.AddScript("$chatColors.Ink"));
+            var menu=new Forms.ContextMenuStrip {
+                AccessibleName="Офісний чат",ShowImageMargin=true,Padding=new Forms.Padding(6,8,6,8),
+                Font=(Font)Execute(s=>s.AddScript("Get-ChatFont Body"))
+            };
+            AddAction(menu,"Compose","Написати повідомлення",OpenComposer);
+            journalItem=AddAction(menu,"Journal","Журнал повідомлень",delegate {ShowJournal();});
+            recoverItem=AddAction(menu,"Recover","Відновити непідтверджене повідомлення",RecoverDraft);
             menu.Items.Add(new Forms.ToolStripSeparator());
-            AddAction(menu,"Комп’ютери мережі",ShowPeers);
-            AddAction(menu,"Стан зв’язку",delegate {ShowDiagnostics();});
-            AddAction(menu,"Підключити табло",ShowBoardPair);
+            AddAction(menu,"Computers","Комп’ютери мережі",ShowPeers);
+            AddAction(menu,"Connection","Стан зв’язку",delegate {ShowDiagnostics();});
+            AddAction(menu,"Pair","Підключити табло",ShowBoardPair);
             menu.Items.Add(new Forms.ToolStripSeparator());
             if(!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("LED_FORGE_TRAY_UPDATE")))
-                updateItem=AddAction(menu,"Перевірити оновлення",delegate {CheckUpdate(true);});
+                updateItem=AddAction(menu,"UpdateCheck","Перевірити оновлення",delegate {CheckUpdate(true);});
             if(!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("LED_FORGE_TRAY_RESTART")))
-                restartItem=AddAction(menu,"Перезапустити агента",delegate {
+                restartItem=AddAction(menu,"Restart","Перезапустити агента",delegate {
                     if(Convert.ToBoolean(Call("restart")["requested"])) restartItem.Enabled=false;
                     else throw new InvalidOperationException("Не вдалося передати запит агенту.");
                 });
-            AddAction(menu,"Вийти",ExitChat);
+            AddAction(menu,"Exit","Вийти",ExitChat);
             menu.Opening+=delegate {
+                bool highContrast=Forms.SystemInformation.HighContrast;
+                if(highContrast) {
+                    menu.RenderMode=Forms.ToolStripRenderMode.System;
+                    menu.ResetBackColor();
+                    menu.ResetForeColor();
+                } else {
+                    menu.Renderer=renderer;
+                    menu.BackColor=canvas;
+                    menu.ForeColor=ink;
+                }
+                applyCorners(menu.Handle,highContrast);
                 var failed=Path.Combine(Root,"failed");
                 try {recoverItem.Enabled=Directory.Exists(failed) && Directory.EnumerateFiles(failed,"*.json").Any();}
                 catch(IOException) {recoverItem.Enabled=false;}
@@ -204,7 +225,7 @@ namespace OfficeChat {
                     unread=UnreadCount();
                 } finally {Monitor.Exit(backendLock);}
                 tray.Icon=unread>0 ? unreadIcon : appIcon;
-                journalItem.Text=unread>0 ? "Журнал ("+unread+")" : "Журнал";
+                journalItem.Text=unread>0 ? "Журнал повідомлень ("+unread+")" : "Журнал повідомлень";
                 tray.Text=unread>0 ? "Офісний чат · Непрочитані ("+unread+")" : "Офісний чат";
                 if(updateStarted!=default(DateTime)) CheckUpdate(false);
             } catch(Exception ex) {WriteFailure(Root,ex);}

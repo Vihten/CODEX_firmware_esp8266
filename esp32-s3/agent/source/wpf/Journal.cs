@@ -72,29 +72,91 @@ namespace OfficeChat {
             return new TextBlock {Text=text,Foreground=color,TextWrapping=TextWrapping.Wrap};
         }
 
+        TextBlock JournalFeedback() {
+            var label=JournalLabel("",Muted);
+            var style=new Style(typeof(TextBlock));
+            var empty=new Trigger{Property=TextBlock.TextProperty,Value=""};
+            empty.Setters.Add(new Setter(UIElement.VisibilityProperty,Visibility.Collapsed));
+            style.Triggers.Add(empty);label.Style=style;
+            return label;
+        }
+
         TextBox JournalBody(string text) {
             return new TextBox {Text=text,IsReadOnly=true,AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,
                 Background=Brushes.Transparent,Foreground=Ink,BorderThickness=new Thickness(0),Padding=new Thickness(0),
                 IsReadOnlyCaretVisible=false,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
         }
 
-        Button JournalClipboardButton(string label,Action copy) {
+        readonly Brush journalSoft=Tone("#CDE8E1",SystemColors.HighlightBrush);
+        readonly Brush journalLine=Tone("#879491",SystemColors.WindowTextBrush);
+        readonly FontFamily journalFont=new FontFamily("Roboto, Segoe UI");
+
+        // Local templates keep native Button input, focus and automation semantics.
+        static ControlTemplate JournalButtonFace() {
+            var frame=new FrameworkElementFactory(typeof(Border));
+            frame.SetValue(Border.BackgroundProperty,new TemplateBindingExtension(Control.BackgroundProperty));
+            frame.SetValue(Border.BorderBrushProperty,new TemplateBindingExtension(Control.BorderBrushProperty));
+            frame.SetValue(Border.BorderThicknessProperty,new TemplateBindingExtension(Control.BorderThicknessProperty));
+            frame.SetValue(Border.PaddingProperty,new TemplateBindingExtension(Control.PaddingProperty));
+            var content=new FrameworkElementFactory(typeof(ContentPresenter));
+            content.SetValue(FrameworkElement.HorizontalAlignmentProperty,new TemplateBindingExtension(Control.HorizontalContentAlignmentProperty));
+            content.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);
+            frame.AppendChild(content);
+            return new ControlTemplate(typeof(Button)){VisualTree=frame};
+        }
+
+        void JournalActionFace(Button button,bool outline=false) {
+            button.Template=JournalButtonFace();
+            button.BorderThickness=new Thickness(outline ? 1 : 0);
+            button.BorderBrush=journalLine;
+            button.Margin=new Thickness(outline ? 3 : 0);
+            button.MinHeight=outline ? 32 : 22;
+            button.Padding=outline ? new Thickness(10,3,10,3) : new Thickness(2,0,2,0);
+            var style=new Style(typeof(Button));
+            style.Setters.Add(new Setter(Control.BackgroundProperty,outline ? Surface : Brushes.Transparent));
+            style.Setters.Add(new Setter(Control.ForegroundProperty,outline ? Ink : Accent));
+            var hover=new Trigger{Property=UIElement.IsMouseOverProperty,Value=true};
+            hover.Setters.Add(new Setter(Control.BackgroundProperty,journalSoft));
+            if(SystemParameters.HighContrast) hover.Setters.Add(new Setter(Control.ForegroundProperty,SystemColors.HighlightTextBrush));
+            style.Triggers.Add(hover);
+            var disabled=new Trigger{Property=UIElement.IsEnabledProperty,Value=false};
+            disabled.Setters.Add(new Setter(Control.ForegroundProperty,SystemColors.GrayTextBrush));
+            style.Triggers.Add(disabled);
+            button.ClearValue(Control.BackgroundProperty);button.ClearValue(Control.ForegroundProperty);
+            button.Style=style;
+        }
+
+        static System.Windows.Shapes.Path JournalGlyph(Button button,string geometry,bool filled=false) {
+            var path=new System.Windows.Shapes.Path {Data=Geometry.Parse(geometry),Width=16,Height=16,
+                Stretch=Stretch.Uniform,StrokeThickness=1.1,IsHitTestVisible=false};
+            path.SetBinding(filled ? System.Windows.Shapes.Shape.FillProperty : System.Windows.Shapes.Shape.StrokeProperty,
+                new System.Windows.Data.Binding("Foreground"){Source=button});
+            return path;
+        }
+
+        Button JournalClipboardButton(string label,Action copy,double glyphSize=16) {
             Button button = null;
+            FrameworkElement normal=null,done=null;
             var reset = new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(1200)};
-            reset.Tick += delegate { reset.Stop();button.Content=label; };
+            reset.Tick += delegate { reset.Stop();button.Content=normal; };
             button = ActionButton(label,delegate {
                 copy();
-                button.Content="Скопійовано";
+                button.Content=done;
                 reset.Stop();reset.Start();
             });
-            button.Unloaded+=delegate {reset.Stop();button.Content=label;};
+            JournalActionFace(button);
+            normal=JournalGlyph(button,"M 4,13 L 2,13 2,2 12,2 12,4 M 6,6 L 16,6 16,17 6,17 Z");
+            done=JournalGlyph(button,"M 2,9 L 7,14 17,3");
+            normal.Width=normal.Height=done.Width=done.Height=glyphSize;
+            button.Content=normal;button.Width=32;button.Height=32;button.ToolTip=label;
+            button.Unloaded+=delegate {reset.Stop();button.Content=normal;};
             return button;
         }
 
-        Button JournalCopy(TextBox body) {
+        Button JournalCopy(TextBox body,double glyphSize=16) {
             var button = JournalClipboardButton("Копіювати",delegate {
                 Clipboard.SetText(body.SelectionLength == 0 ? body.Text : body.SelectedText);
-            });
+            },glyphSize);
             button.ToolTip = "Копіювати виділений текст або все повідомлення";
             return button;
         }
@@ -117,7 +179,9 @@ namespace OfficeChat {
                 if (!dragged) Process.Start(new ProcessStartInfo(JournalFilePath(msg.Id)) {UseShellExecute=true,Verb="open"});
                 dragged = false;
             });
+            JournalActionFace(open);
             open.HorizontalContentAlignment = HorizontalAlignment.Left;
+            open.Padding=new Thickness(8,0,2,0);
             var caption = new TextBlock { Text=msg.File,TextTrimming=TextTrimming.CharacterEllipsis };
             open.Content = caption;
             Action availability = delegate {
@@ -130,7 +194,8 @@ namespace OfficeChat {
                     row.ToolTip=ex.Message;
                 }
             };
-            row.Background=Brushes.Transparent;
+            row.Background=journalSoft;
+            if(SystemParameters.HighContrast) {open.Foreground=copy.Foreground=SystemColors.HighlightTextBrush;}
             row.MouseEnter+=delegate {if(!journalDragging) availability();};
             open.PreviewKeyDown+=delegate {dragged=false;};
             availability();
@@ -169,7 +234,7 @@ namespace OfficeChat {
             var card = new JournalCard {Message=m};
             var stack = new StackPanel();
             card.Row = JournalId(new Border {Tag=card,Child=stack,Background=Surface,BorderThickness=new Thickness(3,0,0,0),
-                Padding=new Thickness(12,8,12,9),Margin=new Thickness(0,0,0,2)},m.Id);
+                Padding=new Thickness(17,10,12,21),Margin=new Thickness(0,0,0,2)},m.Id);
             var header = new DockPanel();
             card.Body = JournalId(JournalBody(""),"MessageBody");
             if (m.Text.Length > 0) {
@@ -178,10 +243,11 @@ namespace OfficeChat {
             }
             var meta = new StackPanel();
             card.Sender = JournalLabel("",Ink); card.Sender.FontWeight=FontWeights.SemiBold;
-            card.Stamp = JournalLabel("",Muted); card.Stamp.FontSize=12;
+            card.Stamp = JournalLabel("",Muted); card.Stamp.FontSize=13;
+            card.Stamp.Margin=new Thickness(0,6,0,0);
             meta.Children.Add(card.Sender); meta.Children.Add(card.Stamp);
             header.Children.Add(meta); stack.Children.Add(header);
-            card.Body.Margin = new Thickness(0,6,0,0);
+            card.Body.Margin = new Thickness(0,13,0,5);
             card.Body.PreviewMouseWheel += delegate(object s,MouseWheelEventArgs e) {
                 if (journalScroll == null) return;
                 var lines = SystemParameters.WheelScrollLines;
@@ -192,7 +258,7 @@ namespace OfficeChat {
             stack.Children.Add(card.Body);
             if (m.HasFile) stack.Children.Add(JournalFile(m));
             card.States = JournalId(JournalLabel("",Muted),"TargetStatus");
-            card.States.FontSize=12; stack.Children.Add(card.States);
+            card.States.FontSize=13;card.States.Margin=new Thickness(0,10,0,0); stack.Children.Add(card.States);
             card.Row.PreviewMouseLeftButtonDown += delegate { SelectJournalCard(card); };
             card.Row.PreviewKeyDown += delegate(object s,KeyEventArgs e) { if(e.Key==Key.Enter) SelectJournalCard(card); };
             return card;
@@ -335,11 +401,12 @@ namespace OfficeChat {
 
         public void ShowJournal(string id=null) {
             if(journalWindow==null) {
-                var window=MakeWindow("Журнал повідомлень",880,540);
+                var window=MakeWindow("Журнал повідомлень",896,579);
+                window.FontFamily=journalFont;
                 journalWindow=window;
                 window.MinWidth=Math.Min(window.Width,520);
                 window.MinHeight=Math.Min(window.Height,320);
-                var grid=new Grid{Margin=new Thickness(14,8,14,12)};
+                var grid=new Grid{Margin=new Thickness(17,8,17,15)};
                 grid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
                 grid.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
                 grid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
@@ -353,24 +420,36 @@ namespace OfficeChat {
                 journalOlder=JournalId(ActionButton("Раніше",delegate {JournalPage(journalStart-JournalPageSize,null,false,false);}),"HistoryOlder");
                 journalNewer=JournalId(ActionButton("Пізніше",delegate {JournalPage(journalStart+JournalPageSize,null,false,false);}),"HistoryNewer");
                 journalUnread=JournalId(ActionButton("Непрочитані",delegate {RefreshJournal(true);}),"HistoryUnread");
+                foreach(var action in new[]{journalOlder,journalNewer,journalUnread}) JournalActionFace(action,true);
                 nav.Children.Add(journalOlder); nav.Children.Add(journalNewer); nav.Children.Add(journalUnread);
                 journalPeers=JournalId(new ListBox{Background=Surface,Foreground=Ink,BorderThickness=new Thickness(0),
                     Margin=new Thickness(0,0,6,0)},"HistoryPeers");
                 var itemStyle=new Style(typeof(ListBoxItem));
-                itemStyle.Setters.Add(new Setter(Control.PaddingProperty,new Thickness(8,7,8,7)));
+                var peerFrame=new FrameworkElementFactory(typeof(Border));
+                peerFrame.SetValue(Border.BackgroundProperty,new TemplateBindingExtension(Control.BackgroundProperty));
+                peerFrame.SetValue(Border.PaddingProperty,new Thickness(10,0,4,0));
+                var peerContent=new FrameworkElementFactory(typeof(ContentPresenter));
+                peerContent.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);
+                peerFrame.AppendChild(peerContent);
+                itemStyle.Setters.Add(new Setter(Control.TemplateProperty,new ControlTemplate(typeof(ListBoxItem)){VisualTree=peerFrame}));
+                itemStyle.Setters.Add(new Setter(FrameworkElement.HeightProperty,34.0));
+                var selection=new Trigger{Property=ListBoxItem.IsSelectedProperty,Value=true};
+                selection.Setters.Add(new Setter(Control.BackgroundProperty,journalSoft));
+                selection.Setters.Add(new Setter(Control.ForegroundProperty,SystemParameters.HighContrast ? SystemColors.HighlightTextBrush : Ink));
+                itemStyle.Triggers.Add(selection);
                 journalPeers.ItemContainerStyle=itemStyle;
                 journalPeers.SelectionChanged+=delegate {
                     var peer=journalPeers.SelectedItem as JournalPeer;
                     if(!journalChanging && peer!=null) { journalPeer=peer.Id; RenderConversation(true); }
                 };
                 Grid.SetRow(journalPeers,1);grid.Children.Add(journalPeers);
-                journalFeed=JournalId(new StackPanel(),"HistoryFeed");
+                journalFeed=JournalId(new StackPanel{Margin=new Thickness(0,0,10,0)},"HistoryFeed");
                 journalScroll=new ScrollViewer{Content=journalFeed,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
                     HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,CanContentScroll=false};
                 Grid.SetRow(journalScroll,1);Grid.SetColumn(journalScroll,1);grid.Children.Add(journalScroll);
-                journalError=JournalLabel("",Muted);
+                journalError=JournalFeedback();
                 Grid.SetRow(journalError,2);Grid.SetColumnSpan(journalError,2);grid.Children.Add(journalError);
-                window.Content=grid;
+                window.Content=new Border{Background=Canvas,Child=grid};
                 window.Closed+=delegate {
                     journalWindow=null; journalRevision=null; journalSelected=null;
                     journalFeed=null; journalScroll=null; journalPeers=null;
@@ -456,25 +535,31 @@ namespace OfficeChat {
         }
 
         void ShowInboxToast(JournalEntry msg) {
-            var window=MakeWindow(msg.Sender,336,140);
+            var window=MakeWindow(msg.Sender,320,100);
             window.WindowStyle=WindowStyle.None; window.ResizeMode=ResizeMode.NoResize;
             window.Topmost=true; window.ShowInTaskbar=false; window.ShowActivated=false;
-            window.SizeToContent=SizeToContent.Height; window.Background=Surface;
+            window.SizeToContent=SizeToContent.Height;window.FontFamily=journalFont;
+            window.AllowsTransparency=true;window.Background=Brushes.Transparent;
             window.WindowStartupLocation=WindowStartupLocation.Manual;
             JournalId(window,"IncomingToast");
-            var content=new StackPanel{Margin=new Thickness(12,8,12,10)};
-            window.Content=new Border{Child=content,BorderBrush=Accent,BorderThickness=new Thickness(1)};
+            var content=new StackPanel{Margin=new Thickness(11,5,11,4)};
+            window.Content=new Border{Child=content,Background=Surface,BorderBrush=journalLine,
+                CornerRadius=new CornerRadius(7),BorderThickness=new Thickness(1)};
             var body=JournalId(JournalBody(msg.Text),"ToastText");
             body.MaxHeight=Math.Min(150,SystemParameters.WorkArea.Height/3);
             body.VerticalScrollBarVisibility=ScrollBarVisibility.Auto;
-            body.Margin=new Thickness(2,5,2,4);
+            body.Margin=new Thickness(1,1,1,3);
             AutomationProperties.SetName(body,"Текст повідомлення");
             var header=new DockPanel();
             var close=ActionButton("×",window.Close);
+            JournalActionFace(close);close.Width=close.Height=22;close.Foreground=Ink;
+            var cross=JournalGlyph(close,"M 2,2 L 12,12 M 12,2 L 2,12");
+            cross.Width=cross.Height=9;close.Content=cross;
             AutomationProperties.SetName(close,"Закрити");close.ToolTip="Закрити";
             DockPanel.SetDock(close,Dock.Right);header.Children.Add(close);
             if(msg.Text.Length>0) {
-                var copy=JournalId(JournalCopy(body),"ToastCopy");
+                var copy=JournalId(JournalCopy(body,13),"ToastCopy");
+                copy.Width=copy.Height=22;
                 DockPanel.SetDock(copy,Dock.Right);header.Children.Add(copy);
             }
             Action openJournal=delegate {
@@ -482,6 +567,7 @@ namespace OfficeChat {
                 if(journalSelected==msg.Id) window.Close();
             };
             var sender=JournalId(ActionButton(msg.Sender,openJournal),"ToastSender");
+            JournalActionFace(sender);sender.Foreground=Ink;
             sender.Content=new TextBlock{Text=msg.Sender,TextTrimming=TextTrimming.CharacterEllipsis,FontWeight=FontWeights.SemiBold};
             sender.ToolTip="Відкрити в журналі";
             sender.HorizontalContentAlignment=HorizontalAlignment.Left;
@@ -490,6 +576,7 @@ namespace OfficeChat {
             if(msg.Text.Length>0) {
                 content.Children.Add(body);
                 var more=ActionButton("Відкрити в журналі",openJournal);
+                JournalActionFace(more);
                 more.Visibility=Visibility.Collapsed; more.HorizontalAlignment=HorizontalAlignment.Left;
                 content.Children.Add(more);
                 body.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler(delegate(object s,ScrollChangedEventArgs e) {
@@ -499,11 +586,11 @@ namespace OfficeChat {
             if(msg.HasFile) content.Children.Add(JournalFile(msg));
             if(msg.CanReply) {
                 Button reply=null;
-                var editor=new DockPanel{Visibility=Visibility.Collapsed,Margin=new Thickness(0,4,0,0)};
+                var editor=new DockPanel{Visibility=Visibility.Collapsed,Margin=new Thickness(0,12,0,2),MinHeight=40};
                 var field=JournalId(new TextBox{MinHeight=30,VerticalContentAlignment=VerticalAlignment.Center,
-                    Background=Surface,Foreground=Ink,Padding=new Thickness(5,2,5,2)},"ReplyText");
+                    BorderThickness=new Thickness(0),Background=Brushes.Transparent,Foreground=Ink,Padding=new Thickness(0)},"ReplyText");
                 AutomationProperties.SetName(field,"Текст відповіді");
-                var error=JournalLabel("",Muted);
+                var error=JournalFeedback();
                 bool sending=false;
                 Action submit=delegate {
                     if(sending || String.IsNullOrWhiteSpace(field.Text)) return;
@@ -513,9 +600,18 @@ namespace OfficeChat {
                     finally {sending=false;}
                 };
                 var send=JournalId(ActionButton("Надіслати",submit),"SendReply");
+                JournalActionFace(send);send.Width=32;send.Content=JournalGlyph(send,"M 1,2 L 19,10 1,18 4,11 13,10 4,9 Z",true);
+                send.ToolTip="Надіслати";
                 send.IsEnabled=false; DockPanel.SetDock(send,Dock.Right);
-                editor.Children.Add(send); editor.Children.Add(field);
-                field.TextChanged+=delegate {send.IsEnabled=!String.IsNullOrWhiteSpace(field.Text);error.Text="";};
+                var input=new Grid();
+                var hint=JournalLabel("Повідомлення…",Muted);
+                hint.IsHitTestVisible=false;hint.VerticalAlignment=VerticalAlignment.Center;
+                input.Children.Add(hint);input.Children.Add(field);
+                editor.Children.Add(send); editor.Children.Add(input);
+                field.TextChanged+=delegate {
+                    send.IsEnabled=!String.IsNullOrWhiteSpace(field.Text);error.Text="";
+                    hint.Visibility=field.Text.Length==0 ? Visibility.Visible : Visibility.Collapsed;
+                };
                 field.KeyDown+=delegate(object s,KeyEventArgs e) {
                     if(e.Key==Key.Enter) {e.Handled=true;submit();}
                 };
@@ -523,6 +619,7 @@ namespace OfficeChat {
                     toastComposing=true;reply.Visibility=Visibility.Collapsed;editor.Visibility=Visibility.Visible;
                     window.Activate();field.Focus();Keyboard.Focus(field);
                 }),"ToastReply");
+                JournalActionFace(reply);reply.Content="ВІДПОВІСТИ";
                 reply.HorizontalAlignment=HorizontalAlignment.Right;content.Children.Add(reply);
                 content.Children.Add(editor);content.Children.Add(error);
             }

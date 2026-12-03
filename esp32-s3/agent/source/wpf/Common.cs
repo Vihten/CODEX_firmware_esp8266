@@ -18,7 +18,7 @@ namespace OfficeChat {
             return brush;
         }
         readonly Brush Ink = Tone("#191D1C", SystemColors.WindowTextBrush);
-        readonly Brush Muted = Tone("#45504D", SystemColors.WindowTextBrush);
+        readonly Brush Muted = Tone("#3F4947", SystemColors.WindowTextBrush);
         readonly Brush Accent = Tone("#006B60", SystemColors.HighlightBrush);
         readonly Brush Surface = Tone("#FFFFFF", SystemColors.WindowBrush);
         readonly Brush Canvas = Tone("#F4FAF8", SystemColors.ControlBrush);
@@ -27,7 +27,7 @@ namespace OfficeChat {
             var area = SystemParameters.WorkArea;
             var window = new Window {
                 Title=title, Width=Math.Min(w,area.Width), Height=Math.Min(h,area.Height),
-                Background=Canvas, Foreground=Ink, FontFamily=new FontFamily("Segoe UI"),
+                Background=Canvas, Foreground=Ink, FontFamily=new FontFamily("Roboto, Segoe UI"),
                 FontSize=14, UseLayoutRounding=true, SnapsToDevicePixels=true,
                 WindowStartupLocation=WindowStartupLocation.CenterScreen
             };
@@ -41,12 +41,35 @@ namespace OfficeChat {
             }
             return window;
         }
+        static readonly Lazy<ControlTemplate> capsule = new Lazy<ControlTemplate>(() =>
+            (ControlTemplate)System.Windows.Markup.XamlReader.Parse(@"
+            <ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+                 xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='{x:Type Button}'>
+              <Grid>
+                <Border x:Name='Frame' CornerRadius='64' Background='{TemplateBinding Background}'
+                    BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}'/>
+                <Border x:Name='Layer' CornerRadius='64' Background='{TemplateBinding Foreground}' Opacity='0'/>
+                <ContentPresenter x:Name='Label' HorizontalAlignment='Center' VerticalAlignment='Center'
+                    Margin='{TemplateBinding Padding}' RecognizesAccessKey='True'/>
+              </Grid>
+              <ControlTemplate.Triggers>
+                <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Layer' Property='Opacity' Value='.08'/></Trigger>
+                <Trigger Property='IsPressed' Value='True'><Setter TargetName='Layer' Property='Opacity' Value='.14'/></Trigger>
+                <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='Frame' Property='BorderThickness' Value='2'/></Trigger>
+                <Trigger Property='IsEnabled' Value='False'>
+                  <Setter TargetName='Frame' Property='Background' Value='#DFE6E4'/>
+                  <Setter TargetName='Frame' Property='BorderBrush' Value='#DFE6E4'/>
+                  <Setter TargetName='Label' Property='TextElement.Foreground' Value='#596562'/>
+                </Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>"));
         Button ActionButton(string label, Action click) {
             var button = new Button {
                 Content=label, Padding=new Thickness(12,5,12,5), Margin=new Thickness(2),
-                MinHeight=30, Background=Surface, Foreground=Ink,
+                MinHeight=30, Background=Surface, Foreground=Ink, FontWeight=FontWeights.Medium,
                 BorderBrush=Tone("#879491",SystemColors.WindowTextBrush)
             };
+            if(!SystemParameters.HighContrast) button.Template=capsule.Value;
             AutomationProperties.SetName(button,label);
             button.Click += delegate {
                 try { click(); }
@@ -79,8 +102,10 @@ namespace OfficeChat {
             Window window;
             if(diagnosticWindows.TryGetValue(id,out window)) { BringForward(window); return; }
             window=MakeWindow(String.IsNullOrEmpty(id)?"Стан зв’язку":"Стан зв’язку · "+id,590,430);
-            var root=new DockPanel {Margin=new Thickness(12)};
-            var actions=new WrapPanel();
+            var root=new DockPanel {Margin=new Thickness(16)};
+            var title=new TextBlock { Text="Звіт про стан зв’язку",FontSize=18, FontWeight=FontWeights.Medium, Margin=new Thickness(0,0,0,10) };
+            DockPanel.SetDock(title,Dock.Top);root.Children.Add(title);
+            var actions=new WrapPanel {Margin=new Thickness(0,8,0,0)};
             DockPanel.SetDock(actions,Dock.Bottom);
             root.Children.Add(actions);
             var report=ReportBox();
@@ -139,22 +164,36 @@ namespace OfficeChat {
         Window peersWindow;
         void ShowPeers() {
             if(peersWindow!=null) {BringForward(peersWindow);return;}
-            var window=MakeWindow("Комп’ютери мережі",560,440);
-            var layout=new DockPanel {Margin=new Thickness(14)};
-            window.Content=layout;
-            var local=new TextBlock {TextWrapping=TextWrapping.Wrap,Foreground=Muted,Margin=new Thickness(2,0,2,10)};
-            DockPanel.SetDock(local,Dock.Top);layout.Children.Add(local);
+            var window=MakeWindow("Комп’ютери мережі",700,448);
+            var layout=new StackPanel {Margin=new Thickness(18)};
+            window.Content=new ScrollViewer {Content=layout,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
+            var local=new TextBlock {FontWeight=FontWeights.Medium,Margin=new Thickness(0,0,0,6)};
+            var identityRow=new DockPanel();
+            layout.Children.Add(identityRow);
+            Dictionary<string,object> snapshot=null;
+            var copyIdentity=ActionButton("Скопіювати ID та відбиток",delegate {
+                if(snapshot!=null) Clipboard.SetText("ID "+Detail(snapshot,"self_id")+"   "+Detail(snapshot,"self_fingerprint"));
+            });
+            DockPanel.SetDock(copyIdentity,Dock.Right);
+            identityRow.Children.Add(copyIdentity);
+            local.VerticalAlignment=VerticalAlignment.Center;
+            identityRow.Children.Add(local);
+            var ownFingerprint=ReportBox();
+            layout.Children.Add(ownFingerprint);
             var footer=new StackPanel();
-            DockPanel.SetDock(footer,Dock.Bottom);layout.Children.Add(footer);
             var details=ReportBox(); details.MinHeight=62;details.MaxHeight=112;footer.Children.Add(details);
             var confirmed=new CheckBox {Content="Звірено код на обох ПК",Margin=new Thickness(4,8,4,4)};
             footer.Children.Add(confirmed);
             var actions=new WrapPanel();footer.Children.Add(actions);
-            var list=new ListBox {Background=Surface,Foreground=Ink,DisplayMemberPath="Content"};
-            layout.Children.Add(list);
-            Dictionary<string,object> snapshot=null;
+            var peerPicker=new StackPanel();
+            layout.Children.Add(peerPicker);layout.Children.Add(footer);
+            peerPicker.Children.Add(new TextBlock {Text="Інший ПК",FontWeight=FontWeights.Medium,Margin=new Thickness(0,8,0,4)});
+            var list=new ComboBox {Background=Surface,Foreground=Ink,MinHeight=32};
+            peerPicker.Children.Add(list);
+            peerPicker.Children.Add(new TextBlock {Text="Виберіть один одного на обох ПК. Звірте цей код особисто або телефоном.",
+                Foreground=Muted,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,8,0,4)});
             Func<Dictionary<string,object>> selected=delegate {
-                var row=list.SelectedItem as ListBoxItem;
+                var row=list.SelectedItem as ComboBoxItem;
                 return row==null? null : (Dictionary<string,object>)row.Tag;
             };
             Button approve=null;
@@ -168,9 +207,10 @@ namespace OfficeChat {
             };
             Action refresh=delegate {
                 snapshot=Call("peers"); list.Items.Clear();
-                local.Text="Цей ПК: "+Detail(snapshot,"self_id")+"   "+Detail(snapshot,"self_fingerprint");
+                local.Text="Цей ПК   ·   "+Detail(snapshot,"self_id");
+                ownFingerprint.Text=Detail(snapshot,"self_fingerprint");
                 foreach(var row in DetailRows(snapshot,"candidates")) {
-                    list.Items.Add(new ListBoxItem {Content=Detail(row,"name")+"   "+Detail(row,"id"),Tag=row});
+                    list.Items.Add(new ComboBoxItem {Content=Detail(row,"name")+"   "+Detail(row,"id"),Tag=row});
                 }
                 if(list.Items.Count>0) list.SelectedIndex=0;
                 selection();
@@ -187,6 +227,9 @@ namespace OfficeChat {
                 Call("approve",Detail(row,"id"),Detail(row,"name"),Detail(row,"fingerprint"),Detail(snapshot,"self_id"),Detail(snapshot,"self_fingerprint"));
                 refresh();
             });
+            approve.Background=Accent;
+            approve.BorderBrush=Accent;
+            approve.Foreground=SystemParameters.HighContrast?SystemColors.HighlightTextBrush:Brushes.White;
             actions.Children.Add(approve);
             peersWindow=window;
             window.Closed+=delegate{peersWindow=null;};

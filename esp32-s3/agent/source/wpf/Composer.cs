@@ -34,7 +34,9 @@ namespace OfficeChat {
         Window composerWindow;
         StackPanel composerEditor, composerReceipts;
         TextBox composerText;
-        TextBlock composerStatus, composerFile, composerCount;
+        TextBlock composerStatus, composerFile, composerCount, composerHint, composerHeading;
+        Button composerWrite, composerResults;
+        bool composerExpanded;
         Button composerSend, composerClear, composerAttach, composerRemove, composerAll, composerPeersOnly;
         Button composerReload;
         DispatcherTimer composerDebounce;
@@ -71,18 +73,102 @@ namespace OfficeChat {
                 VerticalAlignment=VerticalAlignment.Center};
         }
 
+        // One border renders each interaction state, keeping desk labels fixed while the outline changes.
+        ControlTemplate ComposerTemplate(Type type, double radius, bool desk, bool primary) {
+            var template=new ControlTemplate(type);
+            var frame=new FrameworkElementFactory(typeof(Border),"Frame");
+            frame.SetValue(Border.CornerRadiusProperty,new CornerRadius(radius));
+            frame.SetValue(Border.BackgroundProperty,new TemplateBindingExtension(Control.BackgroundProperty));
+            frame.SetValue(Border.BorderBrushProperty,new TemplateBindingExtension(Control.BorderBrushProperty));
+            frame.SetValue(Border.BorderThicknessProperty,new TemplateBindingExtension(Control.BorderThicknessProperty));
+            var face=new FrameworkElementFactory(typeof(ContentPresenter));
+            face.SetValue(FrameworkElement.HorizontalAlignmentProperty,HorizontalAlignment.Center);
+            face.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);
+            frame.AppendChild(face);
+            template.VisualTree=frame;
+            var hover=new Trigger {Property=UIElement.IsMouseOverProperty,Value=true};
+            hover.Setters.Add(new Setter(Border.BackgroundProperty,
+                Tone(primary ? "#005A51" : "#E5F2EF",SystemColors.ControlLightBrush),"Frame"));
+            template.Triggers.Add(hover);
+            if (desk) {
+                var selected=new Trigger {Property=ToggleButton.IsCheckedProperty,Value=true};
+                selected.Setters.Add(new Setter(Border.BackgroundProperty,Tone("#CCE8E2",SystemColors.ControlLightBrush),"Frame"));
+                selected.Setters.Add(new Setter(Border.BorderBrushProperty,Accent,"Frame"));
+                selected.Setters.Add(new Setter(Border.BorderThicknessProperty,new Thickness(2),"Frame"));
+                template.Triggers.Add(selected);
+                var selectedHover=new MultiTrigger();
+                selectedHover.Conditions.Add(new Condition(ToggleButton.IsCheckedProperty,true));
+                selectedHover.Conditions.Add(new Condition(UIElement.IsMouseOverProperty,true));
+                selectedHover.Setters.Add(new Setter(Border.BackgroundProperty,Tone("#BFDCD6",SystemColors.ControlLightBrush),"Frame"));
+                template.Triggers.Add(selectedHover);
+            }
+            var focus=new Trigger {Property=UIElement.IsKeyboardFocusedProperty,Value=true};
+            focus.Setters.Add(new Setter(Border.BorderBrushProperty,Accent,"Frame"));
+            focus.Setters.Add(new Setter(Border.BorderThicknessProperty,new Thickness(2),"Frame"));
+            template.Triggers.Add(focus);
+            var disabled=new Trigger {Property=UIElement.IsEnabledProperty,Value=false};
+            disabled.Setters.Add(new Setter(Border.BackgroundProperty,desk ? Canvas :
+                radius<=4 ? Brushes.Transparent : Tone("#DFE5E4",SystemColors.ControlBrush),"Frame"));
+            if (radius<=4) disabled.Setters.Add(new Setter(UIElement.OpacityProperty,0.65));
+            if (!desk) disabled.Setters.Add(new Setter(Control.ForegroundProperty,SystemColors.GrayTextBrush));
+            template.Triggers.Add(disabled);
+            return template;
+        }
+
+        Button ComposerLink(string label, Action click) {
+            var button=ActionButton(label,click);
+            button.Foreground=Accent;
+            button.Background=Brushes.Transparent;
+            button.BorderThickness=new Thickness(0);
+            button.Padding=new Thickness(4);
+            button.Margin=new Thickness(8,0,8,0);
+            button.Template=ComposerTemplate(typeof(Button),4,false,false);
+            return button;
+        }
+
+        Button ComposerGlyph(string label, string geometry, Action click) {
+            var button=ComposerLink(label,click);
+            button.Width=34;
+            button.Height=28;
+            button.MinWidth=button.MinHeight=0;
+            button.Margin=new Thickness(1,0,1,0);
+            button.VerticalAlignment=VerticalAlignment.Top;
+            button.ToolTip=label;
+            button.Content=new System.Windows.Shapes.Path {Data=Geometry.Parse(geometry),Stroke=Accent,
+                StrokeThickness=1.25,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,
+                StrokeLineJoin=PenLineJoin.Round,Stretch=Stretch.Uniform,Width=17,Height=17};
+            return button;
+        }
+
+        void ExpandComposer(bool focus) {
+            composerExpanded=true;
+            UpdateComposerControls();
+            if (focus) composerText.Focus();
+        }
+
         void AddComposerSeat(Grid grid, string name, int column, int row, int columns, int rows) {
-            var button = new ToggleButton {Margin=new Thickness(3), Padding=new Thickness(4,7,4,7),
-                MinHeight=57, HorizontalContentAlignment=HorizontalAlignment.Center, IsEnabled=false};
-            var label = ComposerLabel(name,Ink);
-            label.FontWeight = FontWeights.SemiBold;
-            label.TextAlignment = TextAlignment.Center;
-            var detail = ComposerLabel("Поза мережею",Muted);
-            detail.FontSize = 12;
-            detail.TextAlignment = TextAlignment.Center;
-            var stack = new StackPanel();
-            stack.Children.Add(label);
-            stack.Children.Add(detail);
+            bool board=name=="Табло";
+            var button=new ToggleButton {Margin=new Thickness(4),Background=Surface,
+                BorderBrush=Tone("#879491",SystemColors.WindowTextBrush),BorderThickness=new Thickness(1),
+                Template=ComposerTemplate(typeof(ToggleButton),board ? 20 : 10,true,false),IsEnabled=false};
+            if (board) { button.Width=118; button.Height=36; }
+            var label=ComposerLabel(name,Ink);
+            label.FontSize=14;
+            label.FontWeight=FontWeights.Medium;
+            var mark=new System.Windows.Shapes.Path {Data=Geometry.Parse("M1,6 L5,10 L13,1"),Stroke=Accent,
+                StrokeThickness=2,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,7,0)};
+            mark.SetBinding(UIElement.VisibilityProperty,new System.Windows.Data.Binding("IsChecked") {
+                Source=button,Converter=new BooleanToVisibilityConverter()});
+            var nameLine=new StackPanel {Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center};
+            nameLine.Children.Add(mark);
+            nameLine.Children.Add(label);
+            var detail=ComposerLabel("Поза мережею",Muted);
+            detail.FontSize=13;
+            detail.Margin=new Thickness(0,2,0,0);
+            detail.TextAlignment=TextAlignment.Center;
+            var stack=new StackPanel();
+            stack.Children.Add(nameLine);
+            if (!board) stack.Children.Add(detail);
             button.Content = stack;
             var seat = new ComposerSeat {Name=name, Button=button, Caption=detail};
             composerSeats.Add(seat);
@@ -97,38 +183,46 @@ namespace OfficeChat {
                 if (button.IsChecked == true) composerSelection[seat.Id] = seat.Pin;
                 else composerSelection.Remove(seat.Id);
                 ComposerEdited();
-                if (button.IsChecked == true) composerText.Focus();
+                if (button.IsChecked == true && !composerExpanded) ExpandComposer(true);
             };
             button.Checked += selectionChanged;
             button.Unchecked += selectionChanged;
         }
 
         void BuildComposer() {
-            composerWindow = MakeWindow("Офісний чат",810,570);
-            composerWindow.MinWidth = Math.Min(570,SystemParameters.WorkArea.Width);
-            composerWindow.MinHeight = Math.Min(310,SystemParameters.WorkArea.Height);
-            var page = new StackPanel {Margin=new Thickness(16,12,16,16)};
-            var scroll = new ScrollViewer {Content=page, VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+            composerWindow=MakeWindow("Офісний чат",784,306);
+            composerWindow.ResizeMode=ResizeMode.CanMinimize;
+            composerWindow.SizeToContent=SizeToContent.Height;
+            composerWindow.MaxHeight=SystemParameters.WorkArea.Height;
+            // WPF's native frame has a narrower client inset than the old fixed WinForms frame.
+            var page=new StackPanel {Margin=new Thickness(17,9,17,16)};
+            var scroll=new ScrollViewer {Content=page,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
-            composerWindow.Content = scroll;
-            var header = new DockPanel {LastChildFill=true, Margin=new Thickness(0,0,0,8)};
+            composerWindow.Content=scroll;
+            var header=new DockPanel {Height=40,Margin=new Thickness(6,0,0,0)};
             page.Children.Add(header);
-            var links = new WrapPanel();
+            var links=new StackPanel {Orientation=Orientation.Horizontal};
             DockPanel.SetDock(links,Dock.Right);
             header.Children.Add(links);
-            links.Children.Add(ActionButton("Журнал повідомлень",delegate { ShowJournal(); }));
-            links.Children.Add(ActionButton("Комп’ютери мережі",ShowPeers));
-            var title = ComposerLabel("Оберіть отримувачів",Ink);
-            title.FontSize=18;
-            title.FontWeight=FontWeights.SemiBold;
-            header.Children.Add(title);
+            var journalLink=ComposerLink("Журнал повідомлень",delegate { ShowJournal(); });
+            journalLink.Margin=new Thickness(8,0,32,0);
+            links.Children.Add(journalLink);
+            composerResults=ComposerLink("Результати надсилання",delegate {
+                ExpandComposer(false); composerReceipts.BringIntoView();
+            });
+            links.Children.Add(composerResults);
+            links.Children.Add(ComposerLink("Комп’ютери мережі",ShowPeers));
+            composerHeading=ComposerLabel("Оберіть отримувачів",Ink);
+            composerHeading.FontSize=17;
+            composerHeading.FontWeight=FontWeights.SemiBold;
+            header.Children.Add(composerHeading);
 
-            var seats = new Grid {Background=Surface,Margin=new Thickness(0,0,0,6)};
-            for (int i=0; i<7; i++)
+            var seats=new Grid();
+            for (int i=0;i<7;i++)
                 seats.ColumnDefinitions.Add(new ColumnDefinition {Width=i==2 || i==5
-                    ? new GridLength(14) : new GridLength(1,GridUnitType.Star)});
-            seats.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
-            seats.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
+                    ? new GridLength(20) : new GridLength(1,GridUnitType.Star)});
+            seats.RowDefinitions.Add(new RowDefinition());
+            seats.RowDefinitions.Add(new RowDefinition());
             AddComposerSeat(seats,"Табло",0,0,2,1);
             AddComposerSeat(seats,"Влад",0,1,1,1);
             AddComposerSeat(seats,"Олексій",1,1,1,1);
@@ -137,23 +231,27 @@ namespace OfficeChat {
             AddComposerSeat(seats,"Саша",3,1,1,1);
             AddComposerSeat(seats,"Микола",4,1,1,1);
             AddComposerSeat(seats,"Олег",6,0,1,2);
-            page.Children.Add(seats);
-            var groups = new WrapPanel {Margin=new Thickness(0,0,0,12)};
-            composerPeersOnly=ActionButton("Усім",delegate { SelectComposerGroup(false); });
-            composerAll=ActionButton("Усім і на табло",delegate { SelectComposerGroup(true); });
-            groups.Children.Add(composerPeersOnly);
-            groups.Children.Add(composerAll);
-            page.Children.Add(groups);
-
-            composerEditor = new StackPanel();
+            page.Children.Add(new Border {Child=seats,Padding=new Thickness(8),Height=156,Background=Surface});
+            composerEditor=new StackPanel {Background=Surface,Margin=new Thickness(3,3,3,2)};
             page.Children.Add(composerEditor);
-            composerEditor.Children.Add(ComposerLabel("Повідомлення",Ink));
-            composerText = new TextBox {AcceptsReturn=true,TextWrapping=TextWrapping.Wrap, MinLines=3,
-                MaxLines=6, MaxLength=262144, VerticalScrollBarVisibility=ScrollBarVisibility.Auto, Padding=new Thickness(9),
-                Margin=new Thickness(0,5,0,4),Background=Surface, Foreground=Ink};
+            var field=new DockPanel {Margin=new Thickness(12,6,8,0)};
+            composerEditor.Children.Add(field);
+            var glyphs=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Top};
+            DockPanel.SetDock(glyphs,Dock.Right);
+            field.Children.Add(glyphs);
+            var input=new Grid();
+            field.Children.Add(input);
+            composerText=new TextBox {AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,MinLines=1,MaxLines=5,
+                MaxLength=262144,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Padding=new Thickness(3,3,3,2),
+                Margin=new Thickness(0),BorderThickness=new Thickness(0),Background=Surface,Foreground=Ink,
+                VerticalAlignment=VerticalAlignment.Center,FontSize=14};
             ComposerId(composerText,"MessageText");
             AutomationProperties.SetName(composerText,"Повідомлення");
-            composerEditor.Children.Add(composerText);
+            input.Children.Add(composerText);
+            composerHint=ComposerLabel("Повідомлення…",Muted);
+            composerHint.Margin=new Thickness(4,0,0,0);
+            composerHint.IsHitTestVisible=false;
+            input.Children.Add(composerHint);
             composerText.TextChanged += delegate { if (!composerApplying) ComposerEdited(); };
             composerText.PreviewKeyDown += delegate(object sender,KeyEventArgs e) {
                 if (e.Key==Key.Enter && Keyboard.Modifiers==ModifierKeys.Control) {
@@ -173,8 +271,8 @@ namespace OfficeChat {
                 if (paths!=null && paths.Length==1) ChooseComposerFile(paths[0]);
                 else composerStatus.Text="Перетягніть один файл.";
             };
-            var fileRow=new DockPanel();
-            composerRemove=ActionButton("Прибрати файл",delegate {
+            var fileRow=new DockPanel {Background=Tone("#E4F1EE",SystemColors.ControlBrush)};
+            composerRemove=ComposerGlyph("Прибрати файл","M3,3 L13,13 M13,3 L3,13",delegate {
                 composerPath=composerFileName=null;
                 composerFileAvailable=false;
                 ComposerEdited();
@@ -185,28 +283,20 @@ namespace OfficeChat {
             fileRow.Children.Add(composerFile);
             composerEditor.Children.Add(fileRow);
 
-            var toolbar = new DockPanel {Margin=new Thickness(0,5,0,6)};
-            composerSend=ActionButton("Надіслати",SendComposer);
-            ComposerId(composerSend,"SendMessage");
-            composerSend.Background=Accent;
-            composerSend.Foreground=SystemParameters.HighContrast ? SystemColors.HighlightTextBrush : Brushes.White;
-            composerSend.ToolTip="Ctrl+Enter";
-            DockPanel.SetDock(composerSend,Dock.Right);
-            toolbar.Children.Add(composerSend);
-            composerCount=ComposerLabel("",Muted);
-            composerCount.Margin=new Thickness(6,0,8,0);
-            DockPanel.SetDock(composerCount,Dock.Right);
-            toolbar.Children.Add(composerCount);
-            var tools=new WrapPanel();
-            composerAttach=ActionButton("Додати файл…",delegate {
+            var line=new Border {Height=1,Background=Tone("#879491",SystemColors.WindowTextBrush),
+                Margin=new Thickness(12,0,8,4)};
+            composerText.GotKeyboardFocus+=delegate {line.Height=2;line.Background=Accent;};
+            composerText.LostKeyboardFocus+=delegate {line.Height=1;line.Background=Tone("#879491",SystemColors.WindowTextBrush);};
+            composerEditor.Children.Add(line);
+            composerAttach=ComposerGlyph("Додати файл…","M5,11 L11,3 C14,-1 19,3 16,7 L8,17 C4,22 -2,17 2,12 L10,2 M5,13 L12,4",delegate {
                 var picker=new OpenFileDialog {Multiselect=false,CheckFileExists=true};
                 if (picker.ShowDialog(composerWindow)==true) ChooseComposerFile(picker.FileName);
             });
             ComposerId(composerAttach,"AttachFile");
-            composerClear=ActionButton("Очистити",ClearComposer);
-            tools.Children.Add(composerAttach);
+            glyphs.Children.Add(composerAttach);
             var emojiMenu=new ContextMenu();
-            var emojiButton=ActionButton("Емодзі",delegate { emojiMenu.IsOpen=true; });
+            var emojiButton=ComposerGlyph("Емодзі","M9,1 A8,8 0 1 1 8.99,1 M5,10 Q9,16 13,10 M6,6 L6.2,6 M12,6 L12.2,6",
+                delegate {emojiMenu.IsOpen=true;});
             emojiMenu.PlacementTarget=emojiButton;
             emojiMenu.Placement=PlacementMode.Bottom;
             foreach (string symbol in new[] {"🙂","👍","✅","👋","❤️","🎉"}) {
@@ -220,12 +310,47 @@ namespace OfficeChat {
                 };
                 emojiMenu.Items.Add(item);
             }
-            tools.Children.Add(emojiButton);
-            tools.Children.Add(composerClear);
-            toolbar.Children.Add(tools);
-            composerEditor.Children.Add(toolbar);
+            glyphs.Children.Add(emojiButton);
+            var footer=new DockPanel {MinHeight=52,Margin=new Thickness(3,3,3,0)};
+            page.Children.Add(footer);
+            var groups=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+            DockPanel.SetDock(groups,Dock.Left);
+            footer.Children.Add(groups);
+            composerPeersOnly=ActionButton("Усім",delegate { SelectComposerGroup(false); });
+            composerAll=ActionButton("Усім і на табло",delegate { SelectComposerGroup(true); });
+            foreach (var chip in new[] {composerPeersOnly,composerAll}) {
+                chip.Template=ComposerTemplate(typeof(Button),17.5,false,false);
+                chip.Padding=new Thickness(6,2,6,2);
+                chip.Width=chip==composerAll ? 134 : 76;
+                chip.Height=35;
+                chip.Margin=new Thickness(2,0,6,0);
+                groups.Children.Add(chip);
+            }
+            composerSend=ActionButton("Надіслати",SendComposer);
+            ComposerId(composerSend,"SendMessage");
+            composerSend.ToolTip="Ctrl+Enter";
+            composerWrite=ActionButton("Написати",delegate {ExpandComposer(true);});
+            foreach (var primary in new[] {composerWrite,composerSend}) {
+                primary.Template=ComposerTemplate(typeof(Button),24,false,true);
+                primary.Width=132;
+                primary.Height=46;
+                primary.Background=Accent;
+                primary.Foreground=SystemParameters.HighContrast ? SystemColors.HighlightTextBrush : Brushes.White;
+                primary.BorderThickness=new Thickness(0);
+                DockPanel.SetDock(primary,Dock.Right);
+                footer.Children.Add(primary);
+            }
+            composerClear=ComposerGlyph("Очистити","M3,3 L13,13 M13,3 L3,13",ClearComposer);
+            composerClear.VerticalAlignment=VerticalAlignment.Center;
+            DockPanel.SetDock(composerClear,Dock.Right);
+            footer.Children.Add(composerClear);
+            composerCount=ComposerLabel("",Muted);
+            composerCount.FontSize=12;
+            DockPanel.SetDock(composerCount,Dock.Right);
+            footer.Children.Add(composerCount);
             composerStatus=ComposerLabel("",Muted);
-            page.Children.Add(composerStatus);
+            composerStatus.FontSize=12;
+            footer.Children.Add(composerStatus);
             composerReload=ActionButton("Завантажити чернетку",delegate { LoadComposer(false); });
             composerReload.HorizontalAlignment=HorizontalAlignment.Left;
             page.Children.Add(composerReload);
@@ -305,6 +430,7 @@ namespace OfficeChat {
                 composerFileAvailable=false;
                 composerDirty=false;
                 composerVersion++;
+                if (composerText.Text.Length>0 || composerFileName!=null || composerSelection.Count>0 || !String.IsNullOrEmpty(composerDelivery)) composerExpanded=true;
             } finally { composerApplying=false; }
         }
 
@@ -323,7 +449,7 @@ namespace OfficeChat {
             foreach (var seat in composerSeats)
                 if (CanSelectSeat(seat) && (withBoard || seat.Id!="board")) composerSelection[seat.Id]=seat.Pin;
             ComposerEdited();
-            composerText.Focus();
+            ExpandComposer(true);
         }
 
         void UpdateComposerControls() {
@@ -338,8 +464,6 @@ namespace OfficeChat {
                 bool chosen=available && composerSelection.TryGetValue(seat.Id,out pin) && pin==seat.Pin;
                 seat.Button.IsEnabled=available;
                 seat.Button.IsChecked=chosen;
-                seat.Button.BorderBrush=chosen ? Accent : SystemColors.ControlDarkBrush;
-                seat.Button.BorderThickness=new Thickness(chosen ? 2 : 1);
                 if (available) { anySeat=true; if (seat.Id!="board") anyPeer=true; }
                 if (chosen) selected++;
             } } finally { composerSyncingSeats=false; }
@@ -355,6 +479,16 @@ namespace OfficeChat {
             composerFile.ToolTip=composerPath;
             string body=composerText.Text.Replace("\r\n","\n");
             int bytes=Encoding.UTF8.GetByteCount(body);
+            composerHint.Visibility=body.Length==0 ? Visibility.Visible : Visibility.Collapsed;
+            composerHeading.Text=composerRosterReady ? "Оберіть отримувачів" : "Очікуємо список учасників";
+            composerEditor.Visibility=composerExpanded ? Visibility.Visible : Visibility.Collapsed;
+            composerSend.Visibility=composerEditor.Visibility;
+            composerWrite.Visibility=composerExpanded ? Visibility.Collapsed : Visibility.Visible;
+            composerWrite.IsEnabled=editable;
+            composerClear.Visibility=composerExpanded && composerClear.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+            composerReceipts.Visibility=composerExpanded && composerRows.Count>0 ? Visibility.Visible : Visibility.Collapsed;
+            composerResults.Visibility=String.IsNullOrEmpty(composerDelivery) ? Visibility.Collapsed : Visibility.Visible;
+            composerCount.Visibility=composerExpanded && bytes>=460 ? Visibility.Visible : Visibility.Collapsed;
             composerCount.Text=bytes+" / 512 Б";
             composerSend.IsEnabled=editable && selected>0 && selected==composerSelection.Count && bytes<=512 &&
                 !Regex.IsMatch(body,@"[\x00-\x09\x0b-\x1f\x7f]") &&

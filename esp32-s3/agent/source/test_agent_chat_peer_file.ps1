@@ -149,7 +149,12 @@ try {
     Check (@(Get-ChildItem -Force $downloads).Count -eq 0) 'Failed stream left download bytes'
     Check (@(Get-ChildItem $inbox).Count -eq 0) 'Failed stream published a receipt'
     [IO.File]::WriteAllText("$downloads\report.bin",'original')
-    Check ((Send-File $uuid 'report.bin') -ceq $uuid) 'Missing receipt'
+    $events = [Collections.Generic.List[string]]::new()
+    $progress = { param($phase,$bytes) $events.Add("$phase/$bytes") }
+    Check ((Send-ChatPeerAttachment $a $bid $uuid $source 'report.bin' $size $sha 'fixture caption' $progress) -ceq $uuid) 'Missing receipt'
+    Check ($events[0] -ceq 'waiting/0' -and $events[1] -ceq 'sending/65536' -and
+        $events[$events.Count-3] -ceq "sending/$size" -and $events[$events.Count-2] -ceq "saving/$size" -and
+        $events[$events.Count-1] -ceq "receipt/$size") 'Incomplete or unordered live file progress'
     Check (($a.SendErrors() | Where-Object id -ceq $bid).reason -ceq 'ok') 'Successful retry left stale sender diagnostic'
     $record = Get-Content -LiteralPath "$inbox\$uuid.json" -Raw -Encoding UTF8 | ConvertFrom-Json
     $saved = "$downloads\report (1).bin"
@@ -168,7 +173,9 @@ try {
     [IO.File]::WriteAllBytes($saved,$data)
     Check ((Send-File $uuid 'report.bin') -ceq $uuid) 'Interrupted publication did not recover'
     [IO.File]::Move("$inbox\$uuid.json","$seen\$uuid.json")
-    Check ((Send-File $uuid 'report.bin') -ceq $uuid) 'Retry after tray consumed receipt failed'
+    $events.Clear()
+    Check ((Send-ChatPeerAttachment $a $bid $uuid $source 'report.bin' $size $sha 'fixture caption' $progress) -ceq $uuid) 'Retry after tray consumed receipt failed'
+    Check (($events -join ',') -ceq "waiting/0,receipt/$size") 'Already saved file retransmitted bytes'
     Check (@(Get-ChildItem -Force $downloads).Count -eq 2) 'Retry duplicated download'
     Expect-FileReason { Send-File $uuid 'other.bin' } 'remote-conflict'
     Reject { Send-ChatPeerMessage $a $bid $uuid 'fixture caption' } 'text/file ID conflict'

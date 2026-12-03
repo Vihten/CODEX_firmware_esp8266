@@ -141,6 +141,21 @@ try {
     Write-Fixture 'roster.json' $snapshot
     Update-Seats
     Check ($buttons['Дімасік'].Enabled) 'Verified online peer not selectable'
+    Write-Fixture 'diagnostics.json' @{peers=@(@{id=$peer.id;fingerprint=$pin;contact_utc='2026-12-03T10:11:12Z'
+        agent_version='20261203091500';file_capable=$true;last_error='fixture error';verdict='У мережі.'})}
+    $mouseUp = [Windows.Forms.Control].GetMethod('OnMouseUp',[Reflection.BindingFlags]'Instance,NonPublic')
+    $mouseUp.Invoke($buttons['Дімасік'],@([Windows.Forms.MouseEventArgs]::new('Right',1,2,2,0)))
+    try {
+        Check ($diagnosticView.Text -like '*2026-12-03*20261203091500*файлів: Так*fixture error*') 'Target report fields'
+        $diagnosticWindow.Controls.Find('CopyReport',$true)[0].PerformClick()
+        Check ($copiedIdentity -ceq $diagnosticView.Text) 'Copy targeted report'
+        $diagnosticWindow.Controls.Find('TestPeer',$true)[0].PerformClick()
+        $probe = Read-ChatJson (Join-Path $testRoot 'peer-test.json')
+        Check ($probe.id -ceq $peer.id -and $probe.pin -ceq $pin -and $probe.token -cmatch $chatUuid) 'Target test request'
+        Write-Fixture 'peer-test-result.json' @{id=$probe.id;pin=$pin;token=$probe.token;status='ok'}
+        Update-ConnectionDiagnosticsView
+        Check ($diagnosticView.Text.Contains("Зв’язок підтверджено") -and -not $buttons['Дімасік'].Checked) 'Target result or recipient selection'
+    } finally { $diagnosticWindow.Dispose() }
     $buttons['Дімасік'].Checked = $true
     $peer.fingerprint = 'B2' * 32
     Write-Fixture 'roster.json' $snapshot
@@ -247,6 +262,23 @@ try {
     Write-Fixture "deliveries/$($envelope.id).json" @{id=$envelope.id;targets=$targets}
     Update-DeliveryView
     Check (($deliveryResults.Controls.Text -join [Environment]::NewLine).Contains('Дімасік — доставлено') -and ($deliveryResults.Controls.Text -join [Environment]::NewLine).Contains('Табло — очікує')) 'Per-recipient status mismatch'
+    $fileRecord = @{id=$envelope.id;digest='fixture';targets=@(
+        @{id='00000002';state='pending';file_total=1000;file_bytes=400;file_phase='sending'},$targets[1])}
+    Write-Fixture "deliveries/$($envelope.id).json" $fileRecord
+    Update-DeliveryView
+    $fileRow = $deliveryResults.Controls['00000002']
+    Check ($fileRow.Text.Contains('400/1000 Б') -and -not $fileRow.TabStop) 'Live outgoing byte count or retry availability'
+    $fileRecord.targets[0].state = 'uncertain'
+    Write-Fixture "deliveries/$($envelope.id).json" $fileRecord
+    Update-DeliveryView
+    Check ($fileRow.TabStop -and $fileRow.Text.EndsWith('Повторити')) 'Missing recipient retry link'
+    [void][IO.Directory]::CreateDirectory((Join-Path $testRoot attempts))
+    $click = $fileRow.GetType().GetMethod('OnLinkClicked',[Reflection.BindingFlags]'NonPublic,Instance')
+    $click.Invoke($fileRow,@([Windows.Forms.LinkLabelLinkClickedEventArgs]::new($fileRow.Links[0])))
+    Check ([IO.File]::Exists((Join-Path $testRoot "attempts/$($envelope.id).00000002.0.retry"))) 'Retry link lost UUID or recipient'
+    Write-Fixture "deliveries/$($envelope.id).json" @{id=$envelope.id;targets=$targets}
+    Update-DeliveryView
+    Check (-not $fileRow.TabStop -and $fileRow.LinkArea.Length -eq 0) 'Delivered row retained retry action'
     if ($PreviewPath) {
         $resultPath = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($PreviewPath))) ([IO.Path]::GetFileNameWithoutExtension($PreviewPath) + '-delivery.png')
         Save-ChatPreview $resultPath
@@ -340,11 +372,17 @@ public static class ToastCaretProbe {
     Check (-not $popup) 'Popup did not expire'
     $queuedId = [guid]::NewGuid().ToString()
     Write-Fixture "inbox/$queuedId.json" @{id=$queuedId;sender_id='00000005';sender_name='Дімасік';text="Рядок 1`nРядок 2"}
+    $menu = New-ChatTrayMenu
+    $tray = [Windows.Forms.NotifyIcon]::new()
+    $chatIcon = [Drawing.SystemIcons]::Application
+    $unreadIcon = [Drawing.SystemIcons]::Information
+    Update-JournalTray
+    Check ($tray.Icon -eq $unreadIcon -and $tray.Text.Contains('(2)') -and $menu.Items['Journal'].Text.Contains('(2)')) 'Unread tray count or icon missing'
     $journalItem = New-JournalMenuItem
     try { $journalItem.PerformClick() } finally { $journalItem.Dispose() }
     [Windows.Forms.Application]::DoEvents()
     Check ($historyWindow.Visible -and $historyWindow.Text -ceq 'Журнал повідомлень' -and -not $form.Visible) 'Tray action did not open the journal independently'
-    Check ($historyList.Items.Count -eq 2 -and $historyList.Items[0].Name -eq $queuedId) 'Journal should include unread and previously seen messages'
+    Check ($historyList.Items.Count -eq 3 -and $historyList.Items[0].Name -eq $queuedId) 'Journal should include outgoing, unread and previously seen messages'
     $historyCopy.PerformClick()
     Check ($copiedIdentity -ceq "Рядок 1`r`nРядок 2") 'Copy whole multiline message'
     $historyBody.Select(0,5)
@@ -358,14 +396,34 @@ public static class ToastCaretProbe {
     }
     Check ($historyCopy.Glyph -eq 'Copy' -and $historyBody.SelectedText -ceq 'Рядок') 'Journal feedback did not reset cleanly'
     Receive-Incoming
-    Check ($historyList.Items.Count -eq 2 -and $historyBody.SelectedText -ceq 'Рядок') 'Showing a notification disturbed archive selection'
+    Check ($historyList.Items.Count -eq 3 -and $historyBody.SelectedText -ceq 'Рядок') 'Showing a notification disturbed archive selection'
     $historyWindow.Close()
     Open-ChatWindow
     $journalLink = $form.Controls.Find('JournalLink',$true)[0]
     Check ($journalLink.Visible -and $journalLink.Text -ceq 'Журнал повідомлень') 'Compact header missing journal'
     ([Windows.Forms.IButtonControl]$journalLink).PerformClick()
     [Windows.Forms.Application]::DoEvents()
-    Check ($historyList.Items.Count -eq 2) 'Reopening lost history'
+    Check ($historyList.Items.Count -eq 3) 'Reopening lost history'
+    Check ($historyList.SelectedItems[0].Name -eq $id -and !(Get-UnreadJournalIds).Count) 'Reopen did not select and persist the remaining unread message'
+    Check ($tray.Icon -eq $chatIcon -and $menu.Items['Journal'].Text -ceq 'Журнал повідомлень') 'Reading the last unread entry did not clear tray feedback'
+    $boardIndex = 0
+    foreach ($option in $historyFilter.Items) {
+        if ($option.Id -eq 'board') { break }
+        $boardIndex++
+    }
+    $historyFilter.SelectedIndex = $boardIndex
+    Check ($historyList.Items.Count -eq 1 -and $historyBody.Text -ceq ($envelope.text -replace "`n","`r`n")) 'Board filter lost group history or message text'
+    $statuses = $historyBody.Parent.Controls['TargetStatus'].Items
+    Check ($statuses.Count -eq 2 -and ($statuses -join ' ').Contains('не доставлено')) 'Group filter lost individual delivery states'
+    $journalPath = Join-Path $testRoot "deliveries/$($envelope.id).json"
+    $retryRecord = Read-ChatObject $journalPath
+    $retried = $retryRecord.targets | Where-Object state -eq 'failed' | Select-Object -First 1
+    $retried.state = 'pending'
+    Write-ChatObject $journalPath $retryRecord
+    Update-Journal
+    Check ($historyFilter.SelectedItem.Id -ceq 'board' -and $historyList.Items.Count -eq 1 -and
+        $historyList.SelectedItems[0].Name -ceq "sent-$($envelope.id)" -and
+        ($historyBody.Parent.Controls['TargetStatus'].Items -join ' ').Contains('очікує')) 'Retry did not refresh the selected group in place'
     $firstJournal = $historyWindow
     Set-ComposerMode $true
     Check $journalLink.Visible 'Expanded header missing journal'
@@ -419,11 +477,17 @@ public static class ToastCaretProbe {
     Check ($buttons['Саша'].Checked -and -not $board.Checked -and -not $buttons['Олексій'].Checked) 'Recovered broadcast selected incorrect recipients'
     Check ($draft.Text -ceq 'recover me' -and $lastDelivery.id -ceq $failedId -and $lastDelivery.states.board -ceq 'delivered' -and [IO.File]::Exists($recoveredPath)) 'Broadcast lost the recovered draft or delivery state'
     Check (@(Get-ChildItem -LiteralPath (Join-Path $testRoot 'outbox') -File).Count -eq 1) 'Recovered broadcast queued another envelope'
+    Submit-Draft
+    $legacy = Get-JournalMessages @(Get-JournalFiles) | Where-Object id -eq "sent-$failedId"
+    Check ($legacy.text -ceq 'recover me' -and $legacy.status.Count -eq 2 -and
+        ![IO.File]::Exists((Join-Path $testRoot "failed/$failedId.json"))) 'Legacy resubmission lost original body or group results'
     $stop = New-Object Threading.ManualResetEvent($true)
     try { & (Join-Path $PSScriptRoot 'agent_chat_ui.ps1') -MailboxRoot $testRoot -ChatStopEvent $stop }
     finally { $stop.Dispose() }
     'Windows tray chat UI tests passed'
 } finally {
+    if ($tray) { $tray.Dispose() }
+    if ($menu) { $menu.Dispose() }
     if ($trustWindow) { $trustWindow.Dispose() }
     if ($popup) { $popup.Dispose() }
     if ($form) { $form.Dispose() }

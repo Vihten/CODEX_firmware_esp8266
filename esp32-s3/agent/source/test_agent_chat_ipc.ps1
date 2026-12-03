@@ -162,6 +162,7 @@ try {
     Queue $id @($peerId)
     Cycle
     Check ($sent[$id] -eq 1 -and -not [IO.File]::Exists("$root/outbox/$id.json") -and (Calls) -ceq '') 'Controller-free delivery failed'
+    Check ((Journal $id).text -ceq $fixtureText) 'Successful cleanup lost the journal body'
     $mixed = [guid]::NewGuid().ToString()
     Queue $mixed @('board',$peerId)
     Cycle
@@ -179,12 +180,16 @@ try {
     $script:loseReceipt = $true
     Cycle
     Check ((Journal $id).targets[0].state -ceq 'pending') 'Uncertain peer send lost'
+    $oldRecord = Journal $id
+    $oldRecord.PSObject.Properties.Remove('text')
+    Write-ChatObject "$root/deliveries/$id.json" $oldRecord
     $ctx = @{Client=$ctx.Client;Name=$ctx.Name;Peer=$ctx.Peer;Seq=0L}
     $script:loseReceipt = $false
     RetryNow $id
     Cycle
     Check ($script:restoredRoute -ceq "$peerId/$pin/127.0.0.2") 'Pinned address not restored after transport restart'
     Check ($sent[$id] -eq 2 -and (Journal $id).targets[0].state -ceq 'delivered') 'Restart retry failed'
+    Check ((Journal $id).text -ceq $fixtureText) 'Existing queued delivery lost its body during upgrade'
 
     $legacy = [guid]::NewGuid().ToString()
     Queue $legacy @($peerId,'board')
@@ -202,6 +207,9 @@ try {
     RetryNow $id
     Cycle
     Check ((Journal $id).targets[0].state -ceq 'uncertain' -and (Calls) -ceq 'state,send,state,send,state') 'Replayed uncertain board send after reboot'
+    Request-ChatRecipientRetry $root $id board
+    Cycle
+    Check ((Journal $id).targets[0].state -ceq 'delivered' -and (Calls) -ceq 'state,send,state,send,state,state,send') 'Explicit retry used the stale board attempt'
     $self = [guid]::NewGuid().ToString()
     Queue $self @($ctx.Client)
     Cycle

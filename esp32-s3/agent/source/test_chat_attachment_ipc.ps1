@@ -17,9 +17,17 @@ $ctx = @{Client='87654321';Peer=@{Pin='local'};Online=@{};Bindings=@{}}
 $calls = @{}
 $ctx.Bindings[$first] = @{fingerprint=('1'*64)}
 $ctx.Bindings[$second] = @{fingerprint=('2'*64)}
-function Send-ChatPeerAttachment($Runtime,$RecipientId,$Id,$Path,$FileName,$Size,$Sha256,$Text) {
+function Send-ChatPeerAttachment($Runtime,$RecipientId,$Id,$Path,$FileName,$Size,$Sha256,$Text,$Progress) {
     $calls[$RecipientId] = @{id=$Id;file=$FileName;size=$Size;hash=$Sha256;text=$Text;bytes=[IO.File]::ReadAllBytes($Path)}
+    foreach ($phase in 'waiting','sending','saving') {
+        $bytesSent = if ($phase -eq 'waiting') { 0 } elseif ($phase -eq 'sending') { 2 } else { $Size }
+        & $Progress $phase $bytesSent
+        $live = (Read-ChatObject (Join-Path $root "deliveries/$Id.json")).targets | Where-Object id -ceq $RecipientId
+        Check ($live.state -ceq 'pending' -and $live.file_phase -ceq $phase -and $live.file_bytes -eq $bytesSent -and
+            $live.file_total -eq $Size) "Journal did not publish $phase before receipt"
+    }
     if ($RecipientId -ceq $second -and $loseAck) { return 'wrong UUID' }
+    & $Progress 'receipt' $Size
     return $Id
 }
 function Test-PackagedAttachmentDelivery {
@@ -60,7 +68,9 @@ function Test-PackagedAttachmentDelivery {
         [IO.File]::Delete($source)
         Send-ChatOutbox $peerRoots[0] $context
         $record = Read-ChatObject (Join-Path $peerRoots[0] "deliveries/$id.json")
-        Check ($record.targets[0].state -ceq 'delivered') 'No transport receipt for staged attachment'
+        Check ($record.targets[0].state -ceq 'delivered') "No transport receipt for staged attachment ($($record.targets[0].file_error), $($record.targets[0].file_phase))"
+        Check ($record.targets[0].file_phase -ceq 'receipt' -and $record.targets[0].file_bytes -eq $payload.Length -and
+            $record.targets[0].file_total -eq $payload.Length) 'Packaged progress hook lost receipt or bytes'
         $inbox = Join-Path $peerRoots[1] "inbox/$id.json"
         $seen = Join-Path $peerRoots[1] "seen/$id.json"
         [IO.File]::Move($inbox,$seen)
@@ -140,14 +150,39 @@ try {
     $record = Read-ChatObject $journal
     Check (($record.targets.state -join ',') -ceq 'delivered,pending' -and [IO.File]::Exists($stage)) 'Lost ACK discarded the snapshot'
     Check ($record.targets[1].file_error -ceq 'no-receipt') 'Missing per-recipient file error'
-    $record.targets[1].retry = 0
+    $record.targets[1].started -= 600
     Write-ChatObject $journal $record
+    Send-ChatOutbox $root $ctx
+    Check ([IO.File]::Exists((Join-Path $root "failed/$id.json")) -and [IO.File]::Exists($stage)) 'Failed file lost retry data'
+    Reject { Request-ChatRecipientRetry $root $id $first }
+    Request-ChatRecipientRetry $root $id $second
+    Request-ChatRecipientRetry $root $id $second
     $loseAck = $false
     $calls.Clear()
     Send-ChatOutbox $root $ctx
     Check (-not (Read-ChatObject $journal).targets[1].file_error) 'Successful retry retained a stale file error'
     Check ($calls.Count -eq 1 -and $calls[$second].id -ceq $id -and -not [IO.File]::Exists($stage) -and
         -not [IO.File]::Exists($outbox)) 'Retry or successful queue cleanup failed'
+
+    $id = [guid]::NewGuid().ToString()
+    $outbox = Join-Path $root "outbox/$id.json"
+    $journal = Join-Path $root "deliveries/$id.json"
+    Write-ChatObject $outbox @{id=$id;text='hello';recipient_ids=@($first,$second)}
+    function Send-ChatPeerMessage($runtime,$recipient,$uuid,$body) {
+        $calls[$recipient] = $uuid
+        if ($recipient -ceq $second -and $loseAck) { throw 'Lost ACK' }
+        $uuid
+    }
+    $loseAck = $true
+    Send-ChatOutbox $root $ctx
+    $record = Read-ChatObject $journal
+    Check ($record.targets[1].state -ceq 'pending' -and $record.targets[1].text_error -ceq 'no-receipt') 'Missing text retry after ACK loss'
+    Request-ChatRecipientRetry $root $id $second
+    $loseAck = $false
+    $calls.Clear()
+    Send-ChatOutbox $root $ctx
+    Check ($calls.Count -eq 1 -and $calls[$second] -ceq $id -and
+        ((Read-ChatObject $journal).targets.state -join ',') -ceq 'delivered,delivered') 'Text retry changed UUID or replayed a receipt'
 
     [IO.File]::WriteAllBytes($source,[byte[]]@())
     $ctx.Online.Clear()

@@ -53,6 +53,9 @@ public static class OfficeChatIcon {
         return small ? Math.Max(16, SystemInformation.SmallIconSize.Width) : SystemInformation.IconSize.Width;
     }
     public static Icon Create(Color fill, Color ink, bool small) {
+        return Create(fill, ink, small, false);
+    }
+    public static Icon Create(Color fill, Color ink, bool small, bool unread) {
         int size = ShellIconSize(small);
         float scale = size / 32f;
         using (var bmp = new Bitmap(size,size))
@@ -72,6 +75,11 @@ public static class OfficeChatIcon {
             int x = (int)Math.Round(8*scale);
             g.FillRectangle(mark,x,(int)Math.Round(10*scale),(int)Math.Round(16*scale),barHeight);
             g.FillRectangle(mark,x,(int)Math.Round(16*scale),(int)Math.Round(11*scale),barHeight);
+            if (unread) {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.FillEllipse(Brushes.White, size*.52f, size*.51f, size*.48f, size*.48f);
+                g.FillEllipse(Brushes.Firebrick, size*.57f, size*.56f, size*.38f, size*.38f);
+            }
             var handle = bmp.GetHicon();
             try { using (var icon = Icon.FromHandle(handle)) return (Icon)icon.Clone(); }
             finally { DestroyIcon(handle); }
@@ -1225,6 +1233,26 @@ function Update-Seats {
     if (-not $board.Enabled) { $board.Checked = $false }
     if (-not $snapshot.self_id) { $presence.Text = 'Очікуємо список учасників' }
     else { $presence.Text = 'Оберіть отримувачів' }
+    if ($snapshot.self_id -and $null -ne $script:restoringRecipients) {
+        $targets = $script:restoringRecipients
+        $script:restoringRecipients = $null
+        $wasSuspended = $script:suspendDraftSave
+        $script:suspendDraftSave = $true
+        try {
+            foreach ($key in $buttons.Keys) {
+                $button = $buttons[$key]
+                if (-not $button.Enabled) { continue }
+                foreach ($target in $targets) {
+                    if ($target.id -ceq $button.Tag -and
+                        ($button -eq $board -or $target.fingerprint -ceq $seatFingerprints[$key])) {
+                        $button.Checked = $true
+                        break
+                    }
+                }
+            }
+        } finally { $script:suspendDraftSave = $wasSuspended }
+        Save-ComposerDraft -IncludeSelection
+    }
     Update-Send
 }
 
@@ -1243,18 +1271,29 @@ function Set-DeliveryView($id,$ids,[bool]$recovering) {
     $script:lastDelivery = @{id=$id;ids=@($ids);names=$names;states=@{};recovering=$recovering}
     $deliveryLink.Visible = $true
     Update-DeliveryView
+    if ($recovering -and $lastDelivery.journalBacked -and $recoveredPath -and -not $script:suspendDraftSave -and
+        [IO.Path]::GetFileNameWithoutExtension($recoveredPath) -ceq $id) {
+        # The envelope and staged file belong to the retry worker. Starting a
+        # new composer submission here would allocate a different UUID.
+        $script:recoveredPath = $null
+        if ($pendingAttachment) { Set-DraftAttachment $null }
+        $draft.Clear()
+    }
 }
 
 function Update-DeliveryView {
     if (-not $lastDelivery) { return }
     $labels = @{pending='очікує';delivered='доставлено';failed='не доставлено';uncertain='доставку не підтверджено'}
     $fileErrors = @{}
+    $targets = @{}
     try {
-        $record = Read-ChatJson (Join-Path $MailboxRoot "deliveries\$($lastDelivery.id).json")
+        $record = Read-ChatObject (Join-Path $MailboxRoot "deliveries\$($lastDelivery.id).json")
         if ($record.id -ceq $lastDelivery.id -and $record.targets -is [array] -and
             ($record.targets.id -join ',') -ceq ($lastDelivery.ids -join ',')) {
             foreach ($target in $record.targets) {
                 if ($target.state -cin @('pending','delivered','failed','uncertain')) {
+                    $targets[$target.id] = $target
+                    $lastDelivery.journalBacked = [bool]$record.digest
                     $lastDelivery.states[$target.id] = $target.state
                     if ($target.file_error) { $fileErrors[$target.id] = $target.file_error }
                 }
@@ -1273,7 +1312,15 @@ function Update-DeliveryView {
             if (-not $state) { $state = if ($lastDelivery.recovering) { 'uncertain' } else { 'pending' } }
             $item = $deliveryResults.Controls[$id]
             if (-not $item) {
-                $item = [Windows.Forms.Label]::new()
+                $item = [Windows.Forms.LinkLabel]::new()
+                $item.LinkArea = [Windows.Forms.LinkArea]::new(0,0)
+                $item.add_LinkClicked({
+                    param($sender,$eventArgs)
+                    try {
+                        Request-ChatRecipientRetry $MailboxRoot $sender.Tag $sender.Name
+                        $status.Text = 'Повторне надсилання в черзі.'
+                    } catch { $status.Text = $_.Exception.GetBaseException().Message }
+                })
                 $item.Name = $id
                 $item.AutoSize = $true
                 $item.UseMnemonic = $false
@@ -1282,6 +1329,17 @@ function Update-DeliveryView {
                 $deliveryResults.Controls.Add($item)
             }
             $name = "$($lastDelivery.names[$id]) — $($labels[$state])"
+            $item.Tag = $lastDelivery.id
+            $target = $targets[$id]
+            if ($null -ne $target.file_total -and -not $target.file_error -and $state -in 'pending','delivered') {
+                $phase = switch ($target.file_phase) {
+                    'sending' { 'надсилання' }
+                    'saving' { 'очікуємо збереження на ПК' }
+                    'receipt' { 'отримано підтвердження' }
+                    default { if ($state -eq 'pending') { 'очікуємо на ПК' } }
+                }
+                if ($phase) { $name += " · $phase · $([long]$target.file_bytes)/$($target.file_total) Б" }
+            }
             if ($state -ne 'delivered' -and $fileErrors.ContainsKey($id)) {
                 $why = switch ($fileErrors[$id]) {
                     'remote-save-io' { 'ПК отримувача не зміг зберегти файл' }
@@ -1302,9 +1360,15 @@ function Update-DeliveryView {
                 }
                 $name = "$name · $why"
             }
+            $retry = $target -and $lastDelivery.journalBacked -and (Test-ChatRetryState $target)
+            $link = 'Повторити'
+            if ($retry) { $name += " · $link" }
             if ($item.AccessibleName -ceq $name) { continue }
             $item.AccessibleName = $name
             $item.Text = "$($marks[$state])  $name"
+            $item.LinkArea = if ($retry) { [Windows.Forms.LinkArea]::new($item.Text.Length-$link.Length,$link.Length) }
+                             else { [Windows.Forms.LinkArea]::new(0,0) }
+            $item.TabStop = [bool]$retry
             $item.ForeColor = if ([Windows.Forms.SystemInformation]::HighContrast) { $chatColors.Ink }
                 elseif ($state -eq 'delivered') { $chatColors.Accent }
                 elseif ($state -eq 'failed') { [Drawing.ColorTranslator]::FromHtml('#A23330') }
@@ -1321,7 +1385,122 @@ function Show-DeliveryResults {
     [void]$deliveryLink.Focus()
 }
 
-function Write-ChatOutgoingEnvelope([string[]]$RecipientIds, [string]$Text) {
+
+function Write-ComposerSnapshot([string]$sendingId,[switch]$IncludeSelection) {
+    $path = Join-Path $MailboxRoot 'composer-draft.json'
+    $recipients = @(foreach ($key in $buttons.Keys) {
+        $button = $buttons[$key]
+        if ($button.Checked -and $button.Enabled) {
+            @{id=$button.Tag;fingerprint=$seatFingerprints[$key]}
+        }
+    })
+    if ($null -ne $script:restoringRecipients) { $recipients = $script:restoringRecipients }
+    if (-not $draft.TextLength -and -not $pendingAttachment -and -not ($IncludeSelection -and $recipients.Count)) {
+        if ([IO.File]::Exists($path)) {
+            Assert-AgentPlainPath $path
+            [IO.File]::Delete($path)
+        }
+        $script:recoveredPath = $null
+        $script:restoringRecipients = $null
+        return
+    }
+    $origin = if ($recoveredPath) { [IO.Path]::GetFileNameWithoutExtension($recoveredPath) }
+    Write-ChatObject $path @{version=1;text=$draft.Text;recipients=$recipients;attachment=$pendingAttachment
+        sending_id=$sendingId;recovered_id=$origin}
+}
+
+function Save-ComposerDraft([switch]$IncludeSelection) {
+    if (-not $composerReady -or $script:suspendDraftSave) { return }
+    try { Write-ComposerSnapshot -IncludeSelection:$IncludeSelection } catch { $status.Text = 'Не вдалося зберегти чернетку.' }
+}
+
+function Complete-LegacyDraftRecovery([string]$id) {
+    if ($id -cnotmatch $chatUuid) { return }
+    $origin = Join-Path $MailboxRoot "failed/$id.json"
+    if (-not [IO.File]::Exists($origin)) { return }
+    $journal = Join-Path $MailboxRoot "deliveries/$id.json"
+    if ([IO.File]::Exists($journal) -and (Read-ChatObject $journal).digest) { return }
+    $archive = Join-Path $MailboxRoot 'recovered'
+    Assert-AgentPlainPath $origin
+    Assert-AgentPlainPath $archive
+    [void][IO.Directory]::CreateDirectory($archive)
+    [IO.File]::Move($origin,(Join-Path $archive "$id.json"))
+}
+
+function Restore-ComposerSnapshot {
+    $path = Join-Path $MailboxRoot 'composer-draft.json'
+    if (-not [IO.File]::Exists($path)) { return }
+    $script:suspendDraftSave = $true
+    try {
+        Assert-AgentPlainPath $path
+        if ([IO.FileInfo]::new($path).Length -gt 2MB) { throw 'Invalid draft size' }
+        $saved = Read-ChatJson $path
+        if ($saved.version -ne 1 -or $saved.text -isnot [string]) { throw 'Invalid draft' }
+        if ($saved.sending_id -cmatch $chatUuid) {
+            # The process may have stopped after queue publication but before clearing the editor.
+            foreach ($folder in 'outbox','failed','deliveries') {
+                if ([IO.File]::Exists((Join-Path $MailboxRoot "$folder/$($saved.sending_id).json"))) {
+                    if ($saved.recovered_id -cmatch $chatUuid -and $saved.recovered_id -cne $saved.sending_id) {
+                        Complete-LegacyDraftRecovery $saved.recovered_id
+                    }
+                    [IO.File]::Delete($path)
+                    return
+                }
+            }
+        }
+        if ($saved.recovered_id -cmatch $chatUuid) {
+            $origin = Join-Path $MailboxRoot "failed/$($saved.recovered_id).json"
+            $journal = Join-Path $MailboxRoot "deliveries/$($saved.recovered_id).json"
+            $record = if ([IO.File]::Exists($journal)) { Read-ChatObject $journal }
+            if ($record.digest -and $record.id -ceq $saved.recovered_id -and $record.targets.Count) {
+                # The retry worker may already have moved or consumed the original envelope.
+                Set-DeliveryView $record.id @($record.targets.id) $true
+                $saved.recipients = @()
+                $original = $record
+                if (!$record.PSObject.Properties['text']) {
+                    foreach ($folder in 'failed','outbox') {
+                        $source = Join-Path $MailboxRoot "$folder/$($record.id).json"
+                        if ([IO.File]::Exists($source)) { $original = Read-ChatObject $source; break }
+                    }
+                }
+                $name = if ($original.attachment_name) { $original.attachment_name } else { $original.attachment.name }
+                $sameFile = !$saved.attachment -and !$name
+                if ($saved.attachment -and $name) {
+                    $sameFile = $saved.attachment.Name -ceq $name -and
+                        $saved.attachment.Path -eq (Join-Path $MailboxRoot "outgoing-attachments/$($record.id).bin")
+                }
+                if ($sameFile -and $original.text -is [string] -and $saved.text.Replace("`r`n","`n") -ceq $original.text) {
+                    [IO.File]::Delete($path)
+                    Set-ComposerMode $true
+                    return
+                }
+            } elseif ([IO.File]::Exists($origin)) {
+                $message = Read-ChatObject $origin
+                if ($message.id -cne $saved.recovered_id) { throw 'Invalid recovery origin' }
+                $script:recoveredPath = $origin
+                Set-DeliveryView $message.id $message.recipient_ids $true
+            } else {
+                # The failed item was removed separately. Preserve edits and require a new selection.
+                $saved.recipients = @()
+            }
+        }
+        if ($null -ne $saved.attachment) {
+            $file = $saved.attachment
+            if (-not (Test-ChatAttachmentName $file.Name) -or $file.Path -isnot [string] -or
+                ($file.Path -and -not (Test-ComposerSourcePath $file.Path))) { throw 'Invalid attachment' }
+            Set-DraftAttachment @{Path=$file.Path;Name=$file.Name}
+        }
+        $draft.Text = $saved.text
+        $script:restoringRecipients = $saved.recipients
+        Update-Seats
+        Set-ComposerMode $true
+        $script:suspendDraftSave = $false
+        Save-ComposerDraft -IncludeSelection
+    } catch { $status.Text = 'Не вдалося відновити чернетку.' }
+    finally { $script:suspendDraftSave = $false }
+}
+
+function Write-ChatOutgoingEnvelope([string[]]$RecipientIds, [string]$Text,[guid]$MessageId = [guid]::NewGuid()) {
     $body = $Text.Replace([Environment]::NewLine,"`n")
     if ([string]::IsNullOrWhiteSpace($body) -or [Text.Encoding]::UTF8.GetByteCount($body) -gt 512 -or
         $body -match '[\x00-\x09\x0b-\x1f\x7f]') { throw 'Перевірте текст повідомлення (до 512 байтів).' }
@@ -1332,7 +1511,7 @@ function Write-ChatOutgoingEnvelope([string[]]$RecipientIds, [string]$Text) {
     $outbox = Join-Path $MailboxRoot 'outbox'
     $count = @([IO.Directory]::EnumerateFiles($outbox,'*.json') | Select-Object -First 32).Count
     if ($count -ge 32) { throw 'Чергу заповнено. Спробуйте пізніше.' }
-    $id = [guid]::NewGuid().ToString()
+    $id = $MessageId.ToString()
     $path = Join-Path $outbox "$id.json"
     try {
         $json = @{id=$id;recipient_ids=$RecipientIds;text=$body} | ConvertTo-Json -Compress
@@ -1351,27 +1530,31 @@ function Submit-Draft {
         return
     }
     $id = $null
+    $messageId = [guid]::NewGuid()
     try {
+        Write-ComposerSnapshot $messageId.ToString()
         if ($pendingAttachment) {
             $body = $draft.Text.Replace([Environment]::NewLine,"`n")
             if ([string]::IsNullOrWhiteSpace($body)) { $body = '' }
-            $id = New-ChatAttachmentDraft -Root $MailboxRoot -RecipientIds $ids -Text $body -SourcePath $pendingAttachment.Path -FileName $pendingAttachment.Name
+            $id = New-ChatAttachmentDraft -Root $MailboxRoot -RecipientIds $ids -Text $body -SourcePath $pendingAttachment.Path -FileName $pendingAttachment.Name -MessageId $messageId
         } else {
-            $id = Write-ChatOutgoingEnvelope $ids $draft.Text
+            $id = Write-ChatOutgoingEnvelope $ids $draft.Text $messageId
         }
-        if ($script:recoveredPath) {
-            [IO.File]::Delete($script:recoveredPath)
-            $script:recoveredPath = $null
-        }
+        $origin = $script:recoveredPath
+        $script:recoveredPath = $null
         # Receipt and draft changes form a single visible transition, even for a five-line draft.
         $main.SuspendLayout()
         try {
             $script:deferComposerSize = $true
-            Set-DeliveryView $id $ids $false
+            $script:suspendDraftSave = $true
             if ($pendingAttachment) { Set-DraftAttachment $null }
             $draft.Clear()
+            if ($origin) { Complete-LegacyDraftRecovery ([IO.Path]::GetFileNameWithoutExtension($origin)) }
+            Write-ComposerSnapshot
+            Set-DeliveryView $id $ids $false
             $status.Text = ''
         } finally {
+            $script:suspendDraftSave = $false
             $script:deferComposerSize = $false
             try { Set-ComposerMode $true } finally { $main.ResumeLayout($true) }
         }
@@ -1419,6 +1602,7 @@ function Restore-ChatDraft {
     }
     $draft.Text = $msg.text.Replace([string][char]10,[Environment]::NewLine)
     $script:recoveredPath = $entry.FullName
+    Save-ComposerDraft
     Set-DeliveryView $msg.id $msg.recipient_ids $true
     Update-Seats
     Set-ComposerMode $true
@@ -1450,13 +1634,21 @@ function Place-ChatWindow($window,$area) {
 function Set-DraftAttachment($file) {
     $script:pendingAttachment = $file
     $draftFileRow.Visible = [bool]$file
+    Save-ComposerDraft
     Update-Seats
     Update-ComposerSize
+}
+
+function Test-ComposerSourcePath([string]$path) {
+    if ($path -match '^\\\\[?.]\\' -or [IO.Path]::GetFullPath($path) -cne $path) { return $false }
+    $snapshot = [IO.Path]::GetFullPath((Join-Path $MailboxRoot 'composer-draft.json'))
+    return $path -ine $snapshot -and $path -ine "$snapshot.new"
 }
 
 function Select-DraftAttachment([string]$path) {
     try {
         $file = [IO.FileInfo]::new($path)
+        if (-not (Test-ComposerSourcePath $file.FullName)) { throw 'Оберіть інший файл.' }
         if (-not $file.Exists) { throw 'Файл недоступний. Оберіть інший.' }
         if ($file.Length -gt 100MB) { throw 'Оберіть файл розміром до 100 МіБ.' }
         if ($file.Name.Length -gt 120) { throw 'Скоротіть назву файлу до 120 символів.' }
@@ -1547,6 +1739,8 @@ function Open-ChatWindow {
 
 function New-ChatWindow {
     $script:chatPositioned = $false
+    $script:restoringRecipients = $null
+    $script:recoveredPath = $null
     $script:composerReady = $false
     $script:form = [OfficeChatWindow]::new($true)
     $form.Text = 'Офісний чат'
@@ -1586,7 +1780,7 @@ function New-ChatWindow {
         param($recipient,$eventArgs)
         if ($recipient.Checked -and $recipient.Enabled -and -not $composerExpanded) { Set-ComposerMode $true }
     }
-    $board.Add_CheckedChanged({ Update-Send })
+    $board.Add_CheckedChanged({ Update-Send; Save-ComposerDraft -IncludeSelection })
     $board.Add_Click($openOnSelection)
     $board.Capsule = $true
     $board.Anchor = 'Left,Right'
@@ -1665,6 +1859,13 @@ function New-ChatWindow {
     $board.Width = 120
     $grid.Controls.Add($board,0,0)
     $grid.SetColumnSpan($board,2)
+    $grid.Add_MouseUp({
+        param($layout,$eventArgs)
+        if ($eventArgs.Button -eq 'Right') {
+            $hit = $layout.GetChildAtPoint($eventArgs.Location)
+            if ($hit -is [OfficeChatRecipient] -and $hit -ne $board) { Show-SeatDiagnostics $hit }
+        }
+    })
     $script:seatFingerprints = @{}
     $script:buttons = @{board=$board}
     foreach ($seat in $seats) {
@@ -1672,8 +1873,12 @@ function New-ChatWindow {
         & $styleRecipient $button
         $button.Dock = 'Fill'
         $button.TextAlign = 'MiddleCenter'
-        $button.Add_CheckedChanged({ Update-Send })
+        $button.Add_CheckedChanged({ Update-Send; Save-ComposerDraft -IncludeSelection })
         $button.Add_Click($openOnSelection)
+        $button.Name = $seat.Name
+        $button.Add_MouseUp({ param($source,$eventArgs)
+            if ($eventArgs.Button -eq 'Right') { Show-SeatDiagnostics $source }
+        })
         $buttons[$seat.Name] = $button
         $grid.Controls.Add($button,$seat.X,$seat.Y)
         if ($seat.Name -eq 'Олег') { $grid.SetRowSpan($button,2) }
@@ -1694,7 +1899,7 @@ function New-ChatWindow {
     $draft.WordWrap = $true
     $draft.Dock = 'Fill'
     $draft.AccessibleName = 'Повідомлення'
-    $draft.Add_TextChanged({ Update-Send; if ($composerExpanded) { Update-ComposerSize } })
+    $draft.Add_TextChanged({ Save-ComposerDraft; Update-Send; if ($composerExpanded) { Update-ComposerSize } })
     $draft.Add_KeyDown({
         param($src,$e)
         if ($e.Control -and $e.KeyCode -eq 'Enter') {
@@ -1847,6 +2052,7 @@ function New-ChatWindow {
     $form.ResumeLayout($true)
     Set-ComposerMode $false
     Update-Seats
+    Restore-ComposerSnapshot
 }
 
 function Reset-ChatCopyFeedback($button) {
@@ -2130,7 +2336,7 @@ function Show-Incoming($message) {
     $openMessage = {
         param($control,$e)
         $notification = $control.FindForm()
-        Show-History
+        Show-History -MessageId $notification.Tag
         $row = $historyList.Items[$notification.Tag]
         if ($row) {
             $row.Selected = $true
@@ -2262,13 +2468,145 @@ function Receive-Incoming {
             if ([IO.File]::Exists($seen)) { continue }
             $script:popup = Show-Incoming $message
             $script:hideAt = [datetime]::UtcNow.AddSeconds(8)
-            $receivedAt = $file.LastWriteTime
+            if (-not [IO.File]::Exists((Join-Path $MailboxRoot "read/$($file.Name)"))) {
+                [void][IO.Directory]::CreateDirectory((Join-Path $MailboxRoot 'unread'))
+                [IO.File]::WriteAllText((Join-Path $MailboxRoot "unread/$($file.Name)"),'')
+            }
             [IO.File]::Move($file.FullName,$seen)
             if ($historyWindow -and -not $historyWindow.IsDisposed) {
-                Add-HistoryMessage $message $receivedAt $true
+                Update-Journal
             }
             return
         } catch { if ($script:popup) { return } }
+    }
+}
+
+function Get-UnreadJournalIds {
+    $ids = @{}
+    foreach ($folder in 'unread','inbox') {
+        foreach ($f in (Get-ChildItem (Join-Path $MailboxRoot $folder) -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+            if ($f.BaseName -notmatch $chatUuid -or [IO.File]::Exists((Join-Path $MailboxRoot "read/$($f.Name)"))) { continue }
+            if ($folder -eq 'inbox') {
+                try { $m = Read-ChatJson $f.FullName } catch { continue }
+                if ($m.id -ne $f.BaseName -or !$m.sender_id -or !$m.sender_name -or $m.text -isnot [string]) { continue }
+            }
+            $ids[$f.BaseName] = $true
+        }
+    }
+    return $ids
+}
+
+function Update-JournalTray {
+    if (!$tray) { return }
+    $count = (Get-UnreadJournalIds).Count
+    $tray.Icon = if ($count) { $unreadIcon } else { $chatIcon }
+    $tray.Text = if ($count) { "Офісний чат · Непрочитані ($count)" } else { 'Офісний чат' }
+    $menu.Items['Journal'].Text = if ($count) { "Журнал повідомлень ($count)" } else { 'Журнал повідомлень' }
+}
+
+function Get-JournalFiles {
+    foreach ($folder in 'inbox','seen','recovered','outbox','failed','deliveries') {
+        Get-ChildItem (Join-Path $MailboxRoot $folder) -Filter '*.json' -File -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-JournalMessages($files) {
+    $entries = @{}
+    $drafts = @{}
+    $labels = @{pending='очікує';delivered='доставлено';failed='не доставлено';uncertain='доставку не підтверджено'}
+    foreach ($file in $files) {
+        try { $m = Read-ChatJson $file.FullName } catch { continue }
+        if ($file.BaseName -notmatch $chatUuid -or $file.BaseName -ne $m.id) { continue }
+        $folder = $file.Directory.Name
+        if ($folder -in 'inbox','seen') {
+            if (!$m.sender_name -or $m.text -isnot [string]) { continue }
+            $peerId = if ($m.sender_id) { [string]$m.sender_id } else { [string]$m.sender_name }
+            $m | Add-Member NoteProperty peers @($peerId) -Force
+            $m | Add-Member NoteProperty received $file.LastWriteTime -Force
+            $entries[$m.id] = $m
+            continue
+        }
+        $key = "sent-$($m.id)"
+        if ($folder -ne 'deliveries') { $drafts[$key] = $m }
+        $targets = if ($folder -eq 'deliveries') { $m.targets } else {
+            foreach ($recipient in $m.recipient_ids) {
+                [pscustomobject]@{id=$recipient;state=$(if ($folder -in 'failed','recovered') { 'uncertain' } else { 'pending' })}
+            }
+        }
+        if (!$targets) { continue }
+        $names = @(foreach ($t in $targets) { if ($t.name) { $t.name } elseif ($t.id -eq 'board') { 'Табло' } else { $t.id } })
+        $states = @(foreach ($t in $targets) {
+            $label = if ($t.id -eq 'board') { 'Табло' } elseif ($t.name) { "$($t.name) ($($t.id))" } else { $t.id }
+            "$label — $($labels[[string]$t.state])"
+        })
+        $draft = $drafts[$key]
+        $body = if ($m.text -is [string]) { $m.text } elseif ($draft) { $draft.text } else { '' }
+        $attachmentName = if ($m.attachment_name) { $m.attachment_name } else { $draft.attachment.name }
+        $when = $file.LastWriteTime
+        if ($m.queued) {
+            try { $when = [DateTimeOffset]::FromUnixTimeSeconds($m.queued).LocalDateTime } catch { }
+        }
+        $entries[$key] = [pscustomobject]@{id=$key;sender_name="Кому: $($names -join ', ')";text=[string]$body
+            received=$when;peers=@($targets | ForEach-Object id);targetNames=$names;status=$states;attachment_name=$attachmentName
+            missingText=($m.text -isnot [string] -and !$draft)}
+    }
+    $entries.Values | Sort-Object received,id -Descending
+}
+
+function Update-Journal([switch]$Choose,[string]$MessageId,[switch]$FilterChanged) {
+    # The worker publishes by atomic replacement. Poll directories, not every archived file.
+    $signature = @(
+        foreach ($folder in 'inbox','seen','recovered','outbox','failed','deliveries') {
+            [IO.Directory]::GetLastWriteTimeUtc((Join-Path $MailboxRoot $folder)).Ticks
+        }
+    ) -join ','
+    if (!$Choose -and !$FilterChanged -and $signature -ceq $script:journalSignature) { return }
+    $previous = ($historyList.SelectedItems | Select-Object -First 1).Name
+    $selectionStart = $historyBody.SelectionStart
+    $selectionLength = $historyBody.SelectionLength
+    $script:journalSignature = $signature
+    $peer = if (!$Choose -and $historyFilter.SelectedIndex -gt 0) { $historyFilter.SelectedItem.Id }
+    $messages = @(Get-JournalMessages @(Get-JournalFiles))
+    $unread = Get-UnreadJournalIds
+    $script:loadingJournal = $true
+    $historyList.BeginUpdate()
+    try {
+        $names = @{}
+        foreach ($m in $messages) {
+            for ($i=0; $i -lt $m.peers.Count; $i++) {
+                $id = $m.peers[$i]
+                $name = if ($m.targetNames) { $m.targetNames[$i] } else { $m.sender_name }
+                if (!$names.ContainsKey($id) -or $name -ne $id) { $names[$id] = $name }
+            }
+        }
+        $historyFilter.Items.Clear()
+        [void]$historyFilter.Items.Add([pscustomobject]@{Label='Усі співрозмовники';Id=''})
+        $historyFilter.SelectedIndex = 0
+        foreach ($id in ($names.Keys | Sort-Object { $names[$_] })) {
+            $label = if ($names[$id] -eq $id -or $id -eq 'board') { $names[$id] } else { "$($names[$id]) ($id)" }
+            $idx = $historyFilter.Items.Add([pscustomobject]@{Label=$label;Id=$id})
+            if ($id -eq $peer) { $historyFilter.SelectedIndex = $idx }
+        }
+        $historyList.Items.Clear()
+        foreach ($m in $messages) {
+            if ($peer -and $peer -notin $m.peers) { continue }
+            Add-HistoryMessage $m $m.received $false
+        }
+        $hasRows = $historyList.Items.Count -gt 0
+        $historyList.Parent.Visible = $hasRows
+        $historyList.Parent.Parent.Controls['EmptyJournal'].Visible = !$hasRows
+    } finally { $historyList.EndUpdate(); $script:loadingJournal = $false }
+    $row = if ($MessageId) { $historyList.Items[$MessageId] }
+        elseif (!$Choose -and !$FilterChanged -and $previous) { $historyList.Items[$previous] }
+    if (!$row -and ($Choose -or $FilterChanged)) {
+        $row = $historyList.Items | Where-Object { $unread.ContainsKey($_.Name) } | Select-Object -First 1
+        if (!$row -and $hasRows) { $row = $historyList.Items[0] }
+    }
+    if ($row) {
+        $row.Selected = $true
+        $row.Focused = $true
+        $row.EnsureVisible()
+        if ($row.Name -eq $previous) { $historyBody.Select($selectionStart,$selectionLength) }
     }
 }
 
@@ -2279,15 +2617,13 @@ function Add-HistoryMessage($message,[datetime]$received,[bool]$prepend) {
     $row.Tag = $message
     [void]$row.SubItems.Add($received.ToString('dd.MM.yyyy HH:mm'))
     $snippet = ($message.text -replace '\s+',' ').Trim()
+    if ($message.missingText) { $snippet = 'Текст не збережено' }
     if ($message.attachment) { $snippet = ("$($message.attachment.name)  $snippet").TrimEnd() }
+    if ($message.attachment_name) { $snippet = ("$($message.attachment_name)  $snippet").TrimEnd() }
+    $message | Add-Member NoteProperty journalUnread ($unread.ContainsKey($message.id)) -Force
+    if ($message.journalUnread) { $row.Text = "● $($row.Text)" }
     [void]$row.SubItems.Add($snippet)
     if ($prepend) { [void]$historyList.Items.Insert(0,$row) } else { [void]$historyList.Items.Add($row) }
-    if ($historyList.Items.Count -eq 1) {
-        $historyList.Parent.Visible = $true
-        $historyList.Parent.Parent.Controls['EmptyJournal'].Visible = $false
-        $row.Selected = $true
-        $row.Focused = $true
-    }
 }
 
 function New-JournalMenuItem {
@@ -2296,10 +2632,11 @@ function New-JournalMenuItem {
     $item
 }
 
-function Show-History {
+function Show-History([string]$MessageId) {
     if ($historyWindow -and -not $historyWindow.IsDisposed) {
         if ($historyWindow.WindowState -eq 'Minimized') { $historyWindow.WindowState = 'Normal' }
         $historyWindow.Activate()
+        Update-Journal -Choose -MessageId $MessageId
         return
     }
     $script:historyWindow = [OfficeChatWindow]::new($true)
@@ -2319,13 +2656,20 @@ function Show-History {
     $content.Dock = 'Fill'
     $content.BackColor = $chatColors.Surface
     $page.Controls.Add($content)
-    $title = New-ChatLabel 'Отримані повідомлення'
+    $script:historyFilter = [Windows.Forms.ComboBox]::new()
+    $historyFilter.DropDownStyle = 'DropDownList'
+    $historyFilter.AccessibleName = 'Співрозмовник'
+    $historyFilter.DisplayMember = 'Label'
+    $historyFilter.Dock = 'Top'
+    $page.Controls.Add($historyFilter)
+    $historyFilter.Add_SelectedIndexChanged({ if (!$script:loadingJournal) { Update-Journal -FilterChanged } })
+    $title = New-ChatLabel 'Журнал повідомлень'
     $title.Font = Get-ChatFont Title
     $title.Dock = 'Top'
     $title.Height = $title.Font.Height + 30
     $page.Controls.Add($title)
 
-    $empty = New-ChatLabel 'Отриманих повідомлень ще немає.'
+    $empty = New-ChatLabel 'Повідомлень ще немає.'
     $empty.Name = 'EmptyJournal'
     $empty.ForeColor = $chatColors.Muted
     $empty.TextAlign = 'MiddleCenter'
@@ -2340,7 +2684,7 @@ function Show-History {
     $panes.Visible = $false
 
     $script:historyList = [Windows.Forms.ListView]::new()
-    $historyList.AccessibleName = 'Отримані повідомлення'
+    $historyList.AccessibleName = 'Повідомлення'
     $historyList.View = 'Details'
     $historyList.HeaderStyle = 'None'
     $historyList.OwnerDraw = $true
@@ -2436,6 +2780,13 @@ function Show-History {
     $stamp.Font = Get-ChatFont Caption
     $stamp.ForeColor = $chatColors.Muted
     $reader.Controls.Add($stamp)
+    $status = [Windows.Forms.ListBox]::new()
+    $status.Name = 'TargetStatus'
+    $status.AccessibleName = 'Стан доставки отримувачам'
+    $status.Dock = 'Top'
+    $status.HorizontalScrollbar = $true
+    $status.Visible = $false
+    $reader.Controls.Add($status)
     $head = [Windows.Forms.Panel]::new()
     $head.Dock = 'Top'
     $head.Height = [Math]::Max(36,(Get-ChatFont Heading).Height + 12)
@@ -2453,8 +2804,25 @@ function Show-History {
         $historyCopy.Enabled = $historyList.SelectedItems.Count -gt 0
         $reader = $historyBody.Parent
         $row = $historyList.SelectedItems | Select-Object -First 1
+        if ($row.Tag.journalUnread -and !$script:loadingJournal) {
+            try {
+                [void][IO.Directory]::CreateDirectory((Join-Path $MailboxRoot 'read'))
+                [IO.File]::WriteAllText((Join-Path $MailboxRoot "read/$($row.Name).json"),'')
+                $ticket = Join-Path $MailboxRoot "unread/$($row.Name).json"
+                if ([IO.File]::Exists($ticket)) { [IO.File]::Delete($ticket) }
+                $row.Tag.journalUnread = $false
+                $row.Text = $row.Tag.sender_name
+                Update-JournalTray
+            } catch [IO.IOException] { }
+        }
+        $status = $reader.Controls['TargetStatus']
+        $status.Items.Clear()
+        foreach ($line in $row.Tag.status) { [void]$status.Items.Add($line) }
+        $status.Visible = $status.Items.Count -gt 0
+        $status.Height = [Math]::Min(4,$status.Items.Count) * $status.ItemHeight + 6
         $reader.Controls.Find('Sender',$true)[0].Text = if ($row) { $row.Text } else { '' }
         $reader.Controls['Received'].Text = if ($row) { $row.SubItems[1].Text } else { '' }
+        if ($row.Tag.attachment_name) { $reader.Controls['Received'].Text += " · $($row.Tag.attachment_name)" }
         $fileRow = $reader.Controls['ReceivedFile']
         $fileRow.Tag.Message = $row.Tag
         $fileRow.Visible = [bool]$row.Tag.attachment
@@ -2475,16 +2843,7 @@ function Show-History {
     })
     Add-ChatWindowCaption $historyWindow
     $historyWindow.Show()
-    $historyList.BeginUpdate()
-    try {
-        $folders = @('inbox','seen') | ForEach-Object { Join-Path $MailboxRoot $_ }
-        foreach ($file in (Get-ChildItem -LiteralPath $folders -Filter '*.json' -File | Sort-Object LastWriteTimeUtc,Name -Descending)) {
-            try {
-                $message = Read-ChatJson $file.FullName
-                if ($file.BaseName -ceq $message.id) { Add-HistoryMessage $message $file.LastWriteTime $false }
-            } catch { continue }
-        }
-    } finally { $historyList.EndUpdate() }
+    Update-Journal -Choose -MessageId $MessageId
 }
 
 function Format-ConnectionDiagnostics($report) {
@@ -2573,14 +2932,55 @@ function Format-ConnectionDiagnostics($report) {
     $lines -join $nl
 }
 
-function Show-ConnectionDiagnostics {
+function Show-SeatDiagnostics($button) {
+    Update-Seats
+    Show-ConnectionDiagnostics @{name=$button.Name;id=[string]$button.Tag;pin=[string]$seatFingerprints[$button.Name];state=$button.AccessibleName}
+}
+
+function Format-SeatDiagnostics($target,$report,$result) {
+    $peer = $null
+    if ($target.pin) {
+        $peer = $report.peers | Where-Object { $_.id -ceq $target.id -and $_.fingerprint -ceq $target.pin } | Select-Object -First 1
+    }
+    $contact = 'Невідомо'
+    if ($peer.contact_utc) {
+        try { $contact = ([DateTimeOffset]$peer.contact_utc).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz') } catch { }
+    }
+    $files = if ($peer.file_capable -isnot [bool]) { 'Невідомо' } elseif ($peer.file_capable) { 'Так' } else { 'Ні' }
+    $version = if ($peer.agent_version) { $peer.agent_version } else { 'Невідомо' }
+    $failure = if ($peer.last_error) { $peer.last_error } elseif ($peer.send -and $peer.send.result -ne 'ok') { $peer.send.detail } else { 'Немає даних' }
+    $status = if ($peer.verdict) { $peer.verdict } else { $target.state }
+    $lines = @("$($target.name) $($target.id)",$status,"Останній контакт: $contact","Версія агента: $version","Передавання файлів: $files","Остання помилка: $failure")
+    if ($target.token) {
+        $outcome = if ($result.token -ceq $target.token -and $result.id -ceq $target.id -and $result.pin -ceq $target.pin) {
+            if ($result.status -ceq 'ok') { "Зв’язок підтверджено" } else { $result.status }
+        } elseif ($target.clock.Elapsed.TotalSeconds -ge 30) { 'Час очікування вичерпано' } else { 'Перевіряємо…' }
+        $lines += "Перевірка: $outcome"
+    }
+    $lines -join [Environment]::NewLine
+}
+
+function Start-SeatDiagnosticTest {
+    $target = $script:diagnosticTarget
+    if (-not $target.pin) { return }
+    $target.token = [guid]::NewGuid().ToString()
+    $target.clock = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        Write-ChatObject (Join-Path $MailboxRoot 'peer-test.json') @{id=$target.id;pin=$target.pin;token=$target.token}
+    } catch { Show-ChatNotice 'Не вдалося розпочати перевірку.' $script:diagnosticWindow; $target.token = $null }
+    Update-ConnectionDiagnosticsView
+}
+
+function Show-ConnectionDiagnostics($Target=$null) {
+    if ($script:diagnosticWindow -and ($script:diagnosticTarget -or $Target)) { $script:diagnosticWindow.Dispose() }
+    $script:diagnosticTarget = $Target
     if ($script:diagnosticWindow -and -not $script:diagnosticWindow.IsDisposed) {
         if ($script:diagnosticWindow.WindowState -eq 'Minimized') { $script:diagnosticWindow.WindowState = 'Normal' }
         $script:diagnosticWindow.Activate()
         return
     }
     $window = New-Object OfficeChatWindow
-    $window.Text = "Стан зв’язку"
+    $window.Text = if ($Target) { "Стан зв’язку — $($Target.name)" } else { "Стан зв’язку" }
     $window.Font = Get-ChatFont Body
     $window.BackColor = $chatColors.Canvas
     $window.ForeColor = $chatColors.Ink
@@ -2606,16 +3006,26 @@ function Show-ConnectionDiagnostics {
     $refresh = New-Object OfficeChatButton
     $refresh.Text = 'Оновити'
     $refresh.Size = New-Object Drawing.Size(120,36)
-    $refresh.Add_Click({ Update-ConnectionDiagnosticsView })
+    if ($Target) {
+        $refresh.Name = 'TestPeer'
+        $refresh.Text = 'Перевірити'
+        $refresh.Enabled = [bool]$Target.pin
+        $refresh.Add_Click({ Start-SeatDiagnosticTest })
+    } else { $refresh.Add_Click({ Update-ConnectionDiagnosticsView }) }
     $copy = New-Object OfficeChatButton
     $copy.Text = 'Копіювати'
     $copy.Size = New-Object Drawing.Size(120,36)
-    $copy.Add_Click({ if ($script:diagnosticText) { [Windows.Forms.Clipboard]::SetText($script:diagnosticText) } })
+    $copy.Name = 'CopyReport'
+    $copy.Add_Click({
+        try { if ($script:diagnosticText) { Copy-ChatText $script:diagnosticText } }
+        catch { Show-ChatNotice 'Не вдалося скопіювати звіт.' $script:diagnosticWindow }
+    })
     $save = New-Object OfficeChatButton
     $save.Text = 'Зберегти звіт…'
     $save.Size = New-Object Drawing.Size(150,36)
     $save.Add_Click({ Save-ConnectionDiagnostics })
     $panel.Controls.AddRange(@($refresh,$copy,$save))
+    $save.Visible = -not $Target
     foreach ($action in $panel.Controls) { Set-ChatButtonStyle $action }
     $heading = New-ChatLabel "Звіт про стан зв’язку"
     $heading.Font = Get-ChatFont Heading
@@ -2661,7 +3071,10 @@ function Update-ConnectionDiagnosticsView {
             $report = [IO.File]::ReadAllText($file,[Text.Encoding]::UTF8) | ConvertFrom-Json -ErrorAction Stop
         }
     } catch { }
-    $script:diagnosticText = Format-ConnectionDiagnostics $report
+    if ($script:diagnosticTarget) {
+        $result = Read-ChatDiagnosticFile (Join-Path $MailboxRoot 'peer-test-result.json')
+        $script:diagnosticText = Format-SeatDiagnostics $script:diagnosticTarget $report $result
+    } else { $script:diagnosticText = Format-ConnectionDiagnostics $report }
     $view = $script:diagnosticView
     if ($view -and $view.Text -cne $script:diagnosticText) {
         $caret = $view.SelectionStart
@@ -2792,11 +3205,15 @@ if ($MyInvocation.InvocationName -ne '.') {
         $tray = New-Object Windows.Forms.NotifyIcon
         $tray.Text = 'Офісний чат'
         $chatIcon = [OfficeChatIcon]::Create($chatColors.Accent,$chatColors.Surface,$true)
+        $unreadIcon = [OfficeChatIcon]::Create($chatColors.Accent,$chatColors.Surface,$true,$true)
         $tray.Icon = $chatIcon
         $tray.ContextMenuStrip = $menu
         $tray.Add_MouseClick({ param($src,$e)
-            if ($e.Button -eq 'Left') { Open-ChatWindow }
+            if ($e.Button -eq 'Left') {
+                if ((Get-UnreadJournalIds).Count) { Show-History } else { Open-ChatWindow }
+            }
         })
+        Update-JournalTray
         $tray.Visible = $true
         $openTimer = $null
         if ($ChatOpenEvent) {
@@ -2812,13 +3229,15 @@ if ($MyInvocation.InvocationName -ne '.') {
             if ($ChatStopEvent -and $ChatStopEvent.WaitOne(0)) { [Windows.Forms.Application]::ExitThread(); return }
             if ($form.Visible) { Update-Seats; Update-DeliveryView }
             Receive-Incoming
+            Update-JournalTray
+            if ($historyWindow -and !$historyWindow.IsDisposed) { Update-Journal }
         })
         $timer.Start()
         if ($ShowComposer -and (-not $ChatStopEvent -or -not $ChatStopEvent.WaitOne(0))) { Open-ChatWindow }
         [Windows.Forms.Application]::Run()
     } finally {
         try {
-            foreach ($item in $openTimer,$timer,$tray,$menu,$popup,$trustWindow,$historyWindow,$form,$chatIcon) { if ($item) { $item.Dispose() } }
+            foreach ($item in $openTimer,$timer,$tray,$menu,$popup,$trustWindow,$historyWindow,$form,$chatIcon,$unreadIcon) { if ($item) { $item.Dispose() } }
             foreach ($font in $script:chatFonts.Values) { $font.Dispose() }
             $script:chatFonts.Clear()
         } finally {

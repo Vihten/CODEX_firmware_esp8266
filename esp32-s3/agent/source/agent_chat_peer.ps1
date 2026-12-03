@@ -41,6 +41,9 @@ public sealed class PeerWireV1 : IDisposable {
     readonly Thread[] receivers = new Thread[4];
     readonly HashSet<TcpClient> active = new HashSet<TcpClient>();
     volatile bool stopped;
+    public volatile string AgentVersion;
+    static bool ValidRelease(string value) { return value != null && Regex.IsMatch(value, @"\A(?:[0-9]{14}|-)\z"); }
+    string Release { get { return ValidRelease(AgentVersion) ? AgentVersion : "-"; } }
     public string Pin { get; private set; }
     public int TcpPort { get; private set; }
     public string MailboxRoot { get { return root; } }
@@ -49,6 +52,8 @@ public sealed class PeerWireV1 : IDisposable {
 
     public sealed class Row {
         public string id, name, pin, address;
+        public string contact_utc, agent_version, last_error;
+        public bool? file_capable;
         public bool online;
     }
     // Diagnostics only. Claimed fields of rejected beacons are unverified and never
@@ -68,6 +73,12 @@ public sealed class PeerWireV1 : IDisposable {
     readonly Dictionary<string, Observation> sendErrors = new Dictionary<string, Observation>();
     void Note(Dictionary<string, Observation> table, string key, string claimedId, string claimedName,
               IPAddress address, string reason, string detail, long skewMs) {
+        if (table == sendErrors && reason != "ok") {
+            lock (gate) {
+                Binding b;
+                if (claimedId != null && trust.TryGetValue(claimedId,out b)) b.LastError = detail ?? reason;
+            }
+        }
         lock (diagGate) {
             Observation o;
             if (!table.TryGetValue(key, out o)) {
@@ -123,6 +134,9 @@ public sealed class PeerWireV1 : IDisposable {
     sealed class Binding {
         public string Name, Pin;
         public IPAddress Route;
+        public string Contact, Release, LastError;
+        public bool? Files;
+        public long InfoStamp;
     }
     readonly Dictionary<string, Binding> trust = new Dictionary<string, Binding>();
     readonly Dictionary<string, Location> locations = new Dictionary<string, Location>();
@@ -270,8 +284,10 @@ public sealed class PeerWireV1 : IDisposable {
             Require(!trust.Any(x => x.Key != peer && x.Value.Pin == pin), "Pin already bound");
             var binding = new Binding {Name=displayName, Pin=pin};
             Location seen;
-            if (locations.TryGetValue(pin,out seen) && seen.Id == peer && seen.Name == displayName)
+            if (locations.TryGetValue(pin,out seen) && seen.Id == peer && seen.Name == displayName) {
                 binding.Route = seen.Endpoint.Address;
+                binding.Contact = DateTime.UtcNow.Subtract(seen.Age.Elapsed).ToString("o");
+            }
             trust[peer] = binding;
         }
     }
@@ -299,6 +315,7 @@ public sealed class PeerWireV1 : IDisposable {
     }
     public Row[] Roster() {
         lock (gate) return trust.Select(x => new Row {id=x.Key, name=x.Value.Name, pin=x.Value.Pin,
+            contact_utc=x.Value.Contact, agent_version=x.Value.Release, file_capable=x.Value.Files, last_error=x.Value.LastError,
             address=x.Value.Route == null ? null : x.Value.Route.ToString(), online=Find(x.Key,x.Value)!=null}).ToArray();
     }
     public Row[] Candidates() {
@@ -307,12 +324,13 @@ public sealed class PeerWireV1 : IDisposable {
         }).ToArray();
     }
 
-    byte[] Beacon(bool reply = false) {
+    byte[] Beacon(bool reply = false, bool info = false) {
         // A leading '+' marks a terminal reply inside the signature. Legacy LFPEER1
         // readers parse the same positive Int64 and accept it as ordinary presence.
         string data = String.Join("|", Version, id, B64(name), TcpPort.ToString(),
             (reply ? "+" : "") + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(),
             Convert.ToBase64String(cert.RawData));
+        if (info) data += "|" + Release + "|FILE1";
         using (RSA key = cert.GetRSAPrivateKey()) {
             byte[] signature = key.SignData(Utf8.GetBytes(data),HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
             return Utf8.GetBytes(data + "|" + Convert.ToBase64String(signature));
@@ -323,7 +341,8 @@ public sealed class PeerWireV1 : IDisposable {
         string data;
         try { data = Utf8.GetString(packet,0,size); } catch (ArgumentException) { return; }
         var p = data.Split('|');
-        if (p.Length != 7 || p[0] != Version) return;
+        bool info = p.Length == 9 && ValidRelease(p[6]) && (p[7] == "FILE1" || p[7] == "NONE");
+        if ((!info && p.Length != 7) || p[0] != Version) return;
         if (p[1] == id) return;
         if (!LocalPeer(source.Address)) {
             NoteBeacon(p, source.Address, "outside-lan", "source is not a host in this PC's LAN subnet");
@@ -353,11 +372,14 @@ public sealed class PeerWireV1 : IDisposable {
             bool terminal = p[4][0] == '+';
             lock (gate) {
                 Location old;
-                if (locations.TryGetValue(pin,out old) && stamp <= old.Stamp) return;
+                if (info) {
+                    Binding b;
+                    if (!trust.TryGetValue(p[1],out b) || b.Name != displayName || b.Pin != pin || stamp <= b.InfoStamp) return;
+                } else if (locations.TryGetValue(pin,out old) && stamp <= old.Stamp) return;
             }
             using (var key = remote.GetRSAPublicKey()) {
                 byte[] signature;
-                try { signature = Convert.FromBase64String(p[6]); } catch (FormatException) { signature = null; }
+                try { signature = Convert.FromBase64String(p[p.Length-1]); } catch (FormatException) { signature = null; }
                 if (key == null || key.KeySize != 2048 || signature == null || !key.VerifyData(
                     Utf8.GetBytes(data.Substring(0,data.LastIndexOf('|'))),signature,
                     HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1)) {
@@ -372,6 +394,15 @@ public sealed class PeerWireV1 : IDisposable {
                 // Check the current bindings when committing discovery, including terminal replies.
                 var other = trust.FirstOrDefault(x=>x.Value.Pin == pin && x.Key != p[1]);
                 trust.TryGetValue(p[1],out b);
+                if (info) {
+                    if (b != null && b.Pin == pin && b.Name == displayName && stamp > b.InfoStamp) {
+                        b.InfoStamp = stamp;
+                        b.Release = p[6] == "-" ? null : p[6];
+                        b.Files = p[7] == "FILE1";
+                        b.Contact = DateTime.UtcNow.ToString("o");
+                    }
+                    return;
+                }
                 if (other.Value != null) {
                     rejected = "key-bound-to-other-id"; detail = "trusted as " + other.Key;
                 } else if (b != null && b.Pin != pin) {
@@ -380,7 +411,7 @@ public sealed class PeerWireV1 : IDisposable {
                     rejected = "name-changed"; detail = "trusted as '" + b.Name + "'";
                 }
                 if (rejected == null) {
-                    if (b != null) b.Route = source.Address;
+                    if (b != null) { b.Route = source.Address; b.Contact = DateTime.UtcNow.ToString("o"); }
                     foreach (var k in locations.Where(x=>!Fresh(x.Value) &&
                         (!Bound(x.Value) || x.Value.Age.ElapsedMilliseconds >= 300000)).Select(x=>x.Key).ToArray())
                         locations.Remove(k);
@@ -469,7 +500,9 @@ public sealed class PeerWireV1 : IDisposable {
                     diagLinks = lanLinks;
                     linksKnown = true;
                     var packet = Beacon();
+                    var info = Beacon(false,true);
                     Announce(packet);
+                    Announce(info);
                     if (clock.ElapsedMilliseconds >= nextDirect) {
                         nextDirect = clock.ElapsedMilliseconds + 12000;
                         IPAddress[] targets;
@@ -478,7 +511,7 @@ public sealed class PeerWireV1 : IDisposable {
                             Location loc = Find(x.Key,x.Value);
                             return loc == null || loc.Age.ElapsedMilliseconds >= 8000;
                         }).Select(x => x.Value.Route).Distinct().ToArray();
-                        foreach (var target in targets) Announce(packet,target);
+                        foreach (var target in targets) { Announce(packet,target); Announce(info,target); }
                     }
                 }
                 if (!udp.Client.Poll(250000,SelectMode.SelectRead)) continue;
@@ -756,8 +789,10 @@ public sealed class PeerWireV1 : IDisposable {
             default: return false;
         }
     }
-    static string CopyFileBytes(Stream input,Stream output,long length,bool verify) {
+    static string CopyFileBytes(Stream input,Stream output,long length,bool verify,Action<long> progress=null) {
         var buffer = new byte[65536];
+        long total=length;
+        var clock=Stopwatch.StartNew();
         bool receiving=input is SslStream, saveFailed=false;
         using (var hash = verify ? SHA256.Create() : null) {
             while (length>0) {
@@ -777,6 +812,10 @@ public sealed class PeerWireV1 : IDisposable {
                     }
                 }
                 length-=read;
+                if (progress!=null && (length==0 || clock.ElapsedMilliseconds>=250 || total-length==read)) {
+                    progress(total-length);
+                    clock.Restart();
+                }
             }
             if (saveFailed) throw new FileFailure("remote-save-io");
             if (hash==null) return null;
@@ -795,6 +834,9 @@ public sealed class PeerWireV1 : IDisposable {
         return ack[1]=="FILE1_ACK";
     }
     public string SendFile(string recipient,string uuid,string path,string leaf,long size,string sha,string caption) {
+        return SendFile(recipient,uuid,path,leaf,size,sha,caption,null);
+    }
+    public string SendFile(string recipient,string uuid,string path,string leaf,long size,string sha,string caption,Action<string,long> progress) {
         IPAddress target=null;
         string phase="invalid-attachment";
         try {
@@ -804,7 +846,8 @@ public sealed class PeerWireV1 : IDisposable {
             using (var source=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read)) {
                 Require(source.Length==size && (File.GetAttributes(path)&FileAttributes.ReparsePoint)==0,"Invalid staged attachment");
                 phase="connection-lost";
-                string ack=ExchangeCore(recipient,uuid,caption,out target,"FILE1",null,null,DeadlineMs,source,offer);
+                if (progress!=null) progress("waiting",0);
+                string ack=ExchangeCore(recipient,uuid,caption,out target,"FILE1",null,null,DeadlineMs,source,offer,progress);
                 Note(sendErrors,recipient,recipient,null,target,"ok",null,0);
                 return ack;
             }
@@ -984,6 +1027,13 @@ public sealed class PeerWireV1 : IDisposable {
             var p = ReadFrame(tls);
             Require(p.Length>=4 && p[0]==Version && ValidId(p[2]) && p[3]==id, "Invalid recipient or frame");
             var sender = p[2];
+            if (p[1]=="INFO1") {
+                Guid request;
+                Require(p.Length==6 && Guid.TryParseExact(p[4],"D",out request),"Invalid diagnostic query");
+                lock (gate) Require(AssertBinding(sender,Fingerprint(tls.RemoteCertificate))==Decode(p[5]),"Sender name mismatch");
+                Frame(tls,Version,"INFO1_ACK",id,sender,p[4],Release,"FILE1");
+                return;
+            }
             if (p[1]=="FILE1") { ReceiveFile(tls,p,deadline); return; }
             if (p[1]=="CHIME_QUERY_V2" || p[1]=="CHIME_QUERY" || p[1]=="CHIME") {
                 Require(p.Length==7,"Invalid chime frame");
@@ -1030,6 +1080,21 @@ public sealed class PeerWireV1 : IDisposable {
             }
         }
     }
+    public Task<string> Probe(string recipient,string pin) {
+        Require(pin != null && Regex.IsMatch(pin,@"\A[0-9A-F]{64}\z"),"Invalid diagnostic peer pin");
+        return Task.Run(() => {
+            IPAddress target;
+            try {
+                return Exchange(recipient,Guid.NewGuid().ToString(),null,out target,"INFO1",null,pin);
+            } catch (Exception ex) {
+                lock (gate) {
+                    Binding b;
+                    if (trust.TryGetValue(recipient,out b) && b.Pin==pin) b.LastError = ex.Message;
+                }
+                throw;
+            }
+        });
+    }
     public string Send(string recipient,string uuid,string body) {
         IPAddress target = null;
         try {
@@ -1048,7 +1113,7 @@ public sealed class PeerWireV1 : IDisposable {
         return ExchangeCore(recipient,uuid,body,out target,op,device,selectedPin,timeoutMs,null,null);
     }
     string ExchangeCore(string recipient,string uuid,string body,out IPAddress target,string op,string device,string selectedPin,
-                        int timeoutMs,FileStream source,FileOffer offer) {
+                        int timeoutMs,FileStream source,FileOffer offer,Action<string,long> progress=null) {
         target = null;
         if (op=="SEND") CheckMessage(uuid,body);
         Binding b;
@@ -1074,6 +1139,21 @@ public sealed class PeerWireV1 : IDisposable {
                         string pin = Fingerprint(tls.RemoteCertificate);
                         lock (gate) AssertBinding(recipient,pin);
                         Require(selectedPin==null || selectedPin==pin,"Selected peer certificate changed");
+                        if (op=="INFO1") {
+                            Frame(tls,Version,op,id,recipient,uuid,B64(name));
+                            var info = ReadFrame(tls);
+                            Require(info.Length==7 && info[0]==Version && info[1]=="INFO1_ACK" && info[2]==recipient &&
+                                info[3]==id && info[4]==uuid && ValidRelease(info[5]) &&
+                                (info[6]=="FILE1" || info[6]=="NONE"),"Invalid diagnostic receipt");
+                            lock (gate) {
+                                AssertBinding(recipient,pin);
+                                b = trust[recipient];
+                                b.Release = info[5]=="-" ? null : info[5];
+                                b.Files = info[6]=="FILE1";
+                                b.Contact = DateTime.UtcNow.ToString("o");
+                            }
+                            return "ok";
+                        }
                         if (op=="FILE1") {
                             Require(pin==b.Pin,"Attachment recipient binding changed");
                             Frame(tls,Version,op,id,recipient,uuid,B64(name),B64(body),B64(offer.name),
@@ -1081,10 +1161,12 @@ public sealed class PeerWireV1 : IDisposable {
                             deadline.Change(FileDeadlineMs,Timeout.Infinite);
                             if (!FileReply(tls,recipient,uuid,true)) {
                                 lock (gate) AssertBinding(recipient,pin);
-                                CopyFileBytes(source,tls,offer.size,false);
+                                CopyFileBytes(source,tls,offer.size,false,bytes=>{ if (progress!=null) progress("sending",bytes); });
                                 tls.Flush();
+                                if (progress!=null) progress("saving",offer.size);
                                 FileReply(tls,recipient,uuid,false);
                             }
+                            if (progress!=null) progress("receipt",offer.size);
                             return uuid;
                         }
                         if (op!="SEND") {
@@ -1167,6 +1249,7 @@ function Get-ChatDownloadsDirectory([string]$DownloadsDirectory) {
     Initialize-ChatPeerWire
     [CodexLan.PeerWireV1]::DownloadsDirectory($DownloadsDirectory)
 }
-function Send-ChatPeerAttachment($Runtime,$RecipientId,$Id,$Path,$FileName,[long]$Size,$Sha256,[string]$Text) {
+function Send-ChatPeerAttachment($Runtime,$RecipientId,$Id,$Path,$FileName,[long]$Size,$Sha256,[string]$Text,[Action[string,long]]$Progress) {
+    if ($Progress) { return $Runtime.SendFile($RecipientId,$Id,$Path,$FileName,$Size,$Sha256,$Text,$Progress) }
     $Runtime.SendFile($RecipientId,$Id,$Path,$FileName,$Size,$Sha256,$Text)
 }

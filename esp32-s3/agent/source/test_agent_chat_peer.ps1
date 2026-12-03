@@ -206,6 +206,7 @@ try {
         Check ($allowed -eq ($hostCase -eq '10.0.0.33')) "LAN discovery scope: $hostCase"
     }
     $b = Start-Fixture 1 $bId 'Fixture B'
+    $b.AgentVersion = '20261203091500'
     $limit = [datetime]::UtcNow.AddSeconds(14)
     while (-not ((Get-ChatPeerCandidates $a) -and (Get-ChatPeerCandidates $b))) {
         Check ([datetime]::UtcNow -lt $limit) 'Signed loopback discovery timed out'
@@ -218,6 +219,7 @@ try {
     Reject { Send-Fixture } 'unenrolled target'
     Reject { Set-ChatPeerTrust $a $aId 'Fixture A' $a.Pin } 'self trust'
     Set-ChatPeerTrust $a $bId 'Fixture B' $b.Pin
+    Reject { $a.Probe($bId,$b.Pin).GetAwaiter().GetResult() } 'unauthorized diagnostic query'
     Reject { Send-Fixture } 'unenrolled sender'
     $sendError = @($a.SendErrors() | Where-Object id -ceq $bId)
     Check ($sendError.Count -eq 1 -and $sendError[0].reason -cne 'ok' -and $sendError[0].detail -and $sendError[0].address -eq $addresses[1]) 'Diagnostics did not record the failed delivery'
@@ -231,6 +233,31 @@ try {
     Remove-ChatPeerTrust $b '00000000'
     Set-ChatPeerTrust $b $aId 'Fixture A' $a.Pin
     Check ((Get-ChatPeerRoster $a).online) 'Trusted peer offline'
+    $until = [datetime]::UtcNow.AddSeconds(12)
+    do {
+        $announced = (Get-ChatPeerRoster $a)
+        if ($announced.agent_version) { break }
+        Start-Sleep -Milliseconds 100
+    } while ([datetime]::UtcNow -lt $until)
+    Check ($announced.agent_version -ceq $b.AgentVersion -and $announced.file_capable -and $announced.contact_utc) 'Signed peer capabilities'
+    Reject { $a.Probe($bId,('0'*64)).GetAwaiter().GetResult() } 'diagnostic pin changed'
+    $b.AgentVersion = '20261203091501'
+    & {
+        . (Join-Path $PSScriptRoot 'agent_update.ps1')
+        . (Join-Path $PSScriptRoot 'agent_chat_ipc.ps1')
+        $mailbox = $a.MailboxRoot
+        $ctx = @{Peer=$a;Client=$aId;Bindings=@{};Online=@{}}
+        $token = [guid]::NewGuid().ToString()
+        Write-ChatObject (Join-Path $mailbox 'peer-test.json') @{id=$bId;pin=$b.Pin;token=$token}
+        Update-ChatPeerProbe $mailbox $ctx
+        Check ($ctx.ProbeTask.Wait(6000)) 'Diagnostic worker timeout'
+        Update-ChatPeerProbe $mailbox $ctx
+        $result = Read-ChatObject (Join-Path $mailbox 'peer-test-result.json')
+        $report = Read-ChatDiagnosticFile (Join-Path $mailbox 'diagnostics.json')
+        Check ($result.status -ceq 'ok' -and $result.token -ceq $token -and $result.pin -ceq $b.Pin) 'Pinned diagnostic reply'
+        Check ($report.peers[0].agent_version -ceq $b.AgentVersion -and $report.peers[0].last_error) 'Refreshed diagnostic report'
+    }
+    Check ((Get-ChatPeerRoster $a).agent_version -ceq $b.AgentVersion) 'Diagnostic version refresh'
     # A paused TLS handshake must not occupy every receiver slot.
     $idle = [Net.Sockets.TcpClient]::new()
     try {

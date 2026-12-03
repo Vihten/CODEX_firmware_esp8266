@@ -605,6 +605,33 @@ function Test-ChatDiagnosticsWatched($Root) {
     try { ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc((Join-Path $Root 'diagnostics-active'))).TotalSeconds -lt 60 } catch { $false }
 }
 
+function Update-ChatPeerProbe($Root,$Context) {
+    if ($Context.ProbeTask) {
+        if (-not $Context.ProbeTask.IsCompleted) { return }
+        $result = $Context.ProbeRequest
+        try { $result.status = $Context.ProbeTask.GetAwaiter().GetResult() }
+        catch { $result.status = $_.Exception.GetBaseException().Message }
+        Write-ChatObject (Join-Path $Root 'peer-test-result.json') $result
+        $Context.ProbeTask = $null
+        Publish-ChatDiagnostics $Root $Context -Force
+    }
+    $path = Join-Path $Root 'peer-test.json'
+    if (-not [IO.File]::Exists($path)) { return }
+    $claim = Join-Path $Root 'peer-test-active.json'
+    if ([IO.File]::Exists($claim)) { [IO.File]::Delete($claim) }
+    [IO.File]::Move($path,$claim)
+    try {
+        $request = Read-ChatObject $claim
+        if ($request.id -cnotmatch '\A[0-9A-F]{8}\z' -or $request.pin -cnotmatch '\A[0-9A-F]{64}\z' -or
+            $request.token -cnotmatch $chatUuid -or ([datetime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($claim)).TotalSeconds -gt 30) { return }
+        $result = @{id=$request.id;pin=$request.pin;token=$request.token;status='Прямий чат недоступний'}
+        if ($Context.Peer) {
+            $Context.ProbeRequest = $result
+            $Context.ProbeTask = $Context.Peer.Probe($request.id,$request.pin)
+        } else { Write-ChatObject (Join-Path $Root 'peer-test-result.json') $result }
+    } finally { [IO.File]::Delete($claim) }
+}
+
 function Publish-ChatDiagnostics($Root,$Context,[switch]$Force) {
     if (-not $Context.DiagnosticClock) { $Context.DiagnosticClock = [Diagnostics.Stopwatch]::StartNew(); $Force = $true }
     if (-not $Force -and $Context.DiagnosticClock.Elapsed.TotalSeconds -lt 10) { return }
@@ -634,6 +661,16 @@ function Publish-ChatDiagnostics($Root,$Context,[switch]$Force) {
         foreach ($id in $Context.Bindings.Keys) {
             $r = Get-Row $id; $r.trusted = $true; $r.trusted_name = [string]$Context.Bindings[$id].name; $r.name = $r.trusted_name
             $r.chat_online = [bool]($Context.Online -and $Context.Online.ContainsKey($id))
+        }
+    }
+    if ($peer -and $peer.PSObject.Methods['Roster']) {
+        foreach ($known in $peer.Roster()) {
+            $r = Get-Row $known.id
+            $r.fingerprint = $known.pin
+            $r.contact_utc = $known.contact_utc
+            $r.agent_version = $known.agent_version
+            $r.file_capable = $known.file_capable
+            $r.last_error = $known.last_error
         }
     }
     foreach ($o in ($observations | Sort-Object age_ms -Descending)) {
@@ -708,7 +745,7 @@ function Publish-ChatDiagnostics($Root,$Context,[switch]$Force) {
         warnings=$warnings; peers=$peers; network=$network; board=$board; board_auto=$boardAuto
     }
     # Avoid idle disk churn: rewrite only when a state changes or while the report is open.
-    $signature = (@($peers | ForEach-Object { "$($_.id)|$($_.trusted)|$($_.chat_online)|$($_.board_online)|$($_.last_beacon.reason)|$($_.send.result)" }) +
+    $signature = (@($peers | ForEach-Object { "$($_.id)|$($_.trusted)|$($_.chat_online)|$($_.board_online)|$($_.last_beacon.reason)|$($_.send.result)|$($_.fingerprint)|$($_.agent_version)|$($_.file_capable)|$($_.last_error)" }) +
         $warnings + @([string]$runtime.running, [string]$runtime.error, (@($runtime.lan_links) -join ','))) -join "`n"
     if ($Force -or $signature -cne $Context.DiagnosticSignature -or (Test-ChatDiagnosticsWatched $Root)) {
         try {
@@ -813,7 +850,7 @@ function Copy-ChatAttachmentPrefix([IO.Stream]$Source,[IO.Stream]$Destination,[l
     }
 }
 
-function New-ChatAttachmentDraft([string]$Root,[string[]]$RecipientIds,[string]$Text,[string]$SourcePath,[string]$FileName) {
+function New-ChatAttachmentDraft([string]$Root,[string[]]$RecipientIds,[string]$Text,[string]$SourcePath,[string]$FileName,[guid]$MessageId = [guid]::NewGuid()) {
     $body = $Text.Replace([Environment]::NewLine,[string][char]10)
     if ($body.Length -and -not (Test-ChatText $body)) { throw 'Перевірте текст повідомлення (до 512 байтів).' }
     if (-not $RecipientIds.Count -or $RecipientIds.Count -gt 13 -or
@@ -826,7 +863,7 @@ function New-ChatAttachmentDraft([string]$Root,[string[]]$RecipientIds,[string]$
     $outbox = Join-Path $Root 'outbox'
     Assert-AgentPlainPath $outbox
     if (@([IO.Directory]::EnumerateFiles($outbox,'*.json') | Select-Object -First 32).Count -ge 32) { throw 'Outbox full' }
-    $id = [guid]::NewGuid().ToString()
+    $id = $MessageId.ToString()
     $staged = Join-Path $Root "outgoing-attachments/$id.bin"
     $record = Join-Path $outbox "$id.json"
     Assert-AgentPlainPath $staged
@@ -892,16 +929,18 @@ function New-ChatDelivery($Context,$Message,$Legacy) {
         $pin = if ($id -cne 'board' -and $Context.Bindings.ContainsKey($id)) { $Context.Bindings[$id].fingerprint }
         $device = if ($id -ceq 'board') { $Context.Endpoint.Device }
         $state = if ($Legacy) { 'uncertain' } elseif ($id -cne 'board' -and -not $pin) { 'failed' } else { 'pending' }
-        [pscustomobject]@{id=$id;state=$state;started=0L;retry=0L;pin=$pin;device=$device;boot=$null}
+        $name = if ($id -ceq 'board') { 'Табло' } elseif ($pin) { $Context.Bindings[$id].name }
+        [pscustomobject]@{id=$id;name=$name;state=$state;started=0L;retry=0L;pin=$pin;device=$device;boot=$null}
     })
-    [pscustomobject]@{id=$Message.id;digest=(Get-ChatDraftDigest $Message);queued=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds();targets=$targets}
+    [pscustomobject]@{id=$Message.id;digest=(Get-ChatDraftDigest $Message);queued=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        targets=$targets;text=$Message.text;attachment_name=$Message.attachment.name}
 }
 
 function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now) {
     if ($Target.state -cne 'pending' -or ($Context.Stop -and $Context.Stop.WaitOne(0))) { return }
     if ($Target.started -and ($Now -lt $Target.started -or $Now - $Target.started -ge 590)) {
         $Target.state = 'uncertain'
-    } elseif (-not $Target.started -and ($Now -lt $Record.queued -or $Now - $Record.queued -ge 86400)) {
+    } elseif (-not $Target.started -and ($Now -lt $Record.queued -or $Now - [Math]::Max([long]$Record.queued,[long]$Target.requeued) -ge 86400)) {
         $Target.state = 'failed'
     } elseif ($Now -lt $Target.retry) { return }
     else {
@@ -923,6 +962,7 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now) 
             if ($Target.state -ceq 'pending') {
                 if (-not $Target.started) { $Target.started = $Now }
                 $Target.retry = $Now + 10
+                $Target.PSObject.Properties.Remove('text_error')
                 # Persist the exact UUID, board boot or peer pin before the first uncertain network write.
                 Write-ChatObject $Journal $Record
                 try {
@@ -937,7 +977,17 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now) 
                     } else {
                         if ($null -ne $Message.attachment) {
                             $a = $Message.attachment
-                            $receipt = Send-ChatPeerAttachment $Context.Peer $Target.id $Message.id $Message.AttachmentPath $a.name $a.size $a.sha256 $Message.text
+                            $Target.PSObject.Properties.Remove('file_error')
+                            $Target | Add-Member NoteProperty file_total ([long]$a.size) -Force
+                            $progress = {
+                                param([string]$phase,[long]$bytes)
+                                $Target | Add-Member NoteProperty file_phase $phase -Force
+                                $Target | Add-Member NoteProperty file_bytes $bytes -Force
+                                # A transient progress write must not abort a network transfer.
+                                # Commit the receipt together with the delivered state below.
+                                if ($phase -cne 'receipt') { try { Write-ChatObject $Journal $Record } catch {} }
+                            }
+                            $receipt = Send-ChatPeerAttachment $Context.Peer $Target.id $Message.id $Message.AttachmentPath $a.name $a.size $a.sha256 $Message.text $progress
                         } else {
                             $receipt = Send-ChatPeerMessage $Context.Peer $Target.id $Message.id $Message.text
                         }
@@ -954,6 +1004,9 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now) 
                             if ($ex -is [Net.Sockets.SocketException]) { $why = 'connect-failed' }
                         }
                         $Target | Add-Member -NotePropertyName file_error -NotePropertyValue $why -Force
+                        Write-ChatObject $Journal $Record
+                    } elseif (-not $board) {
+                        $Target | Add-Member NoteProperty text_error 'no-receipt' -Force
                         Write-ChatObject $Journal $Record
                     }
                     return
@@ -972,6 +1025,11 @@ function Send-ChatBoardDraft($Root,$Context,$Message,$Record) {
     if ([IO.File]::Exists($path)) {
         $progress = Read-ChatObject $path
         if ($progress.id -cne $Record.id -or $progress.digest -cne $Record.digest) { return }
+        if ($progress.targets[0].state -cne 'delivered' -and [long]$progress.targets[0].generation -lt [long]$board.generation) {
+            if ($progress.targets[0].device) { $board.device = $progress.targets[0].device }
+            $board.boot = $null
+            $progress.targets = @($board)
+        }
     } else {
         $progress = [pscustomobject]@{id=$Record.id;digest=$Record.digest;queued=$Record.queued;targets=@($board)}
     }
@@ -1095,8 +1153,61 @@ function Invoke-ChatBoardCycle($Root,$EndpointPath,$Context) {
     }
 }
 
+function Test-ChatRetryState($Target) {
+    $Target.state -cin @('failed','uncertain') -or ($Target.state -ceq 'pending' -and ($Target.file_error -or $Target.text_error))
+}
+
+function Request-ChatRecipientRetry($Root,[string]$Id,[string]$RecipientId) {
+    if ($Id -cnotmatch $chatUuid -or $RecipientId -cnotmatch '\A([0-9A-F]{8}|board)\z') { throw 'Invalid retry identity' }
+    $record = Read-ChatObject (Join-Path $Root "deliveries/$Id.json")
+    $target = $record.targets | Where-Object id -ceq $RecipientId
+    if ($record.id -cne $Id -or -not (Test-ChatRetryState $target)) { throw 'Доставка вже обробляється або завершена.' }
+    $request = Join-Path $Root "attempts/$Id.$RecipientId.$([long]$target.generation).retry"
+    Assert-AgentPlainPath $request
+    try { [IO.File]::Open($request,'CreateNew','Write','Read').Dispose() }
+    catch [IO.IOException] { if (-not [IO.File]::Exists($request)) { throw } }
+}
+
+function Receive-ChatRetryRequests($Root,$Context,$Now) {
+    foreach ($request in [IO.Directory]::EnumerateFiles((Join-Path $Root attempts),'*.retry')) {
+        $parts = [IO.Path]::GetFileName($request).Split('.')
+        $id,$recipient,$generation = $parts[0..2]
+        if ($parts.Count -ne 4 -or $id -cnotmatch $chatUuid -or $recipient -cnotmatch '\A([0-9A-F]{8}|board)\z' -or
+            $generation -notmatch '^\d{1,10}$') { continue }
+        $journal = Join-Path $Root "deliveries/$id.json"
+        $failed = Join-Path $Root "failed/$id.json"
+        $outbox = Join-Path $Root "outbox/$id.json"
+        if (-not [IO.File]::Exists($journal)) { [IO.File]::Delete($request); continue }
+        try { $record = Read-ChatObject $journal } catch { continue }
+        $target = $record.targets | Where-Object id -ceq $recipient
+        if ($record.id -ceq $id -and (Test-ChatRetryState $target) -and [long]$target.generation -eq [long]$generation) {
+            $source = if ([IO.File]::Exists($outbox)) { $outbox } else { $failed }
+            if ([IO.File]::Exists($source)) {
+                try { $msg = Read-ChatObject $source } catch { continue }
+                if ($record.digest -ceq (Get-ChatDraftDigest $msg) -and $msg.id -ceq $id -and
+                    ($record.targets.id -join ',') -ceq ($msg.recipient_ids -join ',')) {
+                    # Move first. The request survives a restart until the journal commits.
+                    if ($source -eq $failed) { [IO.File]::Move($failed,$outbox) }
+                    if (-not $target.pin -and -not $target.started -and $recipient -cne 'board') {
+                        $target.pin = $Context.Bindings[$recipient].fingerprint
+                    }
+                    $target | Add-Member NoteProperty generation ([long]$generation + 1) -Force
+                    $target | Add-Member NoteProperty requeued $Now -Force
+                    $target.started = 0L
+                    $target.retry = 0L
+                    $target.state = 'pending'
+                    foreach ($field in 'text_error','file_error','file_phase','file_bytes') { $target.PSObject.Properties.Remove($field) }
+                    Write-ChatObject $journal $record
+                }
+            }
+        }
+        [IO.File]::Delete($request)
+    }
+}
+
 function Send-ChatOutbox($Root,$Context) {
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    Receive-ChatRetryRequests $Root $Context $now
     foreach ($path in [IO.Directory]::EnumerateFiles((Join-Path $Root 'outbox'),'*.json')) {
         if ($Context.Stop -and $Context.Stop.WaitOne(0)) { return }
         $name = [IO.Path]::GetFileName($path)
@@ -1117,9 +1228,20 @@ function Send-ChatOutbox($Root,$Context) {
                 $record = Read-ChatObject $journal
                 if ($record.id -cne $id -or $record.digest -cne (Get-ChatDraftDigest $msg) -or
                     $record.targets -isnot [array] -or ($record.targets.id -join ',') -cne ($msg.recipient_ids -join ',')) { throw 'Draft or journal changed' }
+                if (!$record.PSObject.Properties['text']) {
+                    # Preserve the body of pre-journal queued drafts before successful delivery removes them.
+                    $record | Add-Member NoteProperty text $msg.text
+                    $record | Add-Member NoteProperty attachment_name $msg.attachment.name -Force
+                    Write-ChatObject $journal $record
+                }
             } else {
                 $legacy = [IO.File]::Exists((Join-Path $Root "attempts/$name"))
                 $record = New-ChatDelivery $Context $msg $legacy
+                if ($null -ne $msg.attachment) {
+                    foreach ($target in $record.targets) {
+                        $target | Add-Member NoteProperty file_total ([long]$msg.attachment.size)
+                    }
+                }
                 Write-ChatObject $journal $record
             }
         } catch {
@@ -1136,6 +1258,7 @@ function Send-ChatOutbox($Root,$Context) {
             if ([IO.File]::Exists($progressPath)) {
                 $progress = Read-ChatObject $progressPath
                 if ($progress.id -ceq $id -and $progress.digest -ceq $record.digest -and
+                    ($progress.targets[0].state -ceq 'delivered' -or [long]$progress.targets[0].generation -eq [long]$board.generation) -and
                     $progress.targets[0].state -cin @('delivered','uncertain','failed')) {
                     $board.state = $progress.targets[0].state
                     Write-ChatObject $journal $record
@@ -1159,6 +1282,7 @@ function Invoke-ChatCycle($Root,$EndpointPath,$Context) {
     Send-ChatOutbox $Root $Context
     try { Remove-ChatOrphanAttachments $Root $Context } catch { }
     # Diagnostics are advisory and must never interrupt delivery.
+    try { Update-ChatPeerProbe $Root $Context } catch { }
     try { Publish-ChatDiagnostics $Root $Context } catch { }
 }
 function Show-AgentChatPairing($Root,$EndpointPath) {
@@ -1363,6 +1487,7 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                             $nextStart = [datetime]::UtcNow.AddSeconds(15)
                             try {
                                 $ctx.Peer = Start-ChatPeerRuntime -Root $root -Client $client -Name $name @peerOptions
+                                $ctx.Peer.AgentVersion = $ctx.AgentVersion
                                 $chimeTransport.Peer = $ctx.Peer
                                 if ($ctx.PeerError) { Write-ChatDiagnosticLog $ctx 'direct chat started after earlier failure' }
                                 $ctx.PeerError = $null; $ctx.PeerErrorUtc = $null

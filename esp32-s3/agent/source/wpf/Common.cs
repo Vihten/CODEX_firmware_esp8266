@@ -286,64 +286,88 @@ namespace OfficeChat {
             window.Show();
         }
         FrameworkElement PeersPanel() {
-            var layout=new StackPanel {Margin=new Thickness(18)};
-            var scroll=new ScrollViewer {Content=layout,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
-            var local=new TextBlock {FontWeight=FontWeights.Medium,Margin=new Thickness(0,0,0,6)};
-            var identityRow=new WrapPanel();
+            var panel=new DockPanel {Margin=new Thickness(16,8,16,8)};
+            var confirmation=new WrapPanel {Margin=new Thickness(0,8,0,0)};
+            DockPanel.SetDock(confirmation,Dock.Bottom);
+            panel.Children.Add(confirmation);
+            var layout=new StackPanel();
+            panel.Children.Add(new ScrollViewer {Content=layout,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled});
+
+            var local=new TextBlock {FontWeight=FontWeights.Medium,VerticalAlignment=VerticalAlignment.Center,
+                TextWrapping=TextWrapping.Wrap};
+            var identityRow=new DockPanel();
             layout.Children.Add(identityRow);
             Dictionary<string,object> snapshot=null;
             var copyIdentity=IconActionButton("Скопіювати ID та відбиток",MaterialIcons.Copy,delegate {
-                if(snapshot!=null) Clipboard.SetText("ID "+Detail(snapshot,"self_id")+"   "+Detail(snapshot,"self_fingerprint"));
+                Clipboard.SetText("ID "+Detail(snapshot,"self_id")+"   "+Detail(snapshot,"self_fingerprint"));
             });
-            local.Margin=new Thickness(0,0,12,0);
-            local.TextWrapping=TextWrapping.Wrap;
-            local.VerticalAlignment=VerticalAlignment.Center;
-            identityRow.Children.Add(local);
+            copyIdentity.IsEnabled=false;
+            DockPanel.SetDock(copyIdentity,Dock.Right);
             identityRow.Children.Add(copyIdentity);
+            identityRow.Children.Add(local);
             var ownFingerprint=ReportBox();
             layout.Children.Add(ownFingerprint);
-            var footer=new StackPanel();
-            var details=ReportBox(); details.MinHeight=62;details.MaxHeight=112;footer.Children.Add(details);
-            var confirmed=new CheckBox {Content="Звірено код на обох ПК",Margin=new Thickness(4,8,4,4)};
-            footer.Children.Add(confirmed);
-            var actions=new WrapPanel();footer.Children.Add(actions);
-            var peerPicker=new StackPanel();
-            layout.Children.Add(peerPicker);layout.Children.Add(footer);
-            peerPicker.Children.Add(new TextBlock {Text="Інший ПК",FontWeight=FontWeights.Medium,Margin=new Thickness(0,8,0,4)});
+
             var list=new ComboBox {Background=Surface,Foreground=Ink,MinHeight=32};
-            peerPicker.Children.Add(list);
-            peerPicker.Children.Add(new TextBlock {Text="Виберіть один одного на обох ПК. Звірте цей код особисто або телефоном.",
+            var picker=new DockPanel {Margin=new Thickness(0,8,0,4)};
+            layout.Children.Add(picker);
+            var peerLabel=new TextBlock {Text="Інший ПК",FontWeight=FontWeights.Medium,
+                VerticalAlignment=VerticalAlignment.Center};
+            layout.Children.Add(list);
+            layout.Children.Add(new TextBlock {Text="Виберіть один одного на обох ПК. Звірте цей код особисто або телефоном.",
                 Foreground=Muted,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,8,0,4)});
+            var details=ReportBox();
+            layout.Children.Add(details);
+            var confirmed=new CheckBox {Content="Звірено код на обох ПК",Margin=new Thickness(4,0,12,0),
+                VerticalAlignment=VerticalAlignment.Center};
+            confirmation.Children.Add(confirmed);
             Func<Dictionary<string,object>> selected=delegate {
-                var row=list.SelectedItem as ComboBoxItem;
-                return row==null? null : (Dictionary<string,object>)row.Tag;
+                var item=list.SelectedItem as ComboBoxItem;
+                return item==null ? null : (Dictionary<string,object>)item.Tag;
             };
+            var copyPeer=IconActionButton("Скопіювати відбиток",MaterialIcons.Copy,delegate {
+                Clipboard.SetText(Detail(selected(),"fingerprint"));
+            });
+            copyPeer.HorizontalAlignment=HorizontalAlignment.Left;
+            layout.Children.Add(copyPeer);
             Button approve=null;
             Action selection=delegate {
                 var row=selected();
                 string code=Detail(row,"code");
                 details.Text=row==null?"":Detail(row,"id")+"   "+Detail(row,"fingerprint")+(code.Length>0?Environment.NewLine+"Код звірки: "+code:"");
+                details.Visibility=row==null?Visibility.Collapsed:Visibility.Visible;
+                copyPeer.IsEnabled=!String.IsNullOrWhiteSpace(Detail(row,"fingerprint"));
                 bool eligible=String.Equals(Detail(row,"can_approve"),"True",StringComparison.OrdinalIgnoreCase);
                 confirmed.IsEnabled=eligible;
-                if(approve!=null) approve.IsEnabled=eligible && confirmed.IsChecked==true;
+                approve.IsEnabled=eligible && confirmed.IsChecked==true;
             };
             Action refresh=delegate {
-                snapshot=Call("peers"); list.Items.Clear();
-                local.Text="Цей ПК   ·   "+Detail(snapshot,"self_id");
-                ownFingerprint.Text=Detail(snapshot,"self_fingerprint");
+                snapshot=null;
+                list.Items.Clear();
+                confirmed.IsChecked=false;
+                selection();
+                ownFingerprint.Visibility=Visibility.Collapsed;
+                copyIdentity.IsEnabled=false;
+                local.Text="Цей ПК";
+                snapshot=Call("peers");
+                string id=Detail(snapshot,"self_id");
+                string fingerprint=Detail(snapshot,"self_fingerprint");
+                if(!String.IsNullOrWhiteSpace(id)) local.Text+="   ·   "+id;
+                ownFingerprint.Text=fingerprint;
+                if(!String.IsNullOrWhiteSpace(fingerprint)) ownFingerprint.Visibility=Visibility.Visible;
+                copyIdentity.IsEnabled=!String.IsNullOrWhiteSpace(id) && !String.IsNullOrWhiteSpace(fingerprint);
                 foreach(var row in DetailRows(snapshot,"candidates")) {
                     list.Items.Add(new ComboBoxItem {Content=Detail(row,"name")+"   "+Detail(row,"id"),Tag=row});
                 }
                 if(list.Items.Count>0) list.SelectedIndex=0;
-                selection();
             };
             list.SelectionChanged+=delegate {confirmed.IsChecked=false;selection();};
             confirmed.Click+=delegate {selection();};
-            actions.Children.Add(IconActionButton("Оновити список",MaterialIcons.Refresh,refresh));
-            actions.Children.Add(IconActionButton("Скопіювати відбиток",MaterialIcons.Copy,delegate {
-                var value=Detail(selected() ?? snapshot,selected()==null?"self_fingerprint":"fingerprint");
-                if(value.Length>0) Clipboard.SetText(value);
-            }));
+            var reload=IconActionButton("Оновити список",MaterialIcons.Refresh,refresh);
+            DockPanel.SetDock(reload,Dock.Right);
+            picker.Children.Add(reload);
+            picker.Children.Add(peerLabel);
             approve=IconActionButton("Підтвердити ПК",MaterialIcons.Check,delegate {
                 var row=selected(); if(row==null || confirmed.IsChecked!=true) return;
                 Call("approve",Detail(row,"id"),Detail(row,"name"),Detail(row,"fingerprint"),Detail(snapshot,"self_id"),Detail(snapshot,"self_fingerprint"));
@@ -352,14 +376,22 @@ namespace OfficeChat {
             approve.Background=Accent;
             approve.BorderBrush=Accent;
             approve.Foreground=OnAccent;
-            actions.Children.Add(approve);
+            confirmation.Children.Add(approve);
+            if(!SystemParameters.HighContrast) {
+                var disabledInk=Tone("#596562",SystemColors.GrayTextBrush);
+                foreach(var action in new[] {copyIdentity,copyPeer,approve}) {
+                    var normalInk=action.Foreground;
+                    action.IsEnabledChanged+=delegate {action.Foreground=action.IsEnabled ? normalInk : disabledInk;};
+                    if(!action.IsEnabled) action.Foreground=disabledInk;
+                }
+            }
             layout.IsVisibleChanged+=delegate {
                 if(layout.IsVisible) {
                     try {refresh();}
-                    catch(Exception ex) {details.Text=ex.Message;}
+                    catch(Exception ex) {details.Visibility=Visibility.Visible;details.Text=ex.Message;}
                 }
             };
-            return scroll;
+            return panel;
         }
     }
 }

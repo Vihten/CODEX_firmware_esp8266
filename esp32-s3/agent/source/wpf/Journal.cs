@@ -168,8 +168,14 @@ namespace OfficeChat {
 
         FrameworkElement JournalItemName(JournalItem item) {
             var panel=new DockPanel {Margin=new Thickness(4,3,4,3)};
-            // Offer a line break before each suffix without changing the name used by file actions.
-            string displayName=item.Directory ? item.Name : item.Name.Replace(".","\u200B.");
+            // Offer a line break before the extension (including compound tar extensions) without changing the name used by file actions.
+            string displayName=item.Name;
+            if(!item.Directory) {
+                int suffix=displayName.LastIndexOf('.');
+                int archive=displayName.LastIndexOf(".tar.",StringComparison.OrdinalIgnoreCase);
+                if(archive>=0 && archive+4==suffix) suffix=archive;
+                if(suffix>0) displayName=displayName.Insert(suffix,"\u200B");
+            }
             var name=JournalId(new TextBlock {Text=displayName,TextWrapping=TextWrapping.Wrap,
                 FontWeight=FontWeights.Medium},"AttachmentName");
             AutomationProperties.SetName(name,item.Name);

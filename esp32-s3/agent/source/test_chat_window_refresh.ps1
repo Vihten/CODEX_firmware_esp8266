@@ -31,10 +31,22 @@ try {
     $build = (Measure-Command { New-ChatWindow }).TotalMilliseconds
     $script:invalidations = 0
     $grid.Add_Invalidated({ $script:invalidations++ })
-    $first = (Measure-Command { Open-ChatWindow; [Windows.Forms.Application]::DoEvents() }).TotalMilliseconds
+    $script:gridPaints = 0
+    $grid.Add_Paint({ $script:gridPaints++ })
+    $first = (Measure-Command {
+        Open-ChatWindow
+        Assert ($gridPaints -gt 0) 'Cold open returned before the recipient grid painted'
+        [Windows.Forms.Application]::DoEvents()
+    }).TotalMilliseconds
     $firstInvalidations = $invalidations
     $script:invalidations = 0
-    $reopen = Measure-Median { $form.Hide(); Open-ChatWindow; [Windows.Forms.Application]::DoEvents() } 11
+    $reopen = Measure-Median {
+        $form.Hide()
+        $script:gridPaints = 0
+        Open-ChatWindow
+        Assert ($gridPaints -gt 0) 'Warm reopen returned before the recipient grid painted'
+        [Windows.Forms.Application]::DoEvents()
+    } 11
     $reopenInvalidations = $invalidations
     $script:invalidations = 0
     $poll = Measure-Median { Update-Seats; Update-DeliveryView; [Windows.Forms.Application]::DoEvents() } 31

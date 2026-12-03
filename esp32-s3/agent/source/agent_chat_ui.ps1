@@ -593,21 +593,29 @@ public class OfficeChatWindow : Form {
 // A resize can reveal previously uncovered desktop pixels behind native child HWNDs.
 public sealed class OfficeChatComposerWindow : OfficeChatWindow {
     private bool paintQueued;
+    protected override CreateParams CreateParams {
+        get {
+            var cp = base.CreateParams;
+            cp.ExStyle |= 0x02000000; // WS_EX_COMPOSITED: paint native child windows into one frame.
+            return cp;
+        }
+    }
 
     protected override void OnClientSizeChanged(EventArgs e) {
         base.OnClientSizeChanged(e);
         QueueLayoutPaint();
     }
 
-    protected override void OnVisibleChanged(EventArgs e) {
-        base.OnVisibleChanged(e);
-        QueueLayoutPaint();
+    public void PaintFirstFrame() {
+        paintQueued = false;
+        Refresh();
     }
 
     public void QueueLayoutPaint() {
         if (!Visible || !IsHandleCreated || IsDisposed || Disposing || paintQueued) return;
         paintQueued = true;
         BeginInvoke((MethodInvoker)delegate {
+            if (!paintQueued) return;
             paintQueued = false;
             if (Visible && !IsDisposed && !Disposing) Invalidate(true);
         });
@@ -1547,6 +1555,7 @@ function Set-ComposerMode([bool]$expanded) {
 }
 
 function Open-ChatWindow {
+    $showing = -not $form.Visible -or $form.WindowState -eq 'Minimized'
     Update-Seats
     if (-not $form.Visible) {
         # Keep a dragged window where the user left it. Recover if its monitor disappeared.
@@ -1564,10 +1573,13 @@ function Open-ChatWindow {
             $script:chatPositioned = $true
         }
     }
-    $form.Show()
     if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
     Update-ComposerSize
+    $form.Show()
+    # First handle creation can change the DPI and native frame metrics.
+    if ($showing) { Update-ComposerSize }
     $form.Activate()
+    if ($showing) { $form.PaintFirstFrame() }
 }
 
 function New-ChatWindow {
@@ -2822,12 +2834,18 @@ if ($MyInvocation.InvocationName -ne '.') {
             if ($e.Button -eq 'Left') { Open-ChatWindow }
         })
         $tray.Visible = $true
+        $openTimer = $null
+        if ($ChatOpenEvent) {
+            $openTimer = New-Object Windows.Forms.Timer
+            $openTimer.Interval = 75
+            $openTimer.Add_Tick({ if ($ChatOpenEvent.WaitOne(0)) { Open-ChatWindow } })
+            $openTimer.Start()
+        }
         $timer = New-Object Windows.Forms.Timer
         $timer.Interval = 1500
         $timer.Add_Tick({ Update-TrayCheckFeedback $menu.Items['UpdateCheck'] $tray })
         $timer.Add_Tick({
             if ($ChatStopEvent -and $ChatStopEvent.WaitOne(0)) { [Windows.Forms.Application]::ExitThread(); return }
-            if ($ChatOpenEvent -and $ChatOpenEvent.WaitOne(0)) { Open-ChatWindow }
             if ($form.Visible) { Update-Seats; Update-DeliveryView }
             Receive-Incoming
         })
@@ -2836,7 +2854,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         [Windows.Forms.Application]::Run()
     } finally {
         try {
-            foreach ($item in $timer,$tray,$menu,$popup,$trustWindow,$historyWindow,$form,$chatIcon) { if ($item) { $item.Dispose() } }
+            foreach ($item in $openTimer,$timer,$tray,$menu,$popup,$trustWindow,$historyWindow,$form,$chatIcon) { if ($item) { $item.Dispose() } }
             foreach ($font in $script:chatFonts.Values) { $font.Dispose() }
             $script:chatFonts.Clear()
         } finally {

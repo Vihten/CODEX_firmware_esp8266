@@ -1,5 +1,7 @@
-"""Exercise the installed WPF controls against a previous, unpacked Windows agent on loopback."""
+"""Exercise staged WPF controls against an unpacked Windows agent on loopback."""
 import argparse
+import ctypes
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from contextlib import ExitStack
@@ -10,8 +12,28 @@ import socket
 import subprocess
 import tempfile
 import time
+import uuid
 
 from test_peer_chat_processes import HERE, put, queue, read, states, until
+
+
+def hold_partial_transfer(receiver, root, children):
+    """Give WPF time to paint genuine FILE2 progress on a fast loopback link."""
+    def has_progress():
+        return any(0 < t["file_bytes"] < t["file_total"]
+                   for t in read(root/"incoming-progress.json").get("transfers", []))
+
+    until("partial FILE2 receive", has_progress, children, seconds=55)
+    # The Popen handle belongs to this test's disposable receiver only.
+    handle=ctypes.c_void_p(int(receiver._handle))
+    nt=ctypes.WinDLL("ntdll")
+    if nt.NtSuspendProcess(handle) != 0:
+        raise RuntimeError("Cannot pause fixture receiver")
+    try:
+        time.sleep(7)
+    finally:
+        if nt.NtResumeProcess(handle) != 0:
+            raise RuntimeError("Cannot resume fixture receiver")
 
 
 def fixture_snapshot(root):
@@ -32,7 +54,7 @@ def fixture_snapshot(root):
     return result
 
 
-def verify(current, previous, modern=False):
+def verify(current, previous, modern=False, screenshot=None, progress_screenshot=None, narrow_screenshot=None):
     if not modern and int((previous / "agent-version.txt").read_text()) >= int((current / "agent-version.txt").read_text()):
         raise ValueError("Expected an older peer package")
     env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
@@ -66,7 +88,7 @@ def verify(current, previous, modern=False):
             # The parent holds its normal stop event until the disposable fixture closes.
             script = """$stop=[Threading.ManualResetEvent]::new($false)
 $ErrorActionPreference='Stop'
-& $env:LF_TEST_UI -MailboxRoot $env:LF_TEST_ROOT -ChatStopEvent $stop -ShowComposer"""
+& $env:LF_TEST_UI -MailboxRoot $env:LF_TEST_ROOT -ChatStopEvent $stop"""
             wrapper = subprocess.Popen(ps+["-Command",script], **options)
             def ui_pid():
                 result=subprocess.check_output(ps+["-Command",
@@ -75,27 +97,46 @@ $ErrorActionPreference='Stop'
                     **options,text=True).strip()
                 return int(result) if result else None
             ui=until("WPF child process",ui_pid,[*workers,wrapper],seconds=45)
-            def act(action,text,attachment=None):
+            def act(action,text,attachment=None,extra=()):
                 result=subprocess.run(ps+["-File",str(HERE/"test_wpf_legacy_actions.ps1"),"-UiPid",str(ui),
-                    "-PeerId",ids[1],"-Action",action,"-Text",text]+(["-FilePath",str(attachment)] if attachment else []),
+                    "-PeerId",ids[1],"-Action",action,"-Text",text]+(["-FilePath",str(attachment)] if attachment else [])+list(extra),
                     stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60,**options)
                 if result.returncode:
                     raise AssertionError(result.stdout.decode("utf-8","replace"))
+                if result.stdout:
+                    print(result.stdout.decode("utf-8","replace").strip())
             def delivered(text):
                 for f in (b/"inbox").glob("*.json"):
                     message=read(f)
                     if message.get("text")==text and message.get("sender_id")==ids[0]:
-                        return states(a,f.stem).get(ids[1])=="delivered"
+                        if states(a,f.stem).get(ids[1])=="delivered":
+                            return f.stem
                 return False
             text="Перевірка вкладення WPF"
             sample=base/"Office chat sample.bin"
             digest=hashlib.sha256()
             with sample.open("wb") as out:
-                for _ in range(103 if modern else 1):
+                # Let the native window's normal polling timer observe partial loopback transfer.
+                for _ in range(768 if progress_screenshot else 103 if modern else 1):
                     chunk=os.urandom(1024*1024 if modern else 96*1024)
                     out.write(chunk)
                     digest.update(chunk)
-            act("Send",text,sample)
+            greeting="Надішліть, будь ласка, файл."
+            send_args=["-NotificationText",greeting]
+            if progress_screenshot:
+                group_uuid=str(uuid.uuid4())
+                group_uuid=group_uuid[:14]+"8a11"+group_uuid[18:]
+                put(b/"outbox"/(group_uuid+".json"),dict(id=group_uuid,recipient_ids=[ids[0]],text="Зустріч о третій."))
+                until("group notification shown",lambda: (a/"seen"/(group_uuid+".json")).exists(),workers)
+                send_args.extend(["-CaptureTransfer","-Screenshot",str(progress_screenshot)])
+            queue(b,[ids[0]],greeting)
+            if progress_screenshot:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pause=pool.submit(hold_partial_transfer,workers[1],b,workers)
+                    act("Send",text,sample,extra=send_args)
+                    pause.result()
+            else:
+                act("Send",text,sample,extra=send_args)
             until("peer accepted composed message",lambda: delivered(text),workers,seconds=120 if modern else 30)
             saved=b/"Downloads"
             if modern: saved=saved/"Офісний чат"
@@ -104,7 +145,8 @@ $ErrorActionPreference='Stop'
             with files[0].open("rb") as received:
                 assert hashlib.file_digest(received,"sha256").digest()==digest.digest()
             assert sample.exists(), "Sending removed the original"
-            incoming=queue(b,[ids[0]],"Відповідь зі старого агента")
+            reverse_text="Файл отримано, дякую!"
+            incoming=queue(b,[ids[0]],reverse_text)
             def reverse_delivered():
                 journal = read(b / "deliveries" / (incoming + ".json"))
                 target = next((t for t in journal.get("targets", []) if t.get("id") == ids[0]), {})
@@ -116,11 +158,29 @@ $ErrorActionPreference='Stop'
                 return status["state"] == "delivered"
 
             until("new worker accepted old message", reverse_delivered, workers)
+            args=["-OutgoingText",text]
+            if screenshot:
+                args.extend(["-Screenshot",str(screenshot)])
+            narrow_text="Дякую за підтвердження."
+            if narrow_screenshot:
+                args.extend(["-NarrowScreenshot",str(narrow_screenshot),"-NarrowText",narrow_text])
+            act("Review",reverse_text,extra=args)
+            if narrow_screenshot:
+                until("peer accepted send at 520px",lambda: delivered(narrow_text),workers)
+            question="Є ще одне запитання."
+            incoming=queue(b,[ids[0]],question)
+            until("new worker accepted notification message",reverse_delivered,workers)
             response="Відповідь зі сповіщення WPF"
-            act("Reply",response)
+            act("Reply",response,extra=["-NotificationText",question])
             until("old peer received WPF inline reply",lambda: delivered(response),workers)
-            print("PASS WPF attachment picker, byte-identical file, reverse message, toast reply and authenticated receipts.",
-                  "FILE2 (103 MiB)" if modern else "Legacy peer")
+            broadcast_prompt="Повідомте, будь ласка, всім."
+            queue(b,[ids[0]],broadcast_prompt)
+            broadcast="Повідомлення для всіх."
+            act("Broadcast",broadcast,extra=["-NotificationText",broadcast_prompt])
+            group_id=until("peer received WPF broadcast",lambda: delivered(broadcast),workers)
+            assert group_id.split("-")[2]=="8a11", "Broadcast lost its conversation discriminator"
+            print("PASS WPF toast entry, attachment picker, byte-identical file, live bubbles, inline reply, broadcast and authenticated receipts.",
+                  f"FILE2 ({sample.stat().st_size // (1024*1024)} MiB)" if modern else "Legacy peer")
         except Exception:
             print("Reverse UUID:", incoming, "transitions:", json.dumps(transitions))
             for root in roots:
@@ -151,5 +211,10 @@ if __name__=="__main__":
     parser.add_argument("current",type=Path)
     parser.add_argument("previous",type=Path)
     parser.add_argument("--modern",action="store_true",help="Exercise a modern receiver and a file over 100 MiB")
+    parser.add_argument("--screenshot",type=Path,help="Save the live WPF window after both messages appear")
+    parser.add_argument("--progress-screenshot",type=Path,help="Save live FILE2 progress and unread group badge (requires --modern)")
+    parser.add_argument("--narrow-screenshot",type=Path,help="Verify send at 520px and save the narrow window")
     args=parser.parse_args()
-    verify(args.current.resolve(),args.previous.resolve(),args.modern)
+    if args.progress_screenshot and not args.modern:
+        parser.error("--progress-screenshot requires --modern")
+    verify(args.current.resolve(),args.previous.resolve(),args.modern,args.screenshot,args.progress_screenshot,args.narrow_screenshot)

@@ -983,6 +983,8 @@ function New-ChatDelivery($Context,$Message,$Legacy) {
     $record = [pscustomobject]@{id=$Message.id;digest=(Get-ChatDraftDigest $Message);queued=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         targets=$targets;text=$Message.text;attachment_name=$Message.attachment.name}
     if ($Message.sources) {
+        # Sender-local references survive outbox retirement. Network sends use the transfer manifest.
+        $record | Add-Member NoteProperty local_sources @($Message.sources)
         $record | Add-Member NoteProperty items @(foreach ($s in $Message.sources) {
             @{name=$s.Name;kind=$(if ($s.Kind -eq 'folder') {'directory'} else {'file'})}
         })
@@ -1218,8 +1220,16 @@ function Test-ChatRetryState($Target) {
 function Request-ChatRecipientRetry($Root,[string]$Id,[string]$RecipientId) {
     if ($Id -cnotmatch $chatUuid -or $RecipientId -cnotmatch '\A([0-9A-F]{8}|board)\z') { throw 'Invalid retry identity' }
     $record = Read-ChatObject (Join-Path $Root "deliveries/$Id.json") 2MB
-    $target = $record.targets | Where-Object id -ceq $RecipientId
-    if ($record.id -cne $Id -or -not (Test-ChatRetryState $target)) { throw 'Доставка вже обробляється або завершена.' }
+    $targets = @($record.targets | Where-Object id -ceq $RecipientId)
+    if ($record.id -cne $Id -or !$record.digest -or $targets.Count -ne 1 -or !(Test-ChatRetryState $targets[0])) {
+        throw 'Доставка вже обробляється або завершена.'
+    }
+    $target = $targets[0]
+    $source = Join-Path $Root "outbox/$Id.json"
+    if (![IO.File]::Exists($source)) { $source = Join-Path $Root "failed/$Id.json" }
+    $message = Read-ChatObject $source 2MB
+    if ($message.id -cne $Id -or $record.digest -cne (Get-ChatDraftDigest $message) -or
+        ($record.targets.id -join ',') -cne ($message.recipient_ids -join ',')) { throw 'Пошкоджено запис доставки.' }
     $request = Join-Path $Root "attempts/$Id.$RecipientId.$([long]$target.generation).retry"
     Assert-AgentPlainPath $request
     try { [IO.File]::Open($request,'CreateNew','Write','Read').Dispose() }

@@ -124,6 +124,11 @@ try {Start-ChatTrayRole $env:OFFICECHAT_FIXTURE_INSTALL $env:OFFICECHAT_FIXTURE_
         $clicked=Await-Value 'real tray Exit menu item' {
             [OfficeChatFixtureMenu]::Open($first.Id)
             Start-Sleep -Milliseconds 150
+            $more=Find-Control $first.Id ([Windows.Automation.AutomationElement]::NameProperty) 'Додатково'
+            if(!$more){return}
+            $moreRect=$more.Current.BoundingRectangle
+            if(![OfficeChatFixtureMenu]::Click($first.Id,[int]($moreRect.X+$moreRect.Width/2),[int]($moreRect.Y+$moreRect.Height/2))){return}
+            Start-Sleep -Milliseconds 150
             $item=Find-Control $first.Id ([Windows.Automation.AutomationElement]::NameProperty) 'Вийти'
             if ($item) {
                 $rect=$item.Current.BoundingRectangle

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -20,7 +20,8 @@ namespace OfficeChat {
     partial class ChatApp {
         sealed class ComposerSeat {
             public ToggleButton Button;
-            public TextBlock Caption;
+            public TextBlock Title, Caption, Unread, Initial;
+            public Border Color, Presence;
             public string Name, Id = "", Pin = "", Status = "";
             public bool Eligible;
         }
@@ -46,10 +47,14 @@ namespace OfficeChat {
         Window composerWindow;
         StackPanel composerEditor, composerReceipts;
         TextBox composerText;
-        TextBlock composerStatus, composerCount, composerHint, composerHeading;
-        Button composerWrite, composerResults;
-        bool composerExpanded;
-        Button composerSend, composerClear, composerAttach, composerFolder, composerAll, composerPeersOnly;
+        TextBlock composerStatus, composerCount, composerHint, composerHeading, composerBindingHint, composerGroupTitle;
+        StackPanel composerRoster;
+        ToggleButton composerAll;
+        CheckBox composerBoard;
+        Button composerSend, composerClear, composerAttach, composerFolder, composerResume;
+        string activeConversation="";
+        public string ConversationId { get {return activeConversation;} private set {activeConversation=value ?? "";} }
+        string draftConversation="", requestedConversation;
         Button composerReload;
         DispatcherTimer composerDebounce;
         readonly List<ComposerSeat> composerSeats = new List<ComposerSeat>();
@@ -57,7 +62,7 @@ namespace OfficeChat {
         readonly Dictionary<string,ComposerReceipt> composerRows = new Dictionary<string,ComposerReceipt>();
         readonly HashSet<string> composerDelivered = new HashSet<string>();
         string composerOrigin, composerDelivery;
-        bool composerLoaded, composerBusy, composerPolling, composerRosterReady, composerApplying, composerSyncingSeats;
+        bool composerLoaded, composerBusy, composerPolling, composerRosterReady, composerApplying;
         bool composerDirty, composerSaving, composerProbing, composerExit, composerCommitPending;
         int composerVersion, composerEpoch;
         Task composerTail = Task.FromResult(0);
@@ -94,7 +99,7 @@ namespace OfficeChat {
             frame.SetValue(Border.BorderBrushProperty,new TemplateBindingExtension(Control.BorderBrushProperty));
             frame.SetValue(Border.BorderThicknessProperty,new TemplateBindingExtension(Control.BorderThicknessProperty));
             var face=new FrameworkElementFactory(typeof(ContentPresenter));
-            face.SetValue(FrameworkElement.HorizontalAlignmentProperty,HorizontalAlignment.Center);
+            face.SetValue(FrameworkElement.HorizontalAlignmentProperty,desk ? HorizontalAlignment.Stretch : HorizontalAlignment.Center);
             face.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);
             frame.AppendChild(face);
             template.VisualTree=frame;
@@ -152,99 +157,88 @@ namespace OfficeChat {
             return button;
         }
 
-        void ExpandComposer(bool focus) {
-            composerExpanded=true;
-            UpdateComposerControls();
-            if (focus) composerText.Focus();
+        ToggleButton ComposerRosterButton(string id) {
+            var button=new ToggleButton {Margin=new Thickness(0,2,0,2), Background=Surface, Foreground=Ink,
+                BorderBrush=Canvas, BorderThickness=new Thickness(1), MinHeight=40,
+                Template=ComposerTemplate(typeof(ToggleButton),8,true,false)};
+            ComposerId(button,id=="all" ? "SeatAll" : "Seat"+id);
+            RoutedEventHandler choose=delegate {
+                if (!composerSyncingSelection) SelectConversation(button.IsChecked==true ? id : "");
+            };
+            button.Checked+=choose;
+            button.Unchecked+=choose;
+            return button;
         }
 
-        void AddComposerSeat(Grid grid, string name, int column, int row, int columns, int rows) {
-            bool board=name=="Табло";
-            var button=new ToggleButton {Margin=new Thickness(4),Background=Surface,
-                BorderBrush=Tone("#879491",SystemColors.WindowTextBrush),BorderThickness=new Thickness(1),
-                Template=ComposerTemplate(typeof(ToggleButton),board ? 20 : 10,true,false),IsEnabled=false};
-            if (board) { button.Width=118; button.Height=36; }
-            var label=ComposerLabel(name,Ink);
-            label.FontSize=14;
-            label.FontWeight=FontWeights.Medium;
-            var mark=new System.Windows.Shapes.Path {Data=Geometry.Parse("M1,6 L5,10 L13,1"),Stroke=Accent,
-                StrokeThickness=2,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,7,0)};
-            mark.SetBinding(UIElement.VisibilityProperty,new System.Windows.Data.Binding("IsChecked") {
-                Source=button,Converter=new BooleanToVisibilityConverter()});
-            var nameLine=new StackPanel {Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center};
-            nameLine.Children.Add(mark);
-            nameLine.Children.Add(label);
-            var detail=ComposerLabel("Поза мережею",Muted);
-            detail.FontSize=13;
-            detail.Margin=new Thickness(0,2,0,0);
-            detail.TextAlignment=TextAlignment.Center;
-            var stack=new StackPanel();
-            stack.Children.Add(nameLine);
-            if (!board) stack.Children.Add(detail);
-            button.Content = stack;
-            var seat = new ComposerSeat {Name=name, Button=button, Caption=detail};
+        ComposerSeat AddComposerSeat(string id) {
+            var seat=new ComposerSeat {Id=id,Button=ComposerRosterButton(id),Title=ComposerLabel("",Ink),
+                Caption=ComposerLabel("",Muted),Unread=ComposerLabel("",Accent)};
+            var row=new DockPanel {Margin=new Thickness(8,5,8,5)};
+            seat.Initial=ComposerLabel("",SystemParameters.HighContrast ? SystemColors.HighlightTextBrush : Brushes.White);
+            seat.Initial.FontWeight=FontWeights.SemiBold;
+            seat.Initial.HorizontalAlignment=HorizontalAlignment.Center;
+            seat.Color=new Border {Width=26, Height=26, CornerRadius=new CornerRadius(13),Child=seat.Initial,
+                Margin=new Thickness(0,0,8,0), VerticalAlignment=VerticalAlignment.Center};
+            row.Children.Add(seat.Color);
+            DockPanel.SetDock(seat.Unread,Dock.Right);
+            row.Children.Add(seat.Unread);
+            var labels=new StackPanel();
+            seat.Title.FontWeight=FontWeights.SemiBold;
+            seat.Caption.FontSize=12;
+            labels.Children.Add(seat.Title);
+            var statusLine=new DockPanel();
+            seat.Presence=new Border {Width=7,Height=7,CornerRadius=new CornerRadius(4),
+                BorderThickness=new Thickness(1),Margin=new Thickness(0,0,5,0),VerticalAlignment=VerticalAlignment.Center};
+            statusLine.Children.Add(seat.Presence);
+            statusLine.Children.Add(seat.Caption);
+            labels.Children.Add(statusLine);
+            row.Children.Add(labels);
+            seat.Button.Content=row;
+            composerRoster.Children.Add(seat.Button);
             composerSeats.Add(seat);
-            Grid.SetColumn(button,column);
-            Grid.SetRow(button,row);
-            Grid.SetColumnSpan(button,columns);
-            Grid.SetRowSpan(button,rows);
-            grid.Children.Add(button);
-            RoutedEventHandler selectionChanged = delegate {
-                if (composerSyncingSeats) return;
-                if (!CanSelectSeat(seat)) { UpdateComposerControls(); return; }
-                if (button.IsChecked == true) composerSelection[seat.Id] = seat.Pin;
-                else composerSelection.Remove(seat.Id);
-                ComposerEdited();
-                if (button.IsChecked == true && !composerExpanded) ExpandComposer(true);
-            };
-            button.Checked += selectionChanged;
-            button.Unchecked += selectionChanged;
+            return seat;
         }
 
         void BuildComposer() {
-            composerWindow=MakeWindow("Офісний чат",784,306);
-            composerWindow.ResizeMode=ResizeMode.CanMinimize;
-            composerWindow.SizeToContent=SizeToContent.Height;
-            composerWindow.MaxHeight=SystemParameters.WorkArea.Height;
-            // WPF's native frame has a narrower client inset than the old fixed WinForms frame.
-            var page=new StackPanel {Margin=new Thickness(17,9,17,16)};
-            var scroll=new ScrollViewer {Content=page,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
-                HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
-            composerWindow.Content=scroll;
-            var header=new DockPanel {Height=40,Margin=new Thickness(6,0,0,0)};
-            page.Children.Add(header);
-            var links=new StackPanel {Orientation=Orientation.Horizontal};
-            DockPanel.SetDock(links,Dock.Right);
-            header.Children.Add(links);
-            var journalLink=ComposerLink("Журнал повідомлень",delegate { ShowJournal(); });
-            journalLink.Margin=new Thickness(8,0,32,0);
-            links.Children.Add(journalLink);
-            composerResults=ComposerLink("Результати надсилання",delegate {
-                ExpandComposer(false); composerReceipts.BringIntoView();
-            });
-            links.Children.Add(composerResults);
-            links.Children.Add(ComposerLink("Комп’ютери мережі",ShowPeers));
-            composerHeading=ComposerLabel("Оберіть отримувачів",Ink);
-            composerHeading.FontSize=17;
+            composerWindow=MakeWindow("Офісний чат",900,610);
+            composerWindow.MinWidth=Math.Min(520,SystemParameters.WorkArea.Width);
+            composerWindow.MinHeight=Math.Min(380,SystemParameters.WorkArea.Height);
+            var root=new Grid {Margin=new Thickness(8)};
+            composerWindow.Content=root;
+            root.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1,GridUnitType.Star),MinWidth=152,MaxWidth=228});
+            root.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(3,GridUnitType.Star)});
+            var rail=new DockPanel {Background=Surface,Margin=new Thickness(0,0,6,0)};
+            root.Children.Add(rail);
+            var rosterHeader=ComposerLabel("Розмови",Ink);
+            rosterHeader.Margin=new Thickness(10,8,8,4);
+            rosterHeader.FontWeight=FontWeights.SemiBold;
+            DockPanel.SetDock(rosterHeader,Dock.Top);
+            rail.Children.Add(rosterHeader);
+            composerRoster=new StackPanel {Margin=new Thickness(4)};
+            rail.Children.Add(new ScrollViewer {Content=composerRoster,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled});
+            composerAll=ComposerRosterButton("all");
+            composerGroupTitle=ComposerLabel("Усі",Ink);
+            composerGroupTitle.Margin=new Thickness(12,0,8,0);
+            composerAll.Content=composerGroupTitle;
+            composerRoster.Children.Add(composerAll);
+            var right=new DockPanel();
+            Grid.SetColumn(right,1);
+            root.Children.Add(right);
+            composerHeading=ComposerLabel("",Ink);
+            composerHeading.FontSize=18;
             composerHeading.FontWeight=FontWeights.SemiBold;
-            header.Children.Add(composerHeading);
-
-            var seats=new Grid();
-            for (int i=0;i<7;i++)
-                seats.ColumnDefinitions.Add(new ColumnDefinition {Width=i==2 || i==5
-                    ? new GridLength(20) : new GridLength(1,GridUnitType.Star)});
-            seats.RowDefinitions.Add(new RowDefinition());
-            seats.RowDefinitions.Add(new RowDefinition());
-            AddComposerSeat(seats,"Табло",0,0,2,1);
-            AddComposerSeat(seats,"Влад",0,1,1,1);
-            AddComposerSeat(seats,"Олексій",1,1,1,1);
-            AddComposerSeat(seats,"Нестор",3,0,1,1);
-            AddComposerSeat(seats,"Дімасік",4,0,1,1);
-            AddComposerSeat(seats,"Саша",3,1,1,1);
-            AddComposerSeat(seats,"Микола",4,1,1,1);
-            AddComposerSeat(seats,"Олег",6,0,1,2);
-            page.Children.Add(new Border {Child=seats,Padding=new Thickness(8),Height=156,Background=Surface});
-            composerEditor=new StackPanel {Background=Surface,Margin=new Thickness(3,3,3,2)};
+            composerHeading.Margin=new Thickness(10,6,8,8);
+            DockPanel.SetDock(composerHeading,Dock.Top);
+            right.Children.Add(composerHeading);
+            var page=new StackPanel {Background=Surface};
+            var bottom=new ScrollViewer {Content=page,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
+            composerWindow.SizeChanged+=delegate {bottom.MaxHeight=Math.Max(130,composerWindow.ActualHeight*0.48);};
+            DockPanel.SetDock(bottom,Dock.Bottom);
+            right.Children.Add(bottom);
+            right.Children.Add(BuildConversationPane());
+            composerEditor=new StackPanel {Background=Surface,Margin=new Thickness(3)};
             page.Children.Add(composerEditor);
             var field=new DockPanel {Margin=new Thickness(12,6,8,0)};
             composerEditor.Children.Add(field);
@@ -274,7 +268,7 @@ namespace OfficeChat {
             composerWindow.AllowDrop=true;
             DragEventHandler drag=delegate(object sender,DragEventArgs e) {
                 if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
-                e.Effects=composerLoaded && !composerBusy && !composerSelection.ContainsKey("board")
+                e.Effects=CanEditConversation() && !composerSelection.ContainsKey("board")
                     ? e.AllowedEffects & DragDropEffects.Copy : DragDropEffects.None;
                 e.Handled=true;
             };
@@ -289,7 +283,8 @@ namespace OfficeChat {
                 }
             };
             composerFiles=new StackPanel {Background=Tone("#E4F1EE",SystemColors.ControlBrush)};
-            composerEditor.Children.Add(composerFiles);
+            composerEditor.Children.Add(new ScrollViewer {Content=composerFiles,MaxHeight=110,
+                HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
 
             var line=new Border {Height=1,Background=Tone("#879491",SystemColors.WindowTextBrush),
                 Margin=new Thickness(12,0,8,4)};
@@ -330,34 +325,31 @@ namespace OfficeChat {
             glyphs.Children.Add(emojiButton);
             var footer=new DockPanel {MinHeight=52,Margin=new Thickness(3,3,3,0)};
             page.Children.Add(footer);
-            var groups=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
-            DockPanel.SetDock(groups,Dock.Left);
-            footer.Children.Add(groups);
-            composerPeersOnly=ActionButton("Усім",delegate { SelectComposerGroup(false); });
-            composerAll=ActionButton("Усім і на табло",delegate { SelectComposerGroup(true); });
-            foreach (var chip in new[] {composerPeersOnly,composerAll}) {
-                chip.Template=ComposerTemplate(typeof(Button),17.5,false,false);
-                chip.Padding=new Thickness(6,2,6,2);
-                chip.Width=chip==composerAll ? 134 : 76;
-                chip.Height=35;
-                chip.Margin=new Thickness(2,0,6,0);
-                groups.Children.Add(chip);
-            }
+            composerBoard=new CheckBox {Content="На табло",Foreground=Ink,VerticalAlignment=VerticalAlignment.Center,
+                Margin=new Thickness(6,0,8,0)};
+            ComposerId(composerBoard,"IncludeBoard");
+            RoutedEventHandler changeBoard=delegate {
+                if (composerSyncingSelection) return;
+                if (composerBoard.IsChecked==true) composerSelection["board"]="";
+                else composerSelection.Remove("board");
+                ComposerEdited();
+            };
+            composerBoard.Checked+=changeBoard;
+            composerBoard.Unchecked+=changeBoard;
+            footer.Children.Add(composerBoard);
             composerSend=ActionButton("Надіслати",SendComposer);
             ComposerId(composerSend,"SendMessage");
             composerSend.ToolTip="Ctrl+Enter";
-            composerWrite=ActionButton("Написати",delegate {ExpandComposer(true);});
-            foreach (var primary in new[] {composerWrite,composerSend}) {
-                primary.Template=ComposerTemplate(typeof(Button),24,false,true);
-                primary.Width=132;
-                primary.Height=46;
-                primary.Background=Accent;
-                primary.Foreground=SystemParameters.HighContrast ? SystemColors.HighlightTextBrush : Brushes.White;
-                primary.BorderThickness=new Thickness(0);
-                DockPanel.SetDock(primary,Dock.Right);
-                footer.Children.Add(primary);
-            }
-            composerClear=ComposerGlyph("Очистити","M3,3 L13,13 M13,3 L3,13",ClearComposer);
+            composerSend.Template=ComposerTemplate(typeof(Button),20,false,true);
+            composerSend.Width=96;
+            composerSend.Height=36;
+            composerSend.Background=Accent;
+            composerSend.Foreground=SystemParameters.HighContrast ? SystemColors.HighlightTextBrush : Brushes.White;
+            composerSend.BorderThickness=new Thickness(0);
+            DockPanel.SetDock(composerSend,Dock.Right);
+            footer.Children.Add(composerSend);
+            composerClear=ComposerGlyph("Очистити чернетку","M3,3 L13,13 M13,3 L3,13",ClearComposer);
+            ComposerId(composerClear,"ClearDraft");
             composerClear.VerticalAlignment=VerticalAlignment.Center;
             DockPanel.SetDock(composerClear,Dock.Right);
             footer.Children.Add(composerClear);
@@ -367,12 +359,17 @@ namespace OfficeChat {
             footer.Children.Add(composerCount);
             composerStatus=ComposerLabel("",Muted);
             composerStatus.FontSize=12;
-            footer.Children.Add(composerStatus);
+            page.Children.Add(composerStatus);
+            composerBindingHint=ComposerLabel("",Muted);
+            composerBindingHint.Margin=new Thickness(8,0,4,4);
+            page.Children.Add(composerBindingHint);
+            composerResume=ComposerLink("Повернутися до чернетки",delegate {SelectConversation(draftConversation);});
+            page.Children.Add(composerResume);
             composerReload=ActionButton("Завантажити чернетку",delegate { LoadComposer(false); });
             composerReload.HorizontalAlignment=HorizontalAlignment.Left;
             page.Children.Add(composerReload);
             composerReceipts=new StackPanel {Margin=new Thickness(0,8,0,0)};
-            page.Children.Add(composerReceipts);
+            page.Children.Add(new ScrollViewer {Content=composerReceipts,MaxHeight=78,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
 
             composerDebounce=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(220)};
             composerDebounce.Tick += delegate { composerDebounce.Stop(); FlushComposerEdits(); };
@@ -386,6 +383,20 @@ namespace OfficeChat {
             UpdateComposerControls();
         }
 
+        public void OpenConversation(string id) {
+            if (id=="all" || IsPeerId(id)) requestedConversation=id;
+            OpenComposer();
+            ApplyRequestedConversation();
+        }
+
+        void ApplyRequestedConversation() {
+            if (composerLoaded && !composerBusy && requestedConversation!=null) {
+                string target=requestedConversation;
+                requestedConversation=null;
+                NavigateConversation(target,false);
+            }
+        }
+
         public void OpenComposer() {
             if (composerExit) return;
             if (composerWindow==null) BuildComposer();
@@ -395,6 +406,13 @@ namespace OfficeChat {
             else PollComposer();
         }
 
+        public void RecoverConversationDraft(string rawId) {
+            Guid parsed;
+            if (!Guid.TryParseExact(rawId,"D",out parsed) || composerBusy || composerExit) return;
+            if (composerWindow==null) BuildComposer();
+            LoadComposer(true,rawId);
+        }
+
         public void RecoverDraft() {
             if (composerWindow==null) BuildComposer();
             composerWindow.Show();
@@ -402,7 +420,7 @@ namespace OfficeChat {
             if (!composerBusy) LoadComposer(true);
         }
 
-        async void LoadComposer(bool recover) {
+        async void LoadComposer(bool recover,string rawId=null) {
             if (composerBusy || composerExit) return;
             composerBusy=true;
             composerEpoch++;
@@ -414,10 +432,10 @@ namespace OfficeChat {
                     composerLoaded=true;
                 }
                 if (recover) {
-                    if (composerText.Text.Length>0 || composerSources.Count>0 || composerSelection.Count>0) {
+                    if (HasComposerDraft()) {
                         composerStatus.Text="Спершу завершіть поточну чернетку.";
                     } else {
-                        var data=await ComposerWork(delegate { return Call("composer-recover"); });
+                        var data=await ComposerWork(delegate { return rawId==null ? Call("composer-recover") : Call("composer-recover-id",rawId); });
                         ApplyComposerDraft(data);
                         composerStatus.Text=String.IsNullOrEmpty(composerDelivery) && String.IsNullOrEmpty(composerOrigin) &&
                             composerText.Text.Length==0 && composerSources.Count==0
@@ -451,8 +469,16 @@ namespace OfficeChat {
                 if (String.IsNullOrEmpty(composerDelivery)) SetComposerDelivery(composerOrigin);
                 composerDirty=false;
                 composerVersion++;
-                if (composerText.Text.Length>0 || composerSources.Count>0 || composerSelection.Count>0 || !String.IsNullOrEmpty(composerDelivery)) composerExpanded=true;
+                var peers=composerSelection.Keys.Where(id=>id!="board").ToArray();
+                string saved=Detail(data,"conversation_id");
+                draftConversation=saved=="all" || (peers.Length==1 && saved==peers[0]) ? saved :
+                    peers.Length==1 ? peers[0] : peers.Length>1 ? "all" : "";
+                ConversationId=draftConversation;
             } finally { composerApplying=false; }
+        }
+
+        static bool IsPeerId(string id) {
+            return id!=null && Regex.IsMatch(id,@"\A[0-9A-F]{8}\z");
         }
 
         static bool ValidComposerIdentity(string id,string pin) {
@@ -465,50 +491,93 @@ namespace OfficeChat {
                 !(composerOrigin==composerDelivery && composerDelivered.Contains(seat.Id));
         }
 
-        void SelectComposerGroup(bool withBoard) {
+        bool HasComposerDraft() {
+            return composerText.Text.Length>0 || composerSources.Count>0 || !String.IsNullOrEmpty(composerOrigin);
+        }
+
+        bool CanEditConversation() {
+            return composerLoaded && !composerBusy && ConversationId==draftConversation;
+        }
+
+        void BindComposerTargets(string id) {
+            draftConversation=id;
             composerSelection.Clear();
             foreach (var seat in composerSeats)
-                if (CanSelectSeat(seat) && (withBoard || seat.Id!="board")) composerSelection[seat.Id]=seat.Pin;
-            ComposerEdited();
-            ExpandComposer(true);
+                if (seat.Id!="board" && (id=="all" || seat.Id==id) && composerRosterReady && seat.Eligible)
+                    composerSelection[seat.Id]=seat.Pin;
+        }
+
+        void SelectConversation(string id) {
+            NavigateConversation(id,true);
+        }
+
+        void NavigateConversation(string id,bool explicitSelection) {
+            if (composerBusy || !composerLoaded) return;
+            ConversationId=id;
+            bool unaddressed=composerSelection.Count==0 && (draftConversation=="" || draftConversation==id);
+            if (!HasComposerDraft() || (explicitSelection && unaddressed)) {
+                BindComposerTargets(id);
+                ComposerEdited();
+            }
+            UpdateComposerControls();
+            RefreshConversation();
+        }
+
+        void SetComposerChecked(ToggleButton button,bool value) {
+            composerSyncingSelection=true;
+            try {button.IsChecked=value;}
+            finally {composerSyncingSelection=false;}
         }
 
         void UpdateComposerControls() {
-            bool editable=composerLoaded && !composerBusy;
+            bool editable=CanEditConversation();
+            bool away=composerLoaded && ConversationId!=draftConversation;
             composerEditor.IsEnabled=editable;
-            bool anyPeer=false, anySeat=false;
             int selected=0;
-            composerSyncingSeats=true;
-            try { foreach (var seat in composerSeats) {
-                bool available=CanSelectSeat(seat);
+            var board=composerSeats.FirstOrDefault(s=>s.Id=="board");
+            foreach (var seat in composerSeats) {
                 string pin;
-                bool chosen=available && composerSelection.TryGetValue(seat.Id,out pin) && pin==seat.Pin;
-                seat.Button.IsEnabled=available;
-                seat.Button.IsChecked=chosen;
-                if (available) { anySeat=true; if (seat.Id!="board") anyPeer=true; }
-                if (chosen) selected++;
-            } } finally { composerSyncingSeats=false; }
-            composerPeersOnly.IsEnabled=anyPeer;
-            composerAll.IsEnabled=anySeat && composerSources.Count==0;
-            composerClear.IsEnabled=editable && (composerText.Text.Length>0 || composerSources.Count>0 ||
-                composerSelection.Count>0 || !String.IsNullOrEmpty(composerOrigin));
+                if (CanSelectSeat(seat) && composerSelection.TryGetValue(seat.Id,out pin) && pin==seat.Pin) selected++;
+                if (seat.Button==null) continue;
+                seat.Button.IsEnabled=composerLoaded && !composerBusy;
+                SetComposerChecked(seat.Button,ConversationId==seat.Id);
+                seat.Button.ToolTip=seat.Button.IsChecked==true ? "Скасувати вибір розмови" : seat.Name+" · "+seat.Id;
+            }
+            composerAll.IsEnabled=composerLoaded && !composerBusy;
+            SetComposerChecked(composerAll,ConversationId=="all");
+            composerAll.ToolTip=composerAll.IsChecked==true ? "Скасувати вибір розмови" : "Групова розмова";
+            int groupUnread=ConversationUnreadCount("all");
+            composerGroupTitle.Text=groupUnread>0 ? "Усі · "+groupUnread : "Усі";
+            AutomationProperties.SetName(composerAll,groupUnread>0 ? "Усі · Непрочитані: "+groupUnread : "Усі");
+            SetComposerChecked(composerBoard,composerSelection.ContainsKey("board"));
+            composerBoard.Content=String.IsNullOrEmpty(ConversationId) ? "Лише на табло" : "На табло";
+            composerBoard.IsEnabled=editable &&
+                (composerBoard.IsChecked==true || (board!=null && CanSelectSeat(board)));
+            composerClear.IsEnabled=editable && HasComposerDraft();
             composerAttach.IsEnabled=editable && !composerSelection.ContainsKey("board");
             bool hasFile=composerSources.Count>0;
             composerFolder.IsEnabled=composerAttach.IsEnabled;
             string body=composerText.Text.Replace("\r\n","\n");
             int bytes=Encoding.UTF8.GetByteCount(body);
             composerHint.Visibility=body.Length==0 ? Visibility.Visible : Visibility.Collapsed;
-            composerHeading.Text=composerRosterReady ? "Оберіть отримувачів" : "Очікуємо список учасників";
-            composerEditor.Visibility=composerExpanded ? Visibility.Visible : Visibility.Collapsed;
-            composerSend.Visibility=composerEditor.Visibility;
-            composerWrite.Visibility=composerExpanded ? Visibility.Collapsed : Visibility.Visible;
-            composerWrite.IsEnabled=editable;
-            composerClear.Visibility=composerExpanded && composerClear.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
-            composerReceipts.Visibility=composerExpanded && composerRows.Count>0 ? Visibility.Visible : Visibility.Collapsed;
-            composerResults.Visibility=String.IsNullOrEmpty(composerDelivery) ? Visibility.Collapsed : Visibility.Visible;
-            composerCount.Visibility=composerExpanded && bytes>=460 ? Visibility.Visible : Visibility.Collapsed;
+            var current=composerSeats.FirstOrDefault(seat=>seat.Id==ConversationId);
+            composerHeading.Text=ConversationId=="all" ? "Усі" : current!=null ? current.Name :
+                String.IsNullOrEmpty(ConversationId) ? (composerBoard.IsChecked==true && !away ? "Табло" : "Оберіть розмову") : ConversationId;
+            composerEditor.Visibility=away ? Visibility.Collapsed : Visibility.Visible;
+            composerSend.Visibility=composerBoard.Visibility=composerEditor.Visibility;
+            composerClear.Visibility=composerClear.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+            composerResume.Visibility=away ? Visibility.Visible : Visibility.Collapsed;
+            composerReceipts.Visibility=composerRows.Values.Any(r=>r.Row.Visibility==Visibility.Visible) ? Visibility.Visible : Visibility.Collapsed;
+            composerCount.Visibility=!away && bytes>=460 ? Visibility.Visible : Visibility.Collapsed;
             composerCount.Text=bytes+" / 512 Б";
-            composerSend.IsEnabled=editable && selected>0 && selected==composerSelection.Count && bytes<=512 &&
+            bool boardOnly=ConversationId=="" && composerSelection.Count==1 && composerSelection.ContainsKey("board");
+            bool bound=selected>0 && selected==composerSelection.Count &&
+                (boardOnly || ConversationId=="all" || composerSelection.ContainsKey(ConversationId));
+            composerBindingHint.Text=away ? "Чернетка в іншій розмові." :
+                editable && HasComposerDraft() && !bound && !String.IsNullOrEmpty(ConversationId) ?
+                    "Отримувачі недоступні. Перевірте підключення та прив’язку." : "";
+            composerBindingHint.Visibility=composerBindingHint.Text.Length==0 ? Visibility.Collapsed : Visibility.Visible;
+            composerSend.IsEnabled=editable && bound && bytes<=512 &&
                 !Regex.IsMatch(body,@"[\x00-\x09\x0b-\x1f\x7f]") &&
                 (hasFile ? composerSources.All(f=>f.Available) : !String.IsNullOrWhiteSpace(body));
             composerReload.Visibility=!composerLoaded && !composerBusy ? Visibility.Visible : Visibility.Collapsed;
@@ -516,7 +585,7 @@ namespace OfficeChat {
 
         string ComposerSnapshot() {
             var data=new Dictionary<string,object> {
-                {"text",composerText.Text},
+                {"text",composerText.Text},{"conversation_id",draftConversation=="" && composerSelection.ContainsKey("board") ? "board" : draftConversation},
                 {"recipients",composerSelection.Select(p=>new {id=p.Key,fingerprint=p.Value}).ToArray()},
                 {"attachments",composerSources.Select(f=>new {f.Path,f.Name,f.Kind}).ToArray()},
                 {"recovered_id",composerOrigin},{"delivery_id",composerDelivery}
@@ -600,7 +669,7 @@ namespace OfficeChat {
         }
 
         async void ChooseComposerSources(string[] paths) {
-            if (composerBusy || !composerLoaded || composerExit || composerSelection.ContainsKey("board")) return;
+            if (!CanEditConversation() || composerExit || composerSelection.ContainsKey("board")) return;
             composerBusy=true;
             UpdateComposerControls();
             try {
@@ -611,7 +680,7 @@ namespace OfficeChat {
                     if (existing.Add(source.Path)) AddComposerSource(source);
                 composerStatus.Text="";
                 composerBusy=false;
-                ExpandComposer(true);
+                composerText.Focus();
                 ComposerEdited();
             } catch (Exception ex) { composerStatus.Text=ex.GetBaseException().Message; }
             finally { composerBusy=false; UpdateComposerControls(); FlushComposerEdits(); }
@@ -655,6 +724,7 @@ namespace OfficeChat {
                 composerSources.Clear();
                 composerFiles.Children.Clear();
                 composerOrigin=null;
+                BindComposerTargets(ConversationId);
                 composerDirty=false;
                 composerVersion++;
             } finally { composerApplying=false; }
@@ -683,7 +753,7 @@ namespace OfficeChat {
                     throw new InvalidOperationException("Перевірте результат надсилання.");
                 ResetComposerDraft();
                 SetComposerDelivery(id);
-                composerStatus.Text="Повідомлення в черзі.";
+                composerStatus.Text="";
             } catch (Exception ex) {
                 // A lost reply can follow successful publication. Only the durable backend
                 // state can say whether this text is still eligible for another send.
@@ -711,6 +781,8 @@ namespace OfficeChat {
                 !composerLoaded || composerBusy || composerPolling || composerExit) return;
             int epoch=composerEpoch;
             composerPolling=true;
+            ApplyRequestedConversation();
+            RefreshConversation();
             ProbeComposerFile();
             try {
                 var roster=await ComposerWork(delegate { return Call("composer-roster"); });
@@ -735,29 +807,67 @@ namespace OfficeChat {
         }
 
         bool composerRosterReceived;
+        bool composerSyncingSelection;
+        string rosterSelfId="";
+        List<Dictionary<string,object>> liveComposerRoster=new List<Dictionary<string,object>>();
+        List<Dictionary<string,object>> historyComposerRoster=new List<Dictionary<string,object>>();
+
+        void ApplyComposerHistory(IEnumerable<Dictionary<string,object>> conversations) {
+            historyComposerRoster=conversations.Where(row=>IsPeerId(Detail(row,"id"))).Select(row=>
+                new Dictionary<string,object> {
+                    {"id",Detail(row,"id")},{"name",Detail(row,"name")},{"color",Detail(row,"color")},
+                    {"unread",Detail(row,"unread")},{"status","Поза мережею"}
+                }).ToList();
+            if (composerRoster!=null) UpdateComposerRoster();
+        }
+
         void ApplyComposerRoster(Dictionary<string,object> data) {
             composerRosterReceived=true;
             composerRosterReady=ComposerFlag(data,"ready");
-            var members=DetailRows(data,"seats").ToList();
-            foreach (var seat in composerSeats) {
-                var row=members.FirstOrDefault(r=>Detail(r,"name")==seat.Name);
-                seat.Id=Detail(row,"id");
+            liveComposerRoster=DetailRows(data,"seats").ToList();
+            rosterSelfId=Detail(data,"self_id");
+            UpdateComposerRoster();
+        }
+
+        void UpdateComposerRoster() {
+            var seen=new HashSet<string>(StringComparer.Ordinal);
+            foreach (var row in liveComposerRoster.Concat(historyComposerRoster)) {
+                string id=Detail(row,"id");
+                if ((id!="board" && !IsPeerId(id)) || id==rosterSelfId || !seen.Add(id)) continue;
+                var seat=composerSeats.FirstOrDefault(s=>s.Id==id);
+                if (seat==null) {
+                    if (id=="board") { seat=new ComposerSeat {Id=id}; composerSeats.Add(seat); }
+                    else seat=AddComposerSeat(id);
+                }
+                seat.Name=Detail(row,"name");
+                if (String.IsNullOrWhiteSpace(seat.Name)) seat.Name=id;
                 seat.Pin=Detail(row,"fingerprint");
                 seat.Status=Detail(row,"status");
-                seat.Eligible=row!=null && ComposerFlag(row,"enabled") && ValidComposerIdentity(seat.Id,seat.Pin);
-                seat.Caption.Text=String.IsNullOrEmpty(seat.Status) ? "Поза мережею" : seat.Status;
-                ComposerId(seat.Button,String.IsNullOrEmpty(seat.Id) ? "" : "Seat"+seat.Id);
-                AutomationProperties.SetName(seat.Button,seat.Name+" · "+seat.Caption.Text);
+                seat.Eligible=ComposerFlag(row,"enabled") && ValidComposerIdentity(id,seat.Pin);
+                if (seat.Button==null) continue;
+                seat.Title.Text=seat.Name;
+                seat.Initial.Text=System.Globalization.StringInfo.GetNextTextElement(seat.Name.Trim()).ToUpperInvariant();
+                seat.Caption.Text=seat.Status;
+                bool online=seat.Status=="У мережі";
+                seat.Presence.BorderBrush=online ? Accent : Muted;
+                seat.Presence.Background=online ? Accent : Brushes.Transparent;
+                string color=Detail(row,"color");
+                if (Regex.IsMatch(color,@"^#[a-fA-F0-9]{6}$")) {
+                    if (!Equals(seat.Color.Tag,color)) {seat.Color.Background=Tone(color,SystemColors.HighlightBrush); seat.Color.Tag=color;}
+                } else {seat.Color.Background=Accent; seat.Color.Tag=null;}
+                int unread;
+                if (!Int32.TryParse(Detail(row,"unread"),out unread)) unread=ConversationUnreadCount(id);
+                seat.Unread.Text=unread>0 ? unread.ToString() : "";
+                AutomationProperties.SetName(seat.Button,seat.Name+" · "+seat.Status+
+                    (unread>0 ? " · Непрочитані: "+unread : ""));
             }
-            if (composerRosterReady) {
-                var invalid=composerSelection.Where(p=>!composerSeats.Any(s=>s.Eligible && s.Id==p.Key && s.Pin==p.Value) ||
-                    (p.Key=="board" && composerSources.Count>0)).Select(p=>p.Key).ToArray();
-                if (invalid.Length>0) {
-                    foreach (string id in invalid) composerSelection.Remove(id);
-                    composerStatus.Text="Вибір отримувачів змінився. Перевірте його перед надсиланням.";
-                    ComposerEdited();
-                }
+            foreach (var removed in composerSeats.Where(seat=>!seen.Contains(seat.Id)).ToArray()) {
+                if (removed.Button!=null) composerRoster.Children.Remove(removed.Button);
+                composerSeats.Remove(removed);
             }
+            // Pin recipients before text or attachments enter the draft. Polls must never widen a pending send.
+            if (composerRosterReady && !HasComposerDraft() && composerSelection.Count==0)
+                BindComposerTargets(ConversationId);
             UpdateComposerControls();
         }
 
@@ -780,7 +890,7 @@ namespace OfficeChat {
             string state=Detail(row,"state"), phase=Detail(row,"file_phase");
             string label;
             switch (state) {
-                case "delivered": label="доставлено"; break;
+                case "delivered": label="✓ доставлено"; break;
                 case "canceled": case "cancelled": label="скасовано"; break;
                 case "failed": label="не доставлено"; break;
                 case "uncertain": label="доставку не підтверджено"; break;
@@ -845,6 +955,8 @@ namespace OfficeChat {
                 receipt.Label.Text=ComposerTargetName(target)+" — "+ComposerReceiptText(target);
                 receipt.Retry.Visibility=ComposerFlag(target,"can_retry") ? Visibility.Visible : Visibility.Collapsed;
                 receipt.Cancel.Visibility=ComposerFlag(target,"can_cancel") ? Visibility.Visible : Visibility.Collapsed;
+                receipt.Row.Visibility=receipt.Retry.Visibility==Visibility.Visible || receipt.Cancel.Visibility==Visibility.Visible
+                    ? Visibility.Visible : Visibility.Collapsed;
                 AutomationProperties.SetName(receipt.Cancel,"Скасувати · "+ComposerTargetName(target));
                 ComposerId(receipt.Cancel,"CancelTransfer"+id);
                 AutomationProperties.SetName(receipt.Retry,"Повторити · "+ComposerTargetName(target));
@@ -868,7 +980,7 @@ namespace OfficeChat {
             row.Cancel.IsEnabled=false;
             try {
                 await ComposerWork(delegate { return Call("composer-cancel",id,target); });
-                if (id==composerDelivery) composerStatus.Text="Запит на скасування надіслано.";
+                if (id==composerDelivery) composerStatus.Text="";
             } catch (Exception ex) { if (id==composerDelivery) composerStatus.Text=ex.GetBaseException().Message; }
             finally { row.Cancel.IsEnabled=true; PollComposer(); }
         }
@@ -882,7 +994,7 @@ namespace OfficeChat {
             row.Retry.IsEnabled=false;
             try {
                 await ComposerWork(delegate { return Call("composer-retry",id,target); });
-                composerStatus.Text="Повторне надсилання в черзі.";
+                composerStatus.Text="";
             } catch (Exception ex) { composerStatus.Text=ex.GetBaseException().Message; }
             finally {
                 composerRetries.Remove(key);

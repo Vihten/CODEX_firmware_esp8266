@@ -1,6 +1,8 @@
 #requires -Version 5.1
 param([Parameter(Mandatory)][int]$UiPid,[Parameter(Mandatory)][string]$PeerId,
-    [ValidateSet('Send','Reply')][string]$Action='Send',[Parameter(Mandatory)][string]$Text,[string]$FilePath)
+    [ValidateSet('Send','Broadcast','Reply','Review')][string]$Action='Send',[Parameter(Mandatory)][string]$Text,[string]$FilePath,
+    [string]$OutgoingText,[string]$Screenshot,[string]$NotificationText,[switch]$CaptureTransfer,
+    [string]$NarrowScreenshot,[string]$NarrowText)
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
@@ -10,14 +12,19 @@ using System.Runtime.InteropServices;
 public static class FixtureDialog {
     [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr parent,int id);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window,uint message,IntPtr w,IntPtr l);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr window,IntPtr dc,uint flags);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int left,top,right,bottom; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window,out Rect rect);
 }
 '@
 trap {Write-Output $_.InvocationInfo.PositionMessage;throw $_}
-function Find-Widget([string]$automationId) {
+[void][FixtureDialog]::SetProcessDPIAware()
+function Find-Widget([string]$automationId,$scope=$null) {
     $clock=[Diagnostics.Stopwatch]::StartNew()
     while($clock.Elapsed.TotalSeconds -lt 20) {
         $pidCondition=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$UiPid)
-        $windows=[Windows.Automation.AutomationElement]::RootElement.FindAll('Children',$pidCondition)
+        $windows=if($scope){$scope}else{[Windows.Automation.AutomationElement]::RootElement.FindAll('Children',$pidCondition)}
         $match=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,$automationId)
         foreach($window in $windows) {
             try {
@@ -27,7 +34,14 @@ function Find-Widget([string]$automationId) {
         }
         Start-Sleep -Milliseconds 150
     }
-    throw "Fixture control not available: $automationId"
+    $available=foreach($window in $windows){
+        foreach($item in $window.FindAll('Descendants',[Windows.Automation.Condition]::TrueCondition)){
+            if(!$item.Current.IsOffscreen -and ($item.Current.Name -or $item.Current.AutomationId)){
+                "$($item.Current.AutomationId) $($item.Current.Name)"
+            }
+        }
+    }
+    throw "Fixture control not available: $automationId. Visible: $($available -join ', ')"
 }
 function Press($id) {
     $control=Find-Widget $id
@@ -36,7 +50,84 @@ function Press($id) {
     elseif($control.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$pattern)){$pattern.Toggle()}
     else{throw "No action for $id"}
 }
-if($Action -eq 'Send'){Press "Seat$PeerId";$editor='MessageText';$send='SendMessage'}
+function Get-ControlWindow($control) {
+    while($control -and $control.Current.ControlType -ne [Windows.Automation.ControlType]::Window){
+        $control=[Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($control)
+    }
+    if(!$control -or $control.Current.ProcessId -ne $UiPid){throw 'Missing fixture window'}
+    return $control
+}
+function Save-FixtureWindow($window,[string]$path) {
+    Add-Type -AssemblyName System.Drawing
+    $hwnd=[IntPtr]$window.Current.NativeWindowHandle
+    $rect=New-Object FixtureDialog+Rect
+    if(![FixtureDialog]::GetWindowRect($hwnd,[ref]$rect)){throw 'Cannot measure fixture window'}
+    $bitmap=[Drawing.Bitmap]::new($rect.right-$rect.left,$rect.bottom-$rect.top)
+    try {
+        $graphics=[Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $dc=$graphics.GetHdc()
+            try {if(![FixtureDialog]::PrintWindow($hwnd,$dc,2)){throw 'Cannot capture fixture window'}}
+            finally {$graphics.ReleaseHdc($dc)}
+        } finally {$graphics.Dispose()}
+        $bitmap.Save($path,[Drawing.Imaging.ImageFormat]::Png)
+    } finally {$bitmap.Dispose()}
+}
+if($Action -eq 'Review'){
+    $window=Get-ControlWindow (Find-Widget 'MessageText')
+    $scroll=Find-Widget 'ConversationScroll' $window
+    $filter=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'MessageBody')
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        $bodies=@(foreach($body in $scroll.FindAll('Descendants',$filter)){
+            try {if(!$body.Current.IsOffscreen){$body.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value}}
+            catch [Windows.Automation.ElementNotAvailableException] {}
+        })
+        if($bodies -ccontains $OutgoingText -and $bodies -ccontains $Text){break}
+        if($timer.Elapsed.TotalSeconds -gt 20){throw "Expected both visible message bodies. Found: $($bodies -join ', ')"}
+        Start-Sleep -Milliseconds 150
+    } while($true)
+    if($Screenshot){Save-FixtureWindow $window $Screenshot}
+    if($NarrowScreenshot){
+        $transform=$window.GetCurrentPattern([Windows.Automation.TransformPattern]::Pattern)
+        $transform.Resize(520,$window.Current.BoundingRectangle.Height)
+        (Find-Widget 'MessageText' $window).GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($NarrowText)
+        $send=Find-Widget 'SendMessage' $window
+        $bounds=$window.Current.BoundingRectangle
+        if([Math]::Abs($bounds.Width-520) -gt 1){throw "Expected 520px width, got $($bounds.Width)"}
+        foreach($id in 'SeatAll','ConversationScroll','MessageText','AttachFile','AttachFolder','IncludeBoard','SendMessage'){
+            $control=Find-Widget $id $window
+            $box=$control.Current.BoundingRectangle
+            if($box.IsEmpty -or $box.Width -lt 1 -or $box.Left -lt $bounds.Left -or $box.Right -gt $bounds.Right -or
+                $box.Top -lt $bounds.Top -or $box.Bottom -gt $bounds.Bottom){throw "$id clipped at 520px"}
+        }
+        Save-FixtureWindow $window $NarrowScreenshot
+        $send.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    }
+    $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
+    return
+}
+$timer=[Diagnostics.Stopwatch]::StartNew()
+do {
+    $toast=Find-Widget 'ToastText'
+    if($toast.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -ceq $NotificationText){break}
+    if($timer.Elapsed.TotalSeconds -gt 25){throw 'Expected fixture notification did not appear'}
+    Start-Sleep -Milliseconds 100
+} while($true)
+if($Action -in 'Send','Broadcast'){
+    Press 'ToastSender'
+    $seat=Find-Widget "Seat$PeerId"
+    $selection=$seat.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+    if($selection.Current.ToggleState -ne 'On'){throw 'Notification opened a different conversation'}
+    if($Action -eq 'Broadcast'){
+        Press 'SeatAll'
+        $group=Find-Widget 'SeatAll'
+        if($group.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne 'On'){
+            throw 'Group selection did not activate'
+        }
+    }
+    $editor='MessageText';$send='SendMessage'
+}
 else{Press 'ToastReply';$editor='ReplyText';$send='SendReply'}
 (Find-Widget $editor).GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($Text)
 if($FilePath) {
@@ -76,3 +167,23 @@ if($FilePath) {
     } while($true)
 }
 Press $send
+
+if($CaptureTransfer){
+    $window=Get-ControlWindow (Find-Widget 'SeatAll')
+    $group=Find-Widget 'SeatAll' $window
+    if($group.Current.Name -notmatch '1$'){throw 'Unread group badge missing before transfer capture'}
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        $bar=Find-Widget 'TransferProgress' $window
+        try {
+            $range=$bar.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern).Current
+            if($range.Value -gt 0 -and $range.Value -lt $range.Maximum){
+                Save-FixtureWindow $window $Screenshot
+                Write-Output ("Transfer captured at {0} of {1} bytes" -f $range.Value,$range.Maximum)
+                break
+            }
+        } catch [Windows.Automation.ElementNotAvailableException] {}
+        if($timer.Elapsed.TotalSeconds -gt 25){throw 'No partial FILE2 transfer visible'}
+        Start-Sleep -Milliseconds 80
+    } while($true)
+}

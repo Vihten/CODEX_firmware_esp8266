@@ -26,21 +26,23 @@ namespace OfficeChat {
         static readonly string[] sizeUnits = { "Б","КБ","МБ","ГБ","ТБ","ПБ","ЕБ" };
         static readonly System.Globalization.CultureInfo transferCulture = System.Globalization.CultureInfo.GetCultureInfo("uk-UA");
 
+        const int BytesPerUnit=1024;
+
         static int TransferUnit(double value) {
             int unit=0;
-            while(value>=1000 && unit<sizeUnits.Length-1) { value/=1000; unit++; }
+            while(value>=BytesPerUnit && unit<sizeUnits.Length-1) { value/=BytesPerUnit; unit++; }
             return unit;
         }
         public static string FormatTransferProgress(long completed,long total,double bytesPerSecond) {
             total=Math.Max(0,total);
             completed=Math.Max(0,Math.Min(completed,total));
             int unit=TransferUnit(total);
-            double divisor=Math.Pow(1000,unit);
-            string text=(completed/divisor).ToString("0.##",transferCulture)+" з "+
+            double divisor=Math.Pow(BytesPerUnit,unit);
+            string text=(completed/divisor).ToString("0.##",transferCulture)+" / "+
                 (total/divisor).ToString("0.##",transferCulture)+" "+sizeUnits[unit];
             if(!(bytesPerSecond>0) || double.IsInfinity(bytesPerSecond)) return text;
             int speedUnit=TransferUnit(bytesPerSecond);
-            text+=" · "+(bytesPerSecond/Math.Pow(1000,speedUnit)).ToString("0.#",transferCulture)+" "+sizeUnits[speedUnit]+"/с";
+            text+=" · "+(bytesPerSecond/Math.Pow(BytesPerUnit,speedUnit)).ToString("0.#",transferCulture)+" "+sizeUnits[speedUnit]+"/с";
             double seconds=Math.Ceiling((total-completed)/bytesPerSecond);
             if(seconds>=1 && seconds<TimeSpan.MaxValue.TotalSeconds) {
                 double duration=seconds;
@@ -130,7 +132,14 @@ namespace OfficeChat {
             id=id ?? "";
             Window window;
             if(diagnosticWindows.TryGetValue(id,out window)) { BringForward(window); return; }
-            window=MakeWindow(String.IsNullOrEmpty(id)?"Стан зв’язку":"Стан зв’язку · "+id,590,430);
+            if(id.Length==0) { ShowNetwork(true); return; }
+            window=MakeWindow("Стан зв’язку · "+id,590,430);
+            window.Content=DiagnosticPanel(window,id);
+            window.Closed+=delegate{diagnosticWindows.Remove(id);};
+            diagnosticWindows[id]=window;
+            window.Show();
+        }
+        FrameworkElement DiagnosticPanel(Window window,string id) {
             var root=new DockPanel {Margin=new Thickness(16)};
             var title=new TextBlock { Text="Звіт про стан зв’язку",FontSize=18, FontWeight=FontWeights.Medium, Margin=new Thickness(0,0,0,10) };
             DockPanel.SetDock(title,Dock.Top);root.Children.Add(title);
@@ -139,7 +148,6 @@ namespace OfficeChat {
             root.Children.Add(actions);
             var report=ReportBox();
             root.Children.Add(report);
-            window.Content=root;
             string token="";
             Button test=null;
             Action refresh=delegate {
@@ -160,42 +168,37 @@ namespace OfficeChat {
             }));
             var timer=new DispatcherTimer {Interval=TimeSpan.FromSeconds(3)};
             Action update=delegate {try{refresh();}catch(Exception ex){report.Text=ex.Message;}};
-            timer.Tick+=delegate{if(window.IsVisible && window.WindowState!=WindowState.Minimized) update();};
-            window.Closed+=delegate{timer.Stop();diagnosticWindows.Remove(id);};
-            diagnosticWindows[id]=window;
-            window.Show();update();timer.Start();
+            timer.Tick+=delegate{if(root.IsVisible && window.WindowState!=WindowState.Minimized) update();};
+            root.IsVisibleChanged+=delegate {
+                if(root.IsVisible) {update();timer.Start();}
+                else timer.Stop();
+            };
+            window.Closed+=delegate{timer.Stop();};
+            return root;
         }
-        Window boardPairWindow;
-        void ShowBoardPair() {
-            if(boardPairWindow!=null) {BringForward(boardPairWindow);return;}
-            var record=Call("board-pair");
-            var client=Detail(record,"client");
-            var address=new Uri(Detail(record,"address"),UriKind.Absolute);
-            if(address.Scheme!=Uri.UriSchemeHttp && address.Scheme!=Uri.UriSchemeHttps)
-                throw new InvalidDataException("Некоректна адреса контролера.");
-            var window=MakeWindow("Підключення табло",520,265);
-            var panel=new StackPanel {Margin=new Thickness(18)};
-            panel.Children.Add(new TextBlock {Text="ПК "+client+"   ·   Табло "+Detail(record,"device"),FontSize=17,Foreground=Ink});
-            panel.Children.Add(new TextBlock {Text=address.Authority+"   ·   "+Detail(record,"fingerprint"),Foreground=Muted,
-                Margin=new Thickness(0,6,0,14),TextWrapping=TextWrapping.Wrap});
-            panel.Children.Add(new TextBlock {Text="Скопіюйте ключ у форму підключення на контролері.",TextWrapping=TextWrapping.Wrap});
-            var actions=new WrapPanel {Margin=new Thickness(0,10,0,0)};
-            actions.Children.Add(ActionButton("Скопіювати ключ",delegate {Clipboard.SetText(Detail(record,"key"));}));
-            actions.Children.Add(ActionButton("Відкрити форму",delegate {
-                var uri=new Uri(address,"/chat/pair?client="+Uri.EscapeDataString(client));
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(uri.AbsoluteUri){UseShellExecute=true});
-            }));
-            panel.Children.Add(actions);
-            window.Content=panel; boardPairWindow=window;
-            window.Closed+=delegate{record.Clear();boardPairWindow=null;};
+        Window networkWindow;
+        TabControl networkTabs;
+        void ShowPeers() {ShowNetwork(false);}
+        void ShowNetwork(bool report) {
+            if(networkWindow!=null) {
+                networkTabs.SelectedIndex=report ? 1 : 0;
+                BringForward(networkWindow);
+                return;
+            }
+            var window=MakeWindow("Мережа і діагностика",700,490);
+            var tabs=new TabControl {Margin=new Thickness(12),Background=Canvas,Foreground=Ink};
+            tabs.Items.Add(new TabItem {Header="Комп’ютери мережі",Content=PeersPanel()});
+            tabs.Items.Add(new TabItem {Header="Стан зв’язку",Content=DiagnosticPanel(window,"")});
+            tabs.SelectedIndex=report ? 1 : 0;
+            window.Content=tabs;
+            networkWindow=window;
+            networkTabs=tabs;
+            window.Closed+=delegate{networkWindow=null;networkTabs=null;};
             window.Show();
         }
-        Window peersWindow;
-        void ShowPeers() {
-            if(peersWindow!=null) {BringForward(peersWindow);return;}
-            var window=MakeWindow("Комп’ютери мережі",700,448);
+        FrameworkElement PeersPanel() {
             var layout=new StackPanel {Margin=new Thickness(18)};
-            window.Content=new ScrollViewer {Content=layout,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
+            var scroll=new ScrollViewer {Content=layout,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
             var local=new TextBlock {FontWeight=FontWeights.Medium,Margin=new Thickness(0,0,0,6)};
             var identityRow=new DockPanel();
             layout.Children.Add(identityRow);
@@ -260,9 +263,13 @@ namespace OfficeChat {
             approve.BorderBrush=Accent;
             approve.Foreground=SystemParameters.HighContrast?SystemColors.HighlightTextBrush:Brushes.White;
             actions.Children.Add(approve);
-            peersWindow=window;
-            window.Closed+=delegate{peersWindow=null;};
-            window.Show();refresh();
+            layout.IsVisibleChanged+=delegate {
+                if(layout.IsVisible) {
+                    try {refresh();}
+                    catch(Exception ex) {details.Text=ex.Message;}
+                }
+            };
+            return scroll;
         }
     }
 }

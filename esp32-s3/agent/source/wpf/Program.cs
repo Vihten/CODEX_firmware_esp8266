@@ -1,9 +1,9 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
-using System.Linq;
+using System.Drawing.Drawing2D;
 using System.Management.Automation;
 using System.Management.Automation.Runspaces;
 using System.Runtime.InteropServices;
@@ -24,12 +24,15 @@ namespace OfficeChat {
         Runspace backend;
         readonly object backendLock=new object();
         Forms.NotifyIcon tray;
-        Forms.ToolStripMenuItem journalItem, recoverItem, updateItem, restartItem;
+        Forms.ToolStripMenuItem updateItem, restartItem;
         Icon appIcon, unreadIcon;
         DispatcherTimer signals, poll;
         DateTime updateStarted;
         bool stopping, polling;
         int unread;
+        Color badgeFill, badgeInk;
+        [DllImport("user32.dll")]
+        static extern bool DestroyIcon(IntPtr handle);
         [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
         static extern int SetCurrentProcessExplicitAppUserModelID(string id);
 
@@ -155,10 +158,10 @@ namespace OfficeChat {
                 if(tray!=null) tray.ShowBalloonTip(4000,"Офісний чат",ex.Message,Forms.ToolTipIcon.Warning);
             }
         }
-        Forms.ToolStripMenuItem AddAction(Forms.ContextMenuStrip menu,string name,string label,Action action) {
+        Forms.ToolStripMenuItem AddAction(Forms.ToolStripItemCollection items,string name,string label,Action action) {
             var item=new Forms.ToolStripMenuItem(label) {Name=name,Padding=new Forms.Padding(10,8,16,8)};
             item.Click+=delegate {Guard(action);};
-            menu.Items.Add(item);
+            items.Add(item);
             return item;
         }
         void BuildTray() {
@@ -173,45 +176,76 @@ namespace OfficeChat {
                 AccessibleName="Офісний чат",ShowImageMargin=true,Padding=new Forms.Padding(6,8,6,8),
                 Font=(Font)Execute(s=>s.AddScript("Get-ChatFont Body"))
             };
-            AddAction(menu,"Compose","Написати повідомлення",OpenComposer);
-            journalItem=AddAction(menu,"Journal","Журнал повідомлень",delegate {ShowJournal();});
-            recoverItem=AddAction(menu,"Recover","Відновити непідтверджене повідомлення",RecoverDraft);
-            menu.Items.Add(new Forms.ToolStripSeparator());
-            AddAction(menu,"Computers","Комп’ютери мережі",ShowPeers);
-            AddAction(menu,"Connection","Стан зв’язку",delegate {ShowDiagnostics();});
-            AddAction(menu,"Pair","Підключити табло",ShowBoardPair);
-            menu.Items.Add(new Forms.ToolStripSeparator());
+            AddAction(menu.Items,"Compose","Відкрити чат",OpenComposer);
+            var more=new Forms.ToolStripMenuItem("Додатково") {Name="More",Padding=new Forms.Padding(10,8,16,8)};
+            menu.Items.Add(more);
+            var extra=more.DropDown;
+            extra.Padding=menu.Padding;
+            AddAction(extra.Items,"Connection","Мережа і діагностика",ShowPeers);
             if(!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("LED_FORGE_TRAY_UPDATE")))
-                updateItem=AddAction(menu,"UpdateCheck","Перевірити оновлення",delegate {CheckUpdate(true);});
+                updateItem=AddAction(extra.Items,"UpdateCheck","Перевірити оновлення",delegate {CheckUpdate(true);});
             if(!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("LED_FORGE_TRAY_RESTART")))
-                restartItem=AddAction(menu,"Restart","Перезапустити агента",delegate {
+                restartItem=AddAction(extra.Items,"Restart","Перезапустити агента",delegate {
                     if(Convert.ToBoolean(Call("restart")["requested"])) restartItem.Enabled=false;
                     else throw new InvalidOperationException("Не вдалося передати запит агенту.");
                 });
-            AddAction(menu,"Exit","Вийти",ExitChat);
-            menu.Opening+=delegate {
+            extra.Items.Add(new Forms.ToolStripSeparator());
+            AddAction(extra.Items,"Exit","Вийти",ExitChat);
+            Action<Forms.ToolStripDropDown> style=delegate(Forms.ToolStripDropDown popup) {
                 bool highContrast=Forms.SystemInformation.HighContrast;
                 if(highContrast) {
-                    menu.RenderMode=Forms.ToolStripRenderMode.System;
-                    menu.ResetBackColor();
-                    menu.ResetForeColor();
+                    popup.RenderMode=Forms.ToolStripRenderMode.System;
+                    popup.ResetBackColor();
+                    popup.ResetForeColor();
                 } else {
-                    menu.Renderer=renderer;
-                    menu.BackColor=canvas;
-                    menu.ForeColor=ink;
+                    popup.Renderer=renderer;
+                    popup.BackColor=canvas;
+                    popup.ForeColor=ink;
                 }
-                applyCorners(menu.Handle,highContrast);
-                var failed=Path.Combine(Root,"failed");
-                try {recoverItem.Enabled=Directory.Exists(failed) && Directory.EnumerateFiles(failed,"*.json").Any();}
-                catch(IOException) {recoverItem.Enabled=false;}
+                applyCorners(popup.Handle,highContrast);
             };
+            menu.Opening+=delegate {style(menu);};
+            extra.Opening+=delegate {style(extra);};
             appIcon=Icon.ExtractAssociatedIcon(System.Reflection.Assembly.GetExecutingAssembly().Location);
-            unreadIcon=(Icon)Execute(s=>s.AddScript("[OfficeChatIcon]::Create($chatColors.Accent,$chatColors.Surface,$true,$true)"));
+            badgeFill=(Color)Execute(s=>s.AddScript("$chatColors.Accent"));
+            badgeInk=(Color)Execute(s=>s.AddScript("$chatColors.Surface"));
             tray=new Forms.NotifyIcon {Icon=appIcon,Text="Офісний чат",ContextMenuStrip=menu};
             tray.MouseClick+=delegate(object sender,Forms.MouseEventArgs e) {
-                if(e.Button==Forms.MouseButtons.Left) Guard(delegate {if(unread>0) ShowJournal(); else OpenComposer();});
+                if(e.Button==Forms.MouseButtons.Left) Guard(OpenComposer);
             };
             tray.Visible=true;
+        }
+        Icon CreateBadge(string label) {
+            const int size=32;
+            using(var bitmap=new Bitmap(size,size))
+            using(var graphics=Graphics.FromImage(bitmap))
+            using(var fill=new SolidBrush(Forms.SystemInformation.HighContrast ? System.Drawing.SystemColors.Highlight : badgeFill))
+            using(var ink=new SolidBrush(Forms.SystemInformation.HighContrast ? System.Drawing.SystemColors.HighlightText : badgeInk))
+            using(var font=new Font("Segoe UI",label.Length>1 ? 14 : 18, System.Drawing.FontStyle.Bold,GraphicsUnit.Pixel))
+            using(var format=new StringFormat {Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center}) {
+                graphics.SmoothingMode=SmoothingMode.AntiAlias;
+                graphics.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                graphics.DrawIcon(appIcon,new Rectangle(0,0,size,size));
+                var bounds=new RectangleF(label.Length>1 ? 3 : 9,8,label.Length>1 ? 29 : 23,24);
+                graphics.FillEllipse(fill,bounds);
+                graphics.DrawString(label,font,ink,bounds,format);
+                IntPtr handle=bitmap.GetHicon();
+                try {using(var borrowed=Icon.FromHandle(handle)) return (Icon)borrowed.Clone();}
+                finally {DestroyIcon(handle);}
+            }
+        }
+        void SetTrayUnread(int count) {
+            count=Math.Max(0,count);
+            if(tray==null || count==unread) return;
+            string label=count>99 ? "99+" : count.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if(count<=99 || unread<=99) {
+                var next=count>0 ? CreateBadge(label) : null;
+                tray.Icon=next ?? appIcon;
+                if(unreadIcon!=null) unreadIcon.Dispose();
+                unreadIcon=next;
+            }
+            tray.Text=count>0 ? "Офісний чат · Непрочитані ("+count+")" : "Офісний чат";
+            unread=count;
         }
         void RefreshTray() {
             if(polling || stopping) return;
@@ -222,11 +256,8 @@ namespace OfficeChat {
                 if(!Monitor.TryEnter(backendLock)) return;
                 try {
                     PollInbox();
-                    unread=UnreadCount();
+                    SetTrayUnread(UnreadCount());
                 } finally {Monitor.Exit(backendLock);}
-                tray.Icon=unread>0 ? unreadIcon : appIcon;
-                journalItem.Text=unread>0 ? "Журнал повідомлень ("+unread+")" : "Журнал повідомлень";
-                tray.Text=unread>0 ? "Офісний чат · Непрочитані ("+unread+")" : "Офісний чат";
                 if(updateStarted!=default(DateTime)) CheckUpdate(false);
             } catch(Exception ex) {WriteFailure(Root,ex);}
             finally {polling=false;}

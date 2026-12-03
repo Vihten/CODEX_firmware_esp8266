@@ -6,9 +6,20 @@ Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase,System
 $fixture=if($FixtureDirectory){$FixtureDirectory}else{Join-Path ([IO.Path]::GetTempPath()) ("office-journal-"+[guid]::NewGuid())}
 $null=[IO.Directory]::CreateDirectory($fixture)
 function Check($value,[string]$message) { if(!$value){throw $message} }
-function Field($object,$name) { $object.GetType().GetField($name,'Instance,NonPublic,Public').GetValue($object) }
+function Field($object,$name) { ,$object.GetType().GetField($name,'Instance,NonPublic,Public').GetValue($object) }
 function InvokeFixture($object,$method,[object[]]$arguments) {
     $object.GetType().GetMethod($method,[Reflection.BindingFlags]'Instance,NonPublic').Invoke($object,$arguments)
+}
+function Wait-For([scriptblock]$condition,[string]$failure) {
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        $frame=[Windows.Threading.DispatcherFrame]::new()
+        [void]$dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::ApplicationIdle,[Action]{$frame.Continue=$false})
+        [Windows.Threading.Dispatcher]::PushFrame($frame)
+        if(& $condition){return}
+        Start-Sleep -Milliseconds 25
+    } while($clock.Elapsed.TotalSeconds -lt 10)
+    throw "$failure ($((Field $app 'threadError').Text))"
 }
 function FindControl($element,[string]$id) {
     if([Windows.Automation.AutomationProperties]::GetAutomationId($element) -eq $id){ return $element }
@@ -28,6 +39,8 @@ try {
         if($LASTEXITCODE){throw "WPF fixture failed ($LASTEXITCODE)"}
         return
     }
+    $dispatcher=[Windows.Threading.Dispatcher]::CurrentDispatcher
+    [Threading.SynchronizationContext]::SetSynchronizationContext([Windows.Threading.DispatcherSynchronizationContext]::new($dispatcher))
     $asm=[Reflection.Assembly]::LoadFrom((Join-Path $fixture 'OfficeChat.exe'))
     $type=$asm.GetType('OfficeChat.ChatApp')
     $app=[Activator]::CreateInstance($type,$true)
@@ -63,21 +76,21 @@ try {
     $progress=Join-Path $mailbox 'incoming-progress.json'
     $state=@{id=$id;sender_id='12345678';sender_name='Peer';phase='receiving';file_bytes=128;file_total=2048;bytes_per_second=64.5}
     [IO.File]::WriteAllText($progress,(ConvertTo-Json @{transfers=@($state)}))
-    $app.ShowJournal($null)
-    $journal=Field $app 'journalWindow'
     $app.PollInbox()
-    $journalLabel=Field $app 'journalProgress'
-    Check ($journalLabel.Text -like 'Peer · Отримання*') 'Journal is missing active incoming transfer'
     $toast=Field $app 'inboxToast'
     Check $toast 'Expected incoming transfer toast'
     $label=FindControl $toast 'ToastTransferProgress'
     Check ($label.Text -eq ('Отримання · '+$type::FormatTransferProgress(128,2048,64.5))) 'Progress lost phase, speed or ETA'
+    $bar=Field $app 'toastTransferBar'
+    Check ($bar.IsVisible -and $bar.Value -eq 6.25) 'Missing visible transfer percentage'
     $state.phase='saving'
     $state.file_bytes=2048
     [IO.File]::WriteAllText($progress,(ConvertTo-Json @{transfers=@($state)}))
     [IO.File]::SetLastWriteTimeUtc($progress,[datetime]::UtcNow.AddSeconds(1))
     $app.PollInbox()
     Check ($label.Text -eq ('Збереження · '+$type::FormatTransferProgress(2048,2048,64.5))) 'Toast did not update in place'
+
+    Check ($bar.Value -eq 100) 'Progress bar did not update in place'
 
     $hash=(Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
     $row=@{id=$id;sender_name='Peer';sender_id='12345678';sender_fingerprint=('A'*64);text='Fixture group';
@@ -92,7 +105,7 @@ try {
     $group.UpdateLayout()
     Check ([IO.File]::Exists((Join-Path $mailbox "seen/$id.json"))) 'InboxShown did not acknowledge receipt'
     Check ([IO.File]::Exists((Join-Path $mailbox "unread/$id.json"))) 'Toast did not create an unread ticket'
-    Check ($journalLabel.Text -eq '') 'Receipt must supersede its progress snapshot immediately'
+    Check ((Field $app 'transfers').Count -eq 0) 'Receipt must supersede its progress snapshot immediately'
     $list=$group.Content.Child.Children | Where-Object {$_ -is [Windows.Controls.ListBox]}
     Check ($list.Items.Count -eq 2) 'Expected two roots in one toast'
     foreach($index in 0,1) {
@@ -101,6 +114,9 @@ try {
         Check ($container.Content.Children.Count -eq 3) 'Missing copy, reveal, or open control'
         Check ($container.Content.Children[2].Content.ActualWidth -gt 0) 'Filename did not render'
         $path=InvokeFixture $app 'JournalFilePath' @($id,$item)
+        $drag=InvokeFixture $app 'AttachmentDragData' @($id,$item)
+        $paths=$drag.GetData([Windows.DataFormats]::FileDrop)
+        Check ($paths.Count -eq 1 -and $paths[0] -ceq $path) 'Drag payload must contain the received root'
         Check ($path -eq (Join-Path $batch $item.Name)) 'Action lost original filename or folder'
     }
     $fileCaption=$list.ItemContainerGenerator.ContainerFromIndex(0).Content.Children[2].Content
@@ -125,20 +141,22 @@ try {
         Start-Sleep -Milliseconds 100
     } while($timer.Elapsed.TotalSeconds -lt 10)
     Check ($selected -contains $file) 'Explorer did not select the received file'
-    $app.ShowJournal($id)
-    $journal.UpdateLayout()
-    $card=FindControl $journal $id
+    $sender=FindControl $group 'ToastSender'
+    $sender.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+    $chat=Field $app 'composerWindow'
+    Wait-For { $chat.IsVisible -and $app.ConversationId -ceq '12345678' -and (FindControl $chat $id) } 'Toast did not open receipt in its conversation'
+    Check (!$group.IsVisible) 'Navigating to sender left receipt toast open'
+    $card=FindControl $chat $id
     $roots=$card.Child.Children | Where-Object {$_ -is [Windows.Controls.ListBox]}
-    Check ($roots.Items.Count -eq 2) 'Journal split the transfer or lost roots'
-    $group.Close()
+    Check ($roots.Items.Count -eq 2) 'Conversation split the transfer or lost roots'
     [IO.File]::SetLastWriteTimeUtc($progress,[datetime]::UtcNow.AddSeconds(2))
     $app.PollInbox()
     Check (!(Field $app 'inboxToast')) 'Completed transfer toast reappeared'
-    Check ($journalLabel.Text -eq '') 'Rewritten snapshot resurrected an acknowledged transfer'
+    Check ((Field $app 'transfers').Count -eq 0) 'Rewritten snapshot resurrected an acknowledged transfer'
     [IO.File]::Delete($progress)
     $app.PollInbox()
-    Check ($journalLabel.Text -eq '') 'Journal retained stale transfer after snapshot removal'
-    Check ([IO.File]::Exists((Join-Path $mailbox "read/$id.json"))) 'Journal did not mark receipt read'
+    Check ((Field $app 'transfers').Count -eq 0) 'Mailbox retained stale transfer after snapshot removal'
+    Wait-For { [IO.File]::Exists((Join-Path $mailbox "read/$id.json")) } 'Visible conversation did not mark receipt read'
     $legacyId=[guid]::NewGuid().ToString()
     $legacyPath=Join-Path $downloads 'legacy (1).txt'
     [IO.File]::WriteAllText($legacyPath,'test')
@@ -146,14 +164,14 @@ try {
         attachment=@{name='legacy.txt';path=$legacyPath;size=4;sha256=$hash}}
     [IO.File]::WriteAllText((Join-Path $mailbox "inbox/$legacyId.json"),(ConvertTo-Json $legacy -Depth 5))
     $app.PollInbox()
-    $app.ShowJournal($legacyId)
-    $entry=Field (FindControl $journal $legacyId).Tag 'Message'
+    Wait-For { $app.RefreshConversation(); FindControl $chat $legacyId } 'Legacy receipt missing in conversation'
+    $entry=(Field (FindControl $chat $legacyId).Tag 'Entry')
     Check ($entry.Items.Count -eq 1 -and $entry.Items[0].Legacy) 'Legacy envelope lost attachment'
     Check ((InvokeFixture $app 'JournalFilePath' @($legacyId,$entry.Items[0])) -eq $legacyPath) 'Legacy collision suffix lost'
-    Write-Output 'Journal transfer WPF checks passed.'
+    Write-Output 'PASS WPF transfer progress, toast navigation, receipt, drag data, Explorer reveal and legacy attachment'
 } finally {
     if($app){$window=Field $app 'inboxToast'; if($window){$window.Close()}}
-    if($journal){$journal.Close()}
+    if($chat){$app.SaveOnExit();$chat.Close()}
     if($fixtureExplorer -and $fixtureExplorer.Document.Folder.Self.Path -ieq $batch){$fixtureExplorer.Quit()}
     if($bootstrap){$bootstrap.Dispose()}
     if($rs){$rs.Dispose()}

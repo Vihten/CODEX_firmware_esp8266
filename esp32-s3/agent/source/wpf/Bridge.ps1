@@ -9,7 +9,24 @@ function Get-WpfControllerEndpoint {
     Get-ChatEndpoint (Join-Path ([IO.Path]::GetDirectoryName($ui)) 'controller-endpoint.json')
 }
 
-function Get-WpfSeatRoster {
+# Explicit Усі messages carry an application UUIDv8 discriminator. Old peers
+# already transport canonical UUIDs unchanged, including attachment transfers.
+function Get-WpfConversationId([string]$id,$peers) {
+    if ($id -cmatch '\A[0-9a-f]{8}-[0-9a-f]{4}-8a11-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z') { return 'all' }
+    $direct = @($peers | Where-Object { $_ -and $_ -cne 'board' } | Sort-Object -Unique)
+    if ($direct.Count -gt 1) { return 'all' }
+    if ($direct.Count) { return $direct[0] }
+    return 'board'
+}
+
+function Get-WpfConversationColor([string]$id) {
+    $colors = @('#256451','#325D85','#805132','#66508A','#89505B','#316877','#65733D')
+    $index = 0
+    foreach ($ch in $id.ToCharArray()) { $index = ($index * 31 + [int]$ch) % $colors.Count }
+    $colors[$index]
+}
+
+function Get-WpfSeatRoster([switch]$WithUnread) {
     Assert-AgentPlainPath (Join-Path $MailboxRoot 'roster.json')
     $roster = Get-TrustRoster
     $ready = $roster.self_id -cmatch '\A[0-9A-F]{8}\z' -and (Test-PeerFingerprint $roster.self_fingerprint)
@@ -17,30 +34,37 @@ function Get-WpfSeatRoster {
     if ($roster.self_id -and $roster.self_name -and $rows.id -cnotcontains $roster.self_id) {
         $rows += @{id=$roster.self_id;name=$roster.self_name}
     }
-    $result = @(foreach ($seat in $seats) {
-        $names = @($seat.Name) + $seat.Aliases
-        $matches = @($rows | Where-Object { $_.id -and $_.id -cne 'board' -and $names -contains ([string]$_.name).Trim() })
-        $peer = $null
-        $enabled = $false
-        $status = 'Поза мережею'
-        if ($matches.Count -gt 1) { $status = "Неоднозначне ім’я" }
-        elseif ($matches.Count -eq 1) {
-            $peer = $matches[0]
-            if ($peer.id -ceq $roster.self_id) { $status = 'Ви' }
-            elseif (Test-CandidateConflict $roster $peer) { $status = 'Ключ змінено' }
-            elseif ($peer.trusted -is [bool] -and $peer.trusted -and $peer.online -is [bool] -and
-                @($rows | Where-Object id -ceq $peer.id).Count -eq 1 -and
-                $peer.fingerprint -cne $roster.self_fingerprint -and (Test-WpfBoundPeer $peer)) {
-                $enabled = $ready
-                $status = if ($peer.online) { 'У мережі' } else { 'Очікує мережу' }
-            } else { $status = 'Не перевірено' }
-        } elseif (@($roster.candidates | Where-Object { $names -contains $_.name }).Count) { $status = 'Не перевірено' }
-        [pscustomobject]@{name=$seat.Name;id=[string]$peer.id;fingerprint=[string]$peer.fingerprint;enabled=$enabled;status=$status}
+    $listed = @{}
+    $result = @(foreach ($peer in $rows) {
+        if ($peer.id -cnotmatch '\A[0-9A-F]{8}\z' -or $listed.ContainsKey($peer.id)) { continue }
+        $listed[$peer.id] = $true
+        $bound = $false
+        if ($peer.id -ceq $roster.self_id) { $status = 'Ви' }
+        elseif (@($rows | Where-Object id -ceq $peer.id).Count -ne 1) { $status = 'Неоднозначний ID' }
+        elseif (Test-CandidateConflict $roster $peer) { $status = 'Ключ змінено' }
+        else {
+            $bound = $ready -and $peer.trusted -is [bool] -and $peer.trusted -and
+                $peer.online -is [bool] -and $peer.fingerprint -cne $roster.self_fingerprint -and (Test-WpfBoundPeer $peer)
+            $status = if (!$bound) { 'Не перевірено' } elseif ($peer.online) { 'У мережі' } else { 'Очікує мережу' }
+        }
+        [pscustomobject]@{name=$peer.name;id=$peer.id;fingerprint=[string]$peer.fingerprint;enabled=[bool]$bound;status=$status}
     })
     $boardRows = @($rows | Where-Object id -ceq 'board')
     $boardReady = [bool]($roster.self_id -cmatch '\A[0-9A-F]{8}\z' -and $boardRows.Count -eq 1 -and
         $boardRows[0].online -is [bool] -and $boardRows[0].online)
     $result += [pscustomobject]@{id='board';name='Табло';fingerprint='';enabled=$boardReady;status=$(if ($boardReady) {'У мережі'} else {'Поза мережею'})}
+    $counts = @{}
+    if ($WithUnread) {
+        foreach ($id in (Get-UnreadJournalIds).Keys) {
+            try { $m = Get-WpfIncoming $id } catch { continue }
+            $key = Get-WpfConversationId $id @($m.sender_id)
+            $counts[$key]++
+        }
+    }
+    foreach ($row in $result) {
+        $row | Add-Member NoteProperty color (Get-WpfConversationColor $row.id)
+        $row | Add-Member NoteProperty unread ([int]$counts[[string]$row.id])
+    }
     @{ready=[bool]($ready -or $boardReady);seats=$result;self_id=$roster.self_id}
 }
 
@@ -72,7 +96,7 @@ function Get-WpfIncoming($id) {
 }
 
 function New-WpfDraft {
-    @{version=1;text='';recipients=@();attachment=$null;attachments=@();recovered_id=$null;delivery_id=$null;sending_id=$null}
+    @{version=1;conversation_id='';text='';recipients=@();attachment=$null;attachments=@();recovered_id=$null;delivery_id=$null;sending_id=$null}
 }
 
 function ConvertTo-WpfDraft($value) {
@@ -87,6 +111,12 @@ function ConvertTo-WpfDraft($value) {
         $seenIds[$r.id] = $true
         @{id=$r.id;fingerprint=[string]$r.fingerprint}
     })
+    if ($value.conversation_id) {
+        if ($value.conversation_id -isnot [string] -or $value.conversation_id -cnotmatch '\A(?:all|board|[0-9A-F]{8})\z') {
+            throw 'Некоректна розмова.'
+        }
+        $draft.conversation_id = $value.conversation_id
+    }
     if ($null -ne $value.attachment) {
         $f = $value.attachment
         if (!(Test-ChatAttachmentName $f.Name) -or $f.Path -isnot [string] -or
@@ -107,6 +137,19 @@ function ConvertTo-WpfDraft($value) {
     $draft
 }
 
+function Get-WpfTargetRows($record) {
+    $retrySource = $false
+    if ($record.digest -and $record.id -cmatch $chatUuid -and @($record.targets | Where-Object { Test-ChatRetryState $_ }).Count) {
+        $retrySource = [IO.File]::Exists((Join-Path $MailboxRoot "outbox/$($record.id).json")) -or
+            [IO.File]::Exists((Join-Path $MailboxRoot "failed/$($record.id).json"))
+    }
+    foreach ($t in $record.targets) {
+        @{id=$t.id;name=$(if ($t.name) {$t.name} else {$t.id});state=$t.state;file_bytes=[long]$t.file_bytes
+          file_total=$t.file_total;bytes_per_second=[double]$t.bytes_per_second;can_cancel=[bool]($record.items -and $t.state -ceq 'pending')
+          text_error=$t.text_error;file_error=$t.file_error;file_phase=$t.file_phase;can_retry=[bool]($retrySource -and (Test-ChatRetryState $t))}
+    }
+}
+
 function Get-WpfDelivery($id) {
     Assert-WpfUuid $id
     $path = Join-Path $MailboxRoot "deliveries/$id.json"
@@ -125,11 +168,7 @@ function Get-WpfDelivery($id) {
     }
     $record = Read-ChatObject $path 2MB
     if ($record.id -cne $id) { throw 'Невідома доставка.' }
-    @{id=$id;targets=@(foreach ($t in $record.targets) {
-        @{id=$t.id;name=$(if ($t.name) {$t.name} else {$t.id});state=$t.state;file_bytes=[long]$t.file_bytes
-          file_total=$t.file_total;bytes_per_second=[double]$t.bytes_per_second;can_cancel=[bool]($record.items -and $t.state -ceq 'pending')
-          file_error=$t.file_error;file_phase=$t.file_phase;can_retry=[bool]($record.digest -and (Test-ChatRetryState $t))}
-    })}
+    @{id=$id;targets=@(Get-WpfTargetRows $record)}
 }
 
 function Read-WpfDraft {
@@ -186,17 +225,21 @@ function Read-WpfDraft {
     $draft
 }
 
-function Get-WpfRecovery {
+function Get-WpfRecovery([string]$id) {
+    if ($id) { Assert-WpfUuid $id }
     $draft = Read-WpfDraft
     if ($draft.text -or $draft.attachment -or $draft.attachments) { throw 'Спершу завершіть поточну чернетку.' }
     foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $MailboxRoot failed) -Filter '*.json' -File | Sort-Object LastWriteTimeUtc)) {
-        if ($file.BaseName -cnotmatch $chatUuid) { continue }
+        if ($file.BaseName -cnotmatch $chatUuid -or ($id -and $id -cne $file.BaseName)) { continue }
         $msg = Read-ChatObject $file.FullName 2MB
         if ($msg.id -cne $file.BaseName -or $msg.text -isnot [string]) { continue }
         $draft = New-WpfDraft
         $draft.delivery_id = $msg.id
         $journal = Join-Path $MailboxRoot "deliveries/$($msg.id).json"
-        if ([IO.File]::Exists($journal) -and (Read-ChatObject $journal 2MB).digest) { return $draft }
+        if ([IO.File]::Exists($journal) -and (Read-ChatObject $journal 2MB).digest) {
+            if ($id) { throw 'Скористайтеся повтором для окремого отримувача.' }
+            return $draft
+        }
         $draft.recovered_id = $msg.id
         $draft.text = $msg.text
         if ($msg.sources) { $draft.attachments = @($msg.sources) }
@@ -206,6 +249,7 @@ function Get-WpfRecovery {
         Write-ChatObject (Join-Path $MailboxRoot 'composer-draft.json') $draft
         return $draft
     }
+    if ($id) { throw 'Повідомлення недоступне для відновлення.' }
     return $draft
 }
 
@@ -257,6 +301,10 @@ function Sync-WpfPublications($stage) {
 function Send-WpfEnvelope($draft,$stage,$replyTo) {
     $id = [guid]::NewGuid().ToString()
     $ids = [string[]]@($draft.recipients | ForEach-Object { $_.id })
+    if ($draft.conversation_id -ceq 'all') { $id = $id.Remove(14,4).Insert(14,'8a11') }
+    elseif ($draft.conversation_id -and $draft.conversation_id -cne (Get-WpfConversationId $id $ids)) {
+        throw 'Перевірте отримувачів розмови.'
+    }
     if (!$ids.Count) { throw 'Оберіть отримувача.' }
     foreach ($folder in 'outbox','deliveries','outgoing-attachments') {
         $dir = Join-Path $MailboxRoot $folder
@@ -371,6 +419,25 @@ function Get-WpfReceivedItems($m) {
     }
 }
 
+function Get-WpfOutgoingItemPath([string]$id,[int]$index) {
+    Assert-WpfUuid $id
+    $record = Read-ChatObject (Join-Path $MailboxRoot "deliveries/$id.json") 2MB
+    $sources = $record.local_sources
+    if ($record.id -cne $id -or $sources -isnot [array] -or $index -lt 0 -or $index -ge $sources.Count -or
+        $record.items.Count -ne $sources.Count) { throw 'Вкладення недоступне.' }
+    $original = @{text=$record.text;recipient_ids=@($record.targets | ForEach-Object id);sources=$sources}
+    if (!$record.digest -or $record.digest -cne (Get-ChatDraftDigest $original)) { throw 'Пошкоджено запис доставки.' }
+    $source = $sources[$index]
+    $item = $record.items[$index]
+    $kind = if ($source.Kind -ceq 'folder') { 'directory' } else { 'file' }
+    if ($item.name -cne $source.Name -or $item.kind -cne $kind) { throw 'Вкладення недоступне.' }
+    $current = New-ChatSourceReferences $MailboxRoot @($source)
+    if ($current.mtime -ne $source.mtime -or $current.size -ne $source.size -or $current.Path -cne $source.Path) {
+        throw 'Джерело вкладення змінилося.'
+    }
+    $current.Path
+}
+
 function Get-WpfJournal {
     $unread = Get-UnreadJournalIds
     $files = @(Get-JournalFiles | Where-Object { $_.BaseName -cmatch $chatUuid -and $_.Length -le 2MB -and
@@ -382,16 +449,107 @@ function Get-WpfJournal {
                 if ($m.targets[$index].state -ceq 'cancelled') { $m.status[$index] = "$($m.targetNames[$index]) — скасовано" }
             }
         }
+        $record = $null
         $items = if (!$outgoing) { Get-WpfReceivedItems $m } else {
             $journal = Join-Path $MailboxRoot "deliveries/$($m.id.Substring(5)).json"
-            if ([IO.File]::Exists($journal)) { (Read-ChatObject $journal 2MB).items }
+            if ([IO.File]::Exists($journal)) {
+                $record = Read-ChatObject $journal 2MB
+                if ($record.id -ceq $m.id.Substring(5)) {
+                    for ($i=0; $i -lt $record.items.Count; $i++) {
+                        $item = $record.items[$i]
+                        if ((Test-ChatAttachmentName $item.name) -and $item.kind -cin 'file','directory') {
+                            $row = @{name=$item.name;kind=$item.kind}
+                            if ($record.local_sources.Count -eq $record.items.Count -and $record.local_sources[$i].Name -ceq $item.name) {
+                                $row.key = [string]$i
+                            }
+                            $row
+                        }
+                    }
+                } else { $record = $null }
+            }
         }
         $file = !$outgoing -and (Test-ChatAttachmentDescriptor $m.attachment)
-        @{id=$m.id;sender_name=$m.sender_name;text=$m.text;received=$m.received.ToString('o')
+        $rawId = if ($outgoing) { $m.id.Substring(5) } else { $m.id }
+        $targets = if ($outgoing) {
+            if ($record) { Get-WpfTargetRows $record } else { Get-WpfTargetRows @{targets=$m.targets} }
+        }
+        $recover = $outgoing -and !$record.digest -and [IO.File]::Exists((Join-Path $MailboxRoot "failed/$rawId.json"))
+        @{id=$m.id;can_recover=[bool]$recover;conversation_id=(Get-WpfConversationId $rawId $m.peers);outgoing=$outgoing;targets=@($targets | Where-Object {$_});sender_name=$m.sender_name;text=$m.text;received=$m.received.ToString('o')
           peers=@($m.peers);targetNames=@($m.targetNames);status=@($m.status | Where-Object {$_})
           missingText=[bool]$m.missingText;unread=$unread.ContainsKey($m.id);has_file=[bool]($file -or (!$outgoing -and $items));items=@($items | Where-Object {$_})
           attachment_name=$(if ($outgoing) {$m.attachment_name} elseif ($file) {$m.attachment.name})}
     })}
+}
+
+function New-WpfConversationRow($id,$name,$recipients) {
+    @{id=$id;name=$name;kind=$(if ($id -ceq 'all') {'group'} else {'direct'})
+      recipient_ids=@($recipients);unread=0;color=(Get-WpfConversationColor $id)}
+}
+
+function Get-WpfSavedConversations {
+    $dir = Join-Path $MailboxRoot 'conversations'
+    Assert-AgentPlainPath $dir
+    if (![IO.Directory]::Exists($dir)) { return }
+    foreach ($file in [IO.Directory]::EnumerateFiles($dir,'*.json')) {
+        $id = [IO.Path]::GetFileNameWithoutExtension($file)
+        if ($id -cnotmatch '\A(?:all|board|[0-9A-F]{8})\z') { continue }
+        try { $saved = Read-ChatObject $file } catch { continue }
+        if ($id -ceq $saved.id -and $saved.name -is [string]) {
+            New-WpfConversationRow $id $saved.name @($saved.recipient_ids)
+        }
+    }
+}
+
+function Save-WpfConversation([string]$selection) {
+    if (!$selection -or $selection.Length -gt 256) { throw 'Некоректна розмова.' }
+    $roster = Get-WpfSeatRoster
+    if ($selection -ceq 'all') {
+        $id = 'all'
+        $ids = @($roster.seats | Where-Object { $_.enabled -and $_.id -cne 'board' } | ForEach-Object id)
+    } else {
+        if (!$selection.TrimStart().StartsWith('[')) { throw 'Некоректна розмова.' }
+        $ids = @(ConvertFrom-Json -InputObject $selection | ForEach-Object { $_ })
+        if (!$ids.Count -or $ids.Count -gt 13) { throw 'Некоректна розмова.' }
+        $unique = @{}
+        foreach ($target in $ids) {
+            if ($target -isnot [string] -or $target -cnotmatch '\A(?:board|[0-9A-F]{8})\z' -or
+                $target -ceq $roster.self_id -or $unique.ContainsKey($target) -or $roster.seats.id -cnotcontains $target) {
+                throw 'Невідомий отримувач.'
+            }
+            $unique[$target] = $true
+        }
+        $id = Get-WpfConversationId '' $ids
+    }
+    $name = if ($id -ceq 'all') { 'Усі' } else { ($roster.seats | Where-Object id -ceq $id).name }
+    $dir = Join-Path $MailboxRoot 'conversations'
+    Assert-AgentPlainPath $dir
+    [void][IO.Directory]::CreateDirectory($dir)
+    Write-ChatObject (Join-Path $dir "$id.json") (New-WpfConversationRow $id $name $ids)
+    @{id=$id}
+}
+
+function Get-WpfConversationSnapshot {
+    $roster = Get-WpfSeatRoster
+    $threads = @{}
+    foreach ($saved in (Get-WpfSavedConversations)) { $threads[$saved.id] = $saved }
+    $ids = @($roster.seats | Where-Object { $_.enabled -and $_.id -cne 'board' } | ForEach-Object id)
+    $threads['all'] = New-WpfConversationRow 'all' 'Усі' $ids
+    foreach ($seat in $roster.seats) {
+        if ($seat.id -and $seat.id -cne $roster.self_id) {
+            $threads[$seat.id] = New-WpfConversationRow $seat.id $seat.name @($seat.id)
+        }
+    }
+    $messages = (Get-WpfJournal).messages
+    $unread = 0
+    foreach ($m in $messages) {
+        $id = $m.conversation_id
+        if (!$threads.ContainsKey($id)) {
+            $name = if ($m.outgoing) { $m.targetNames[0] } else { $m.sender_name }
+            $threads[$id] = New-WpfConversationRow $id $name @($id)
+        }
+        if ($m.unread -and !$m.outgoing) { $threads[$id].unread++; $unread++ }
+    }
+    @{messages=$messages;conversations=@($threads.Values | Sort-Object { $_.id });unread_count=$unread}
 }
 
 function Get-WpfNextInbox {
@@ -400,7 +558,7 @@ function Get-WpfNextInbox {
         if ($id -cnotmatch $chatUuid -or [IO.File]::Exists((Join-Path $MailboxRoot "seen/$id.json"))) { continue }
         try { $m = Get-WpfIncoming $id } catch { continue }
         $hasFile = Test-ChatAttachmentDescriptor $m.attachment
-        return @{message=@{id=$id;sender_name=$m.sender_name;text=$m.text;has_file=[bool]($hasFile -or $m.attachments);items=@(Get-WpfReceivedItems $m)
+        return @{message=@{id=$id;conversation_id=(Get-WpfConversationId $id @($m.sender_id));sender_name=$m.sender_name;text=$m.text;has_file=[bool]($hasFile -or $m.attachments);items=@(Get-WpfReceivedItems $m)
             attachment_name=$(if ($hasFile) {$m.attachment.name});can_reply=(Test-WpfReplySender $m)}}
     }
     @{message=$null}
@@ -437,7 +595,7 @@ function Invoke-WpfChatAction {
     $lock = $null
     try {
         $arity = @{'composer-roster'=0;'composer-load'=0;'composer-clear'=0;'composer-save'=1;'composer-send'=1
-            'composer-delivery'=1;'composer-recover'=0;'composer-retry'=2;'composer-cancel'=2;ItemPath=2;IncomingProgress=0;Journal=0;InboxNext=0;InboxShown=1
+            ConversationSnapshot=0;ConversationEnsure=1;'composer-recover-id'=1;'composer-delivery'=1;'composer-recover'=0;'composer-retry'=2;'composer-cancel'=2;ItemPath=2;IncomingProgress=0;Journal=0;InboxNext=0;InboxShown=1
             MarkRead=1;UnreadCount=0;Reply=2;FilePath=1;peers=0;approve=5;diagnostic=2;probe=1
             'update-status'=0;'update-check'=0;restart=0;'board-pair'=0}
         if (!$arity.ContainsKey($Action) -or $Arguments.Count -ne $arity[$Action]) { throw 'Некоректна команда або аргументи.' }
@@ -449,7 +607,7 @@ function Invoke-WpfChatAction {
         }
         $data = @{}
         $stage = Join-Path $MailboxRoot 'wpf-pending'
-        if ($Action -in 'composer-save','composer-clear','composer-send','composer-load','composer-recover','Reply') {
+        if ($Action -in 'composer-save','composer-clear','composer-send','composer-load','composer-recover','composer-recover-id','ConversationEnsure','Reply') {
             Assert-AgentPlainPath $stage
             [void][IO.Directory]::CreateDirectory($stage)
             $lockPath = Join-Path $stage 'writer.lock'
@@ -458,8 +616,9 @@ function Invoke-WpfChatAction {
             Sync-WpfPublications $stage
         }
         switch ($Action) {
-            'composer-roster' { $data = Get-WpfSeatRoster }
+            'composer-roster' { $data = Get-WpfSeatRoster -WithUnread }
             'composer-load' { $data = Read-WpfDraft }
+            'composer-recover-id' { Assert-WpfUuid $first; $data = Get-WpfRecovery $first }
             'composer-recover' { $data = Get-WpfRecovery }
             'composer-clear' {
                 $path = Join-Path $MailboxRoot 'composer-draft.json'
@@ -478,14 +637,23 @@ function Invoke-WpfChatAction {
             'IncomingProgress' {
                 $path = Join-Path $MailboxRoot 'incoming-progress.json'
                 $data = if ([IO.File]::Exists($path)) { Read-ChatObject $path 2MB } else { @{transfers=@()} }
+                foreach ($transfer in $data.transfers) {
+                    $transfer | Add-Member NoteProperty conversation_id (Get-WpfConversationId $transfer.id @($transfer.sender_id)) -Force
+                }
             }
             'ItemPath' {
                 if ($second -cnotmatch '\A(?:0|[1-9][0-9]{0,4})\z') { throw 'Невідоме вкладення.' }
+                if ($first -and $first.StartsWith('sent-',[StringComparison]::Ordinal)) {
+                    $data = @{path=(Get-WpfOutgoingItemPath $first.Substring(5) ([int]$second))}
+                    break
+                }
                 $m = Get-WpfIncoming $first
                 $path = Get-ChatReceivedItemPath $m ([int]$second)
                 if (!$path) { throw 'Вкладення недоступне.' }
                 $data = @{path=$path}
             }
+            'ConversationEnsure' { $data = Save-WpfConversation $first }
+            'ConversationSnapshot' { $data = Get-WpfConversationSnapshot }
             'Journal' { $data = Get-WpfJournal }
             'UnreadCount' { $data = @{count=(Get-UnreadJournalIds).Count} }
             'InboxNext' { $data = Get-WpfNextInbox }

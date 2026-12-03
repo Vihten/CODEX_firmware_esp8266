@@ -33,6 +33,14 @@ Discovery supplies candidates. The tray requires explicit fingerprint
 approval before a discovered PC can receive text. Trust changes require a new
 verification. See [Office chat](OFFICE_CHAT.md) for the reimage procedure.
 
+The messenger identifies conversations by peer ID, `all` for office broadcasts,
+and `board` for display-only messages. A direct conversation can also include
+the board as a delivery target. Explicit broadcasts use fresh random UUIDs
+with the application UUIDv8 field `8a11`. Older peers carry these IDs unchanged.
+An incoming legacy message with no group marker appears under its sender.
+Opening a notification and reading a message have separate receipts. The
+unread badge and conversation counts use the local read markers.
+
 The board recipient has ID `board`. Board pairing uses the confirmed telemetry
 endpoint and a separate per-user key. The tray displays the PC ID and key on
 request and opens the controller approval page with only the client ID in its

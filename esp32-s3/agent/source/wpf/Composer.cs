@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -28,25 +28,37 @@ namespace OfficeChat {
         sealed class ComposerReceipt {
             public DockPanel Row;
             public TextBlock Label;
-            public Button Retry;
+            public Button Retry, Cancel;
         }
 
+        sealed class ComposerDialogOwner : System.Windows.Forms.IWin32Window {
+            public IntPtr Handle {get;set;}
+        }
+
+        sealed class ComposerSource {
+            public string Path, Name, Kind;
+            public bool Available;
+            public TextBlock Label;
+        }
+
+        readonly List<ComposerSource> composerSources=new List<ComposerSource>();
+        StackPanel composerFiles;
         Window composerWindow;
         StackPanel composerEditor, composerReceipts;
         TextBox composerText;
-        TextBlock composerStatus, composerFile, composerCount, composerHint, composerHeading;
+        TextBlock composerStatus, composerCount, composerHint, composerHeading;
         Button composerWrite, composerResults;
         bool composerExpanded;
-        Button composerSend, composerClear, composerAttach, composerRemove, composerAll, composerPeersOnly;
+        Button composerSend, composerClear, composerAttach, composerFolder, composerAll, composerPeersOnly;
         Button composerReload;
         DispatcherTimer composerDebounce;
         readonly List<ComposerSeat> composerSeats = new List<ComposerSeat>();
         readonly Dictionary<string,string> composerSelection = new Dictionary<string,string>(StringComparer.Ordinal);
         readonly Dictionary<string,ComposerReceipt> composerRows = new Dictionary<string,ComposerReceipt>();
         readonly HashSet<string> composerDelivered = new HashSet<string>();
-        string composerPath, composerFileName, composerOrigin, composerDelivery;
+        string composerOrigin, composerDelivery;
         bool composerLoaded, composerBusy, composerPolling, composerRosterReady, composerApplying, composerSyncingSeats;
-        bool composerDirty, composerSaving, composerFileAvailable, composerProbing, composerExit, composerCommitPending;
+        bool composerDirty, composerSaving, composerProbing, composerExit, composerCommitPending;
         int composerVersion, composerEpoch;
         Task composerTail = Task.FromResult(0);
 
@@ -259,41 +271,46 @@ namespace OfficeChat {
                     if (composerSend.IsEnabled) SendComposer();
                 }
             };
-            composerText.AllowDrop=true;
-            composerText.PreviewDragOver += delegate(object sender,DragEventArgs e) {
-                e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) && !composerBusy
-                    ? DragDropEffects.Copy : DragDropEffects.None;
+            composerWindow.AllowDrop=true;
+            DragEventHandler drag=delegate(object sender,DragEventArgs e) {
+                if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+                e.Effects=composerLoaded && !composerBusy && !composerSelection.ContainsKey("board")
+                    ? e.AllowedEffects & DragDropEffects.Copy : DragDropEffects.None;
                 e.Handled=true;
             };
-            composerText.PreviewDrop += delegate(object sender,DragEventArgs e) {
-                e.Handled=true;
-                var paths = e.Data.GetData(DataFormats.FileDrop) as string[];
-                if (paths!=null && paths.Length==1) ChooseComposerFile(paths[0]);
-                else composerStatus.Text="Перетягніть один файл.";
+            composerWindow.PreviewDragEnter+=drag;
+            composerWindow.PreviewDragOver+=drag;
+            composerWindow.PreviewDrop+=delegate(object sender,DragEventArgs e) {
+                if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+                drag(sender,e);
+                if (e.Effects==DragDropEffects.Copy) {
+                    var paths=e.Data.GetData(DataFormats.FileDrop) as string[];
+                    if (paths!=null) ChooseComposerSources(paths);
+                }
             };
-            var fileRow=new DockPanel {Background=Tone("#E4F1EE",SystemColors.ControlBrush)};
-            composerRemove=ComposerGlyph("Прибрати файл","M3,3 L13,13 M13,3 L3,13",delegate {
-                composerPath=composerFileName=null;
-                composerFileAvailable=false;
-                ComposerEdited();
-            });
-            DockPanel.SetDock(composerRemove,Dock.Right);
-            fileRow.Children.Add(composerRemove);
-            composerFile=ComposerLabel("",Muted);
-            fileRow.Children.Add(composerFile);
-            composerEditor.Children.Add(fileRow);
+            composerFiles=new StackPanel {Background=Tone("#E4F1EE",SystemColors.ControlBrush)};
+            composerEditor.Children.Add(composerFiles);
 
             var line=new Border {Height=1,Background=Tone("#879491",SystemColors.WindowTextBrush),
                 Margin=new Thickness(12,0,8,4)};
             composerText.GotKeyboardFocus+=delegate {line.Height=2;line.Background=Accent;};
             composerText.LostKeyboardFocus+=delegate {line.Height=1;line.Background=Tone("#879491",SystemColors.WindowTextBrush);};
             composerEditor.Children.Add(line);
-            composerAttach=ComposerGlyph("Додати файл…","M5,11 L11,3 C14,-1 19,3 16,7 L8,17 C4,22 -2,17 2,12 L10,2 M5,13 L12,4",delegate {
-                var picker=new OpenFileDialog {Multiselect=false,CheckFileExists=true};
-                if (picker.ShowDialog(composerWindow)==true) ChooseComposerFile(picker.FileName);
+            composerAttach=ComposerGlyph("Додати файли…","M5,11 L11,3 C14,-1 19,3 16,7 L8,17 C4,22 -2,17 2,12 L10,2 M5,13 L12,4",delegate {
+                var picker=new OpenFileDialog {Multiselect=true,CheckFileExists=true};
+                if (picker.ShowDialog(composerWindow)==true) ChooseComposerSources(picker.FileNames);
             });
             ComposerId(composerAttach,"AttachFile");
             glyphs.Children.Add(composerAttach);
+            composerFolder=ComposerGlyph("Додати папку…","M1,4 L7,4 L9,6 L18,6 L18,16 L1,16 Z",delegate {
+                var owner=new ComposerDialogOwner {Handle=new System.Windows.Interop.WindowInteropHelper(composerWindow).Handle};
+                using (var picker=new System.Windows.Forms.FolderBrowserDialog {Description="Оберіть папку",ShowNewFolderButton=false}) {
+                    if (picker.ShowDialog(owner)==System.Windows.Forms.DialogResult.OK)
+                        ChooseComposerSources(new[] {picker.SelectedPath});
+                }
+            });
+            ComposerId(composerFolder,"AttachFolder");
+            glyphs.Children.Add(composerFolder);
             var emojiMenu=new ContextMenu();
             var emojiButton=ComposerGlyph("Емодзі","M9,1 A8,8 0 1 1 8.99,1 M5,10 Q9,16 13,10 M6,6 L6.2,6 M12,6 L12.2,6",
                 delegate {emojiMenu.IsOpen=true;});
@@ -397,13 +414,13 @@ namespace OfficeChat {
                     composerLoaded=true;
                 }
                 if (recover) {
-                    if (composerText.Text.Length>0 || composerFileName!=null || composerSelection.Count>0) {
+                    if (composerText.Text.Length>0 || composerSources.Count>0 || composerSelection.Count>0) {
                         composerStatus.Text="Спершу завершіть поточну чернетку.";
                     } else {
                         var data=await ComposerWork(delegate { return Call("composer-recover"); });
                         ApplyComposerDraft(data);
                         composerStatus.Text=String.IsNullOrEmpty(composerDelivery) && String.IsNullOrEmpty(composerOrigin) &&
-                            composerText.Text.Length==0 && composerFileName==null
+                            composerText.Text.Length==0 && composerSources.Count==0
                             ? "Немає повідомлень для відновлення." : "Перевірте результати перед повторним надсиланням.";
                     }
                 }
@@ -420,17 +437,21 @@ namespace OfficeChat {
                     string id=Detail(item,"id"), pin=Detail(item,"fingerprint");
                     if (ValidComposerIdentity(id,pin)) composerSelection[id]=pin;
                 }
-                object value;
-                var file=data.TryGetValue("attachment",out value) ? value as Dictionary<string,object> : null;
-                composerFileName=file==null ? null : Detail(file,"Name");
-                composerPath=file==null ? null : Detail(file,"Path");
+                composerSources.Clear();
+                composerFiles.Children.Clear();
+                var sources=DetailRows(data,"attachments").ToList();
+                object legacy;
+                if (sources.Count==0 && data.TryGetValue("attachment",out legacy) && legacy is Dictionary<string,object>)
+                    sources.Add((Dictionary<string,object>)legacy);
+                foreach (var source in sources)
+                    AddComposerSource(new ComposerSource {Path=Detail(source,"Path"),Name=Detail(source,"Name"),
+                        Kind=Detail(source,"Kind")=="folder" ? "folder" : "file"});
                 composerOrigin=Detail(data,"recovered_id");
                 SetComposerDelivery(Detail(data,"delivery_id"));
                 if (String.IsNullOrEmpty(composerDelivery)) SetComposerDelivery(composerOrigin);
-                composerFileAvailable=false;
                 composerDirty=false;
                 composerVersion++;
-                if (composerText.Text.Length>0 || composerFileName!=null || composerSelection.Count>0 || !String.IsNullOrEmpty(composerDelivery)) composerExpanded=true;
+                if (composerText.Text.Length>0 || composerSources.Count>0 || composerSelection.Count>0 || !String.IsNullOrEmpty(composerDelivery)) composerExpanded=true;
             } finally { composerApplying=false; }
         }
 
@@ -440,7 +461,7 @@ namespace OfficeChat {
 
         bool CanSelectSeat(ComposerSeat seat) {
             return composerLoaded && !composerBusy && composerRosterReady && seat.Eligible &&
-                !(seat.Id=="board" && composerFileName!=null) &&
+                !(seat.Id=="board" && composerSources.Count>0) &&
                 !(composerOrigin==composerDelivery && composerDelivered.Contains(seat.Id));
         }
 
@@ -468,15 +489,12 @@ namespace OfficeChat {
                 if (chosen) selected++;
             } } finally { composerSyncingSeats=false; }
             composerPeersOnly.IsEnabled=anyPeer;
-            composerAll.IsEnabled=anySeat && composerFileName==null;
-            composerClear.IsEnabled=editable && (composerText.Text.Length>0 || composerFileName!=null ||
+            composerAll.IsEnabled=anySeat && composerSources.Count==0;
+            composerClear.IsEnabled=editable && (composerText.Text.Length>0 || composerSources.Count>0 ||
                 composerSelection.Count>0 || !String.IsNullOrEmpty(composerOrigin));
             composerAttach.IsEnabled=editable && !composerSelection.ContainsKey("board");
-            bool hasFile=composerFileName!=null;
-            composerRemove.Visibility=hasFile ? Visibility.Visible : Visibility.Collapsed;
-            composerFile.Visibility=composerRemove.Visibility;
-            composerFile.Text=hasFile ? (composerFileAvailable ? composerFileName : "Файл недоступний — "+composerFileName) : "";
-            composerFile.ToolTip=composerPath;
+            bool hasFile=composerSources.Count>0;
+            composerFolder.IsEnabled=composerAttach.IsEnabled;
             string body=composerText.Text.Replace("\r\n","\n");
             int bytes=Encoding.UTF8.GetByteCount(body);
             composerHint.Visibility=body.Length==0 ? Visibility.Visible : Visibility.Collapsed;
@@ -492,7 +510,7 @@ namespace OfficeChat {
             composerCount.Text=bytes+" / 512 Б";
             composerSend.IsEnabled=editable && selected>0 && selected==composerSelection.Count && bytes<=512 &&
                 !Regex.IsMatch(body,@"[\x00-\x09\x0b-\x1f\x7f]") &&
-                (hasFile ? composerFileAvailable : !String.IsNullOrWhiteSpace(body));
+                (hasFile ? composerSources.All(f=>f.Available) : !String.IsNullOrWhiteSpace(body));
             composerReload.Visibility=!composerLoaded && !composerBusy ? Visibility.Visible : Visibility.Collapsed;
         }
 
@@ -500,7 +518,7 @@ namespace OfficeChat {
             var data=new Dictionary<string,object> {
                 {"text",composerText.Text},
                 {"recipients",composerSelection.Select(p=>new {id=p.Key,fingerprint=p.Value}).ToArray()},
-                {"attachment",composerFileName==null ? null : new {Path=composerPath,Name=composerFileName}},
+                {"attachments",composerSources.Select(f=>new {f.Path,f.Name,f.Kind}).ToArray()},
                 {"recovered_id",composerOrigin},{"delivery_id",composerDelivery}
             };
             return new JavaScriptSerializer().Serialize(data);
@@ -541,48 +559,77 @@ namespace OfficeChat {
             composerTail.GetAwaiter().GetResult();
         }
 
-        async void ChooseComposerFile(string path) {
-            if (composerBusy || !composerLoaded || composerSelection.ContainsKey("board")) return;
+        void AddComposerSource(ComposerSource source) {
+            composerSources.Add(source);
+            var row=new DockPanel();
+            var remove=ComposerGlyph("Прибрати · "+source.Name,"M3,3 L13,13 M13,3 L3,13",delegate {
+                composerSources.Remove(source);
+                composerFiles.Children.Remove(row);
+                ComposerEdited();
+            });
+            DockPanel.SetDock(remove,Dock.Right);
+            row.Children.Add(remove);
+            source.Label=ComposerLabel("",Muted);
+            source.Label.Margin=new Thickness(12,0,4,0);
+            source.Label.ToolTip=source.Path;
+            UpdateSourceLabel(source);
+            row.Children.Add(source.Label);
+            composerFiles.Children.Add(row);
+        }
+
+        static void UpdateSourceLabel(ComposerSource source) {
+            source.Label.Text=(source.Available ? "" : "Недоступно · ")+
+                (source.Kind=="folder" ? "Папка · " : "")+source.Name;
+        }
+
+        ComposerSource InspectComposerSource(string path) {
+            string full=Path.GetFullPath(path);
+            string draft=Path.Combine(Root,"composer-draft.json");
+            if (full.StartsWith(@"\\.\",StringComparison.Ordinal) || full.StartsWith(@"\\?\",StringComparison.Ordinal) ||
+                String.Equals(full,draft,StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(full,draft+".new",StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Оберіть інший файл або папку.");
+            if (String.Equals(Path.GetPathRoot(full).TrimEnd('\\'),full.TrimEnd('\\'),StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Оберіть папку на диску.");
+            bool folder=Directory.Exists(full);
+            if (!folder && !File.Exists(full)) throw new IOException("Вкладення недоступне: "+path);
+            full=full.TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);
+            string name=Path.GetFileName(full);
+            if (String.IsNullOrEmpty(name)) throw new IOException("Оберіть папку на диску.");
+            return new ComposerSource {Path=full,Name=name,Kind=folder ? "folder" : "file",Available=true};
+        }
+
+        async void ChooseComposerSources(string[] paths) {
+            if (composerBusy || !composerLoaded || composerExit || composerSelection.ContainsKey("board")) return;
             composerBusy=true;
             UpdateComposerControls();
             try {
-                var file=await Task.Run(delegate {
-                    var info=new FileInfo(path);
-                    if (!info.Exists) throw new IOException("Файл недоступний. Оберіть інший.");
-                    if (info.Length>100L*1024*1024) throw new IOException("Оберіть файл розміром до 100 МіБ.");
-                    if (info.Name.Length>120) throw new IOException("Скоротіть назву файлу до 120 символів.");
-                    string draftStore=Path.GetFullPath(Path.Combine(Root,"composer-draft.json"));
-                    if (info.FullName.StartsWith(@"\\.\",StringComparison.Ordinal) ||
-                        info.FullName.StartsWith(@"\\?\",StringComparison.Ordinal) ||
-                        String.Equals(info.FullName,draftStore,StringComparison.OrdinalIgnoreCase) ||
-                        String.Equals(info.FullName,draftStore+".new",StringComparison.OrdinalIgnoreCase))
-                        throw new IOException("Оберіть інший файл.");
-                    return info;
-                });
+                var sources=await Task.Run(delegate { return paths.Select(InspectComposerSource).ToList(); });
                 if (composerExit) return;
-                composerPath=file.FullName;
-                composerFileName=file.Name;
-                composerFileAvailable=true;
+                var existing=new HashSet<string>(composerSources.Select(f=>f.Path),StringComparer.OrdinalIgnoreCase);
+                foreach (var source in sources)
+                    if (existing.Add(source.Path)) AddComposerSource(source);
                 composerStatus.Text="";
                 composerBusy=false;
+                ExpandComposer(true);
                 ComposerEdited();
-                composerText.Focus();
             } catch (Exception ex) { composerStatus.Text=ex.GetBaseException().Message; }
             finally { composerBusy=false; UpdateComposerControls(); FlushComposerEdits(); }
         }
 
         async void ProbeComposerFile() {
-            string path=composerPath;
-            if (composerProbing || String.IsNullOrEmpty(path)) return;
+            if (composerProbing || composerSources.Count==0) return;
+            var sources=composerSources.ToArray();
             composerProbing=true;
             try {
-                bool available=await Task.Run(delegate {
-                    var file=new FileInfo(path);
-                    return file.Exists && file.Length<=100L*1024*1024;
-                });
-                if (composerPath==path) composerFileAvailable=available;
-            } catch (Exception) { if (composerPath==path) composerFileAvailable=false; }
-            finally { composerProbing=false; UpdateComposerControls(); }
+                var available=await Task.Run(delegate { return sources.Select(f=>f.Kind=="folder"
+                    ? Directory.Exists(f.Path) : File.Exists(f.Path)).ToArray(); });
+                for (int i=0;i<sources.Length;i++) {
+                    if (sources[i].Available==available[i]) continue;
+                    sources[i].Available=available[i];
+                    UpdateSourceLabel(sources[i]);
+                }
+            } finally { composerProbing=false; UpdateComposerControls(); }
         }
 
         async void ClearComposer() {
@@ -605,8 +652,10 @@ namespace OfficeChat {
             try {
                 composerText.Clear();
                 composerSelection.Clear();
-                composerPath=composerFileName=composerOrigin=null;
-                composerFileAvailable=composerDirty=false;
+                composerSources.Clear();
+                composerFiles.Children.Clear();
+                composerOrigin=null;
+                composerDirty=false;
                 composerVersion++;
             } finally { composerApplying=false; }
         }
@@ -702,7 +751,7 @@ namespace OfficeChat {
             }
             if (composerRosterReady) {
                 var invalid=composerSelection.Where(p=>!composerSeats.Any(s=>s.Eligible && s.Id==p.Key && s.Pin==p.Value) ||
-                    (p.Key=="board" && composerFileName!=null)).Select(p=>p.Key).ToArray();
+                    (p.Key=="board" && composerSources.Count>0)).Select(p=>p.Key).ToArray();
                 if (invalid.Length>0) {
                     foreach (string id in invalid) composerSelection.Remove(id);
                     composerStatus.Text="Вибір отримувачів змінився. Перевірте його перед надсиланням.";
@@ -732,18 +781,29 @@ namespace OfficeChat {
             string label;
             switch (state) {
                 case "delivered": label="доставлено"; break;
+                case "canceled": case "cancelled": label="скасовано"; break;
                 case "failed": label="не доставлено"; break;
                 case "uncertain": label="доставку не підтверджено"; break;
                 default: label="очікує"; break;
             }
-            string total=Detail(row,"file_total");
-            if (total.Length>0) {
+            if (state!="failed" && state!="cancelled" && state!="canceled" && state!="delivered") {
                 switch (phase) {
+                    case "waiting": label="очікує"; break;
+                    case "preparing": label="підготовка"; break;
+                    case "verifying": label="перевірка"; break;
                     case "sending": label="надсилання"; break;
                     case "saving": label="очікуємо збереження на ПК"; break;
                     case "receipt": label="отримано підтвердження"; break;
+                    case "cancelled": case "canceled": label="скасовано"; break;
                 }
-                label+=" · "+Detail(row,"file_bytes")+"/"+total+" Б";
+            }
+            long total, completed;
+            if (Int64.TryParse(Detail(row,"file_total"),out total)) {
+                Int64.TryParse(Detail(row,"file_bytes"),out completed);
+                object speed;
+                double rate=row.TryGetValue("bytes_per_second",out speed) && speed!=null
+                    ? Convert.ToDouble(speed,System.Globalization.CultureInfo.InvariantCulture) : 0;
+                label+=" · "+FormatTransferProgress(completed,total,rate);
             }
             string error=Detail(row,"file_error");
             if (state!="delivered" && error.Length>0) {
@@ -775,12 +835,18 @@ namespace OfficeChat {
                     receipt.Retry=ActionButton("Повторити",delegate { RetryComposer(id); });
                     DockPanel.SetDock(receipt.Retry,Dock.Right);
                     receipt.Row.Children.Add(receipt.Retry);
+                    receipt.Cancel=ActionButton("Скасувати",delegate { CancelComposerTransfer(id); });
+                    DockPanel.SetDock(receipt.Cancel,Dock.Right);
+                    receipt.Row.Children.Add(receipt.Cancel);
                     receipt.Row.Children.Add(receipt.Label);
                     composerReceipts.Children.Add(receipt.Row);
                     composerRows[id]=receipt;
                 }
                 receipt.Label.Text=ComposerTargetName(target)+" — "+ComposerReceiptText(target);
                 receipt.Retry.Visibility=ComposerFlag(target,"can_retry") ? Visibility.Visible : Visibility.Collapsed;
+                receipt.Cancel.Visibility=ComposerFlag(target,"can_cancel") ? Visibility.Visible : Visibility.Collapsed;
+                AutomationProperties.SetName(receipt.Cancel,"Скасувати · "+ComposerTargetName(target));
+                ComposerId(receipt.Cancel,"CancelTransfer"+id);
                 AutomationProperties.SetName(receipt.Retry,"Повторити · "+ComposerTargetName(target));
             }
             foreach (string old in composerRows.Keys.Where(id=>!active.Contains(id)).ToArray()) {
@@ -793,6 +859,18 @@ namespace OfficeChat {
                 if (changed) ComposerEdited();
             }
             UpdateComposerControls();
+        }
+
+        async void CancelComposerTransfer(string target) {
+            string id=composerDelivery;
+            ComposerReceipt row;
+            if (String.IsNullOrEmpty(id) || !composerRows.TryGetValue(target,out row) || !row.Cancel.IsEnabled) return;
+            row.Cancel.IsEnabled=false;
+            try {
+                await ComposerWork(delegate { return Call("composer-cancel",id,target); });
+                if (id==composerDelivery) composerStatus.Text="Запит на скасування надіслано.";
+            } catch (Exception ex) { if (id==composerDelivery) composerStatus.Text=ex.GetBaseException().Message; }
+            finally { row.Cancel.IsEnabled=true; PollComposer(); }
         }
 
         readonly HashSet<string> composerRetries=new HashSet<string>();

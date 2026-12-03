@@ -1,4 +1,4 @@
-# Windows PowerShell 5.1. The release builder embeds this file at script scope.
+﻿# Windows PowerShell 5.1. The release builder embeds this file at script scope.
 function Initialize-ChatPeerWire {
     if ('CodexLan.PeerWireV1' -as [type]) { return }
     Add-Type -ReferencedAssemblies System.dll,System.Core.dll,System.Security.dll,System.Web.Extensions.dll -TypeDefinition @'
@@ -53,7 +53,7 @@ public sealed class PeerWireV1 : IDisposable {
     public sealed class Row {
         public string id, name, pin, address;
         public string contact_utc, agent_version, last_error;
-        public bool? file_capable;
+        public bool? file_capable, file2_capable;
         public bool online;
     }
     // Diagnostics only. Claimed fields of rejected beacons are unverified and never
@@ -135,7 +135,7 @@ public sealed class PeerWireV1 : IDisposable {
         public string Name, Pin;
         public IPAddress Route;
         public string Contact, Release, LastError;
-        public bool? Files;
+        public bool? Files, Files2;
         public long InfoStamp;
     }
     readonly Dictionary<string, Binding> trust = new Dictionary<string, Binding>();
@@ -273,6 +273,7 @@ public sealed class PeerWireV1 : IDisposable {
                 receivers[i].Start();
             }
             discovery.Start();
+            stageMaintenance=new Timer(SweepStages,null,60000,60000);
         } catch { Dispose(); throw; }
     }
 
@@ -315,7 +316,7 @@ public sealed class PeerWireV1 : IDisposable {
     }
     public Row[] Roster() {
         lock (gate) return trust.Select(x => new Row {id=x.Key, name=x.Value.Name, pin=x.Value.Pin,
-            contact_utc=x.Value.Contact, agent_version=x.Value.Release, file_capable=x.Value.Files, last_error=x.Value.LastError,
+            contact_utc=x.Value.Contact, agent_version=x.Value.Release, file_capable=x.Value.Files, file2_capable=x.Value.Files2, last_error=x.Value.LastError,
             address=x.Value.Route == null ? null : x.Value.Route.ToString(), online=Find(x.Key,x.Value)!=null}).ToArray();
     }
     public Row[] Candidates() {
@@ -330,7 +331,7 @@ public sealed class PeerWireV1 : IDisposable {
         string data = String.Join("|", Version, id, B64(name), TcpPort.ToString(),
             (reply ? "+" : "") + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(),
             Convert.ToBase64String(cert.RawData));
-        if (info) data += "|" + Release + "|FILE1";
+        if (info) data += "|" + Release + "|FILE2";
         using (RSA key = cert.GetRSAPrivateKey()) {
             byte[] signature = key.SignData(Utf8.GetBytes(data),HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
             return Utf8.GetBytes(data + "|" + Convert.ToBase64String(signature));
@@ -341,7 +342,7 @@ public sealed class PeerWireV1 : IDisposable {
         string data;
         try { data = Utf8.GetString(packet,0,size); } catch (ArgumentException) { return; }
         var p = data.Split('|');
-        bool info = p.Length == 9 && ValidRelease(p[6]) && (p[7] == "FILE1" || p[7] == "NONE");
+        bool info = p.Length == 9 && ValidRelease(p[6]) && (p[7] == "FILE2" || p[7] == "FILE1" || p[7] == "NONE");
         if ((!info && p.Length != 7) || p[0] != Version) return;
         if (p[1] == id) return;
         if (!LocalPeer(source.Address)) {
@@ -398,7 +399,8 @@ public sealed class PeerWireV1 : IDisposable {
                     if (b != null && b.Pin == pin && b.Name == displayName && stamp > b.InfoStamp) {
                         b.InfoStamp = stamp;
                         b.Release = p[6] == "-" ? null : p[6];
-                        b.Files = p[7] == "FILE1";
+                        b.Files = p[7] != "NONE";
+                        b.Files2 = p[7] == "FILE2";
                         b.Contact = DateTime.UtcNow.ToString("o");
                     }
                     return;
@@ -766,14 +768,17 @@ public sealed class PeerWireV1 : IDisposable {
     static void CheckOffer(FileOffer offer,string uuid,string caption) {
         CheckUuid(uuid);
         if (caption!="") CheckMessage(uuid,caption);
-        string leaf = offer.name;
+        CheckLeaf(offer.name);
+        Require(offer.size>=0 && offer.size<=MaxFileBytes && offer.sha256!=null &&
+            Regex.IsMatch(offer.sha256,@"\A[0-9a-f]{64}\z"),"Invalid attachment metadata");
+    }
+    static void CheckLeaf(string leaf) {
         Require(!String.IsNullOrWhiteSpace(leaf) && leaf.Length<=120 && leaf==leaf.Trim() &&
             !leaf.EndsWith(".",StringComparison.Ordinal) && leaf.IndexOfAny(Path.GetInvalidFileNameChars())<0 &&
             !leaf.Any(c=>Char.IsControl(c) || Char.GetUnicodeCategory(c)==UnicodeCategory.Format) &&
             !Regex.IsMatch(leaf,@"\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9\u00b9\u00b2\u00b3]) *(?:\.|\z)",
                 RegexOptions.IgnoreCase|RegexOptions.CultureInvariant),"Invalid attachment name");
-        Require(offer.size>=0 && offer.size<=MaxFileBytes && offer.sha256!=null &&
-            Regex.IsMatch(offer.sha256,@"\A[0-9a-f]{64}\z"),"Invalid attachment metadata");
+
     }
     sealed class FileFailure : IOException {
         public readonly string Reason;
@@ -923,12 +928,16 @@ public sealed class PeerWireV1 : IDisposable {
         }
         return false;
     }
-    bool RecoverFile(FileReceipt receipt,string folder) {
+    bool RecoverFile(FileReceipt receipt,string downloads,ref string folder) {
         string journal=FileJournal(receipt.id);
         var pending = ReadFileRecord<PendingFile>(journal);
         FileInboxSpace();
         if (pending==null) return false;
         MatchFile(pending.receipt,receipt);
+        // FILE1 journals from before the Office Chat subfolder store physical
+        // Downloads paths. Finish those transactions in their original folder.
+        if (String.Equals(Path.GetDirectoryName(pending.temp),downloads,StringComparison.OrdinalIgnoreCase)) folder=downloads;
+        Ordinary(folder);
         string dest = pending.receipt.attachment.path;
         Require((dest==null || String.Equals(Path.GetDirectoryName(dest),folder,StringComparison.OrdinalIgnoreCase)) && String.Equals(Path.GetDirectoryName(pending.temp),folder,StringComparison.OrdinalIgnoreCase) &&
             Regex.IsMatch(Path.GetFileName(pending.temp),@"\A\.lf-[a-f0-9]{32}\.partial\z"),"Invalid attachment journal");
@@ -986,8 +995,10 @@ public sealed class PeerWireV1 : IDisposable {
     void StoreFile(SslStream tls,FileReceipt receipt,Timer deadline) {
         if (DeliveredFile(receipt)) return;
         deadline.Change(FileDeadlineMs,Timeout.Infinite);
-        string folder=DownloadsDirectory(downloadsOverride);
-        if (RecoverFile(receipt,folder)) return;
+        string downloads=DownloadsDirectory(downloadsOverride);
+        string folder=OfficeFolder(downloads);
+        if (RecoverFile(receipt,downloads,ref folder)) return;
+        EnsureFolder(folder);
         tls.ReadTimeout=15000;
         string journal=FileJournal(receipt.id);
         string staging=Path.Combine(folder,".lf-"+Guid.NewGuid().ToString("N")+".partial");
@@ -1027,13 +1038,14 @@ public sealed class PeerWireV1 : IDisposable {
             var p = ReadFrame(tls);
             Require(p.Length>=4 && p[0]==Version && ValidId(p[2]) && p[3]==id, "Invalid recipient or frame");
             var sender = p[2];
-            if (p[1]=="INFO1") {
+            if (p[1]=="INFO1" || p[1]=="INFO2") {
                 Guid request;
                 Require(p.Length==6 && Guid.TryParseExact(p[4],"D",out request),"Invalid diagnostic query");
                 lock (gate) Require(AssertBinding(sender,Fingerprint(tls.RemoteCertificate))==Decode(p[5]),"Sender name mismatch");
-                Frame(tls,Version,"INFO1_ACK",id,sender,p[4],Release,"FILE1");
+                Frame(tls,Version,p[1]+"_ACK",id,sender,p[4],Release,p[1]=="INFO2" ? "FILE2" : "FILE1");
                 return;
             }
+            if (p[1]=="FILE2") { ReceiveBatch(client,tls,p,deadline); return; }
             if (p[1]=="FILE1") { ReceiveFile(tls,p,deadline); return; }
             if (p[1]=="CHIME_QUERY_V2" || p[1]=="CHIME_QUERY" || p[1]=="CHIME") {
                 Require(p.Length==7,"Invalid chime frame");
@@ -1113,7 +1125,7 @@ public sealed class PeerWireV1 : IDisposable {
         return ExchangeCore(recipient,uuid,body,out target,op,device,selectedPin,timeoutMs,null,null);
     }
     string ExchangeCore(string recipient,string uuid,string body,out IPAddress target,string op,string device,string selectedPin,
-                        int timeoutMs,FileStream source,FileOffer offer,Action<string,long> progress=null) {
+                        int timeoutMs,FileStream source,FileOffer offer,Action<string,long> progress=null,BatchTransfer transfer=null) {
         target = null;
         if (op=="SEND") CheckMessage(uuid,body);
         Binding b;
@@ -1127,6 +1139,7 @@ public sealed class PeerWireV1 : IDisposable {
                 Require(loc != null,"Peer offline");
                 endpoint = loc.Endpoint;
                 target = endpoint.Address;
+                if (transfer!=null) { transfer.Check(); transfer.Client=client; }
                 active.Add(client);
             }
             try {
@@ -1139,17 +1152,19 @@ public sealed class PeerWireV1 : IDisposable {
                         string pin = Fingerprint(tls.RemoteCertificate);
                         lock (gate) AssertBinding(recipient,pin);
                         Require(selectedPin==null || selectedPin==pin,"Selected peer certificate changed");
-                        if (op=="INFO1") {
+                        if (op=="FILE2") return SendBatch(tls,deadline,transfer,pin);
+                        if (op=="INFO1" || op=="INFO2") {
                             Frame(tls,Version,op,id,recipient,uuid,B64(name));
                             var info = ReadFrame(tls);
-                            Require(info.Length==7 && info[0]==Version && info[1]=="INFO1_ACK" && info[2]==recipient &&
+                            Require(info.Length==7 && info[0]==Version && info[1]==op+"_ACK" && info[2]==recipient &&
                                 info[3]==id && info[4]==uuid && ValidRelease(info[5]) &&
-                                (info[6]=="FILE1" || info[6]=="NONE"),"Invalid diagnostic receipt");
+                                (op=="INFO2" ? info[6]=="FILE2" : (info[6]=="FILE1" || info[6]=="NONE")),"Invalid diagnostic receipt");
                             lock (gate) {
                                 AssertBinding(recipient,pin);
                                 b = trust[recipient];
                                 b.Release = info[5]=="-" ? null : info[5];
-                                b.Files = info[6]=="FILE1";
+                                b.Files = info[6]!="NONE";
+                                if (op=="INFO2") b.Files2=true;
                                 b.Contact = DateTime.UtcNow.ToString("o");
                             }
                             return "ok";
@@ -1188,10 +1203,646 @@ public sealed class PeerWireV1 : IDisposable {
             } finally { lock (gate) active.Remove(client); }
         }
     }
+    const int BatchLimit=4096, ManifestLimit=2*1024*1024, IdleMs=30000;
+    public sealed class BatchEntry {
+        public string path, name;
+        public long size, mtime;
+        public bool directory;
+    }
+    public sealed class BatchProgress {
+        public string id,recipient_id,sender_id,direction,phase;
+        public long completed,total;
+        public double bytes_per_second;
+    }
+    sealed class BatchTransfer {
+        public string Id, Sender, Recipient, Caption, Direction, Phase="waiting";
+        public BatchEntry[] Entries;
+        public long Total, Completed, SampleBytes;
+        public double Rate;
+        public readonly Stopwatch Sample=Stopwatch.StartNew();
+        public volatile bool Cancelled;
+        public TcpClient Client;
+        public void Check() { if (Cancelled) throw new FileFailure("cancelled"); }
+        public void Update(string phase,long bytes) {
+            Check();
+            lock (this) {
+                if (Sample.ElapsedMilliseconds>=250 || phase!=Phase) {
+                    Rate=Sample.ElapsedMilliseconds==0 ? 0 : Math.Max(0,bytes-SampleBytes)/Sample.Elapsed.TotalSeconds;
+                    SampleBytes=bytes;
+                    Sample.Restart();
+                }
+                Completed=bytes; Phase=phase;
+            }
+        }
+        public BatchProgress Snapshot() {
+            lock (this) return new BatchProgress {id=Id,sender_id=Sender,recipient_id=Recipient,direction=Direction,
+                phase=Phase,completed=Completed,total=Total,bytes_per_second=Rate};
+        }
+    }
+    readonly List<BatchTransfer> batches=new List<BatchTransfer>();
+    public BatchProgress[] File2Progress() { lock (gate) return batches.Select(x=>x.Snapshot()).ToArray(); }
+    public void CancelFile2(string uuid) { CancelFile2(uuid,null); }
+    public void CancelFile2(string uuid,string recipient) {
+        lock (gate) foreach (var x in batches.Where(x=>x.Id==uuid && (recipient==null || recipient==x.Recipient))) {
+            x.Cancelled=true;
+            if (x.Client!=null) Close(x.Client);
+        }
+    }
+    static void Ordinary(string path) {
+        for (string current=Path.GetFullPath(path);current!=null;current=Path.GetDirectoryName(current))
+            Require((File.GetAttributes(current)&FileAttributes.ReparsePoint)==0,"Reparse point in transfer path");
+    }
+    static string Hex(byte[] bytes) { return BitConverter.ToString(bytes).Replace("-","").ToLowerInvariant(); }
+    static string Digest(byte[] data) { using (var h=SHA256.Create()) return Hex(h.ComputeHash(data)); }
+    static string ManifestDigest(BatchEntry[] entries) {
+        using (var hash=SHA256.Create())
+        using (var sink=new CryptoStream(Stream.Null,hash,CryptoStreamMode.Write))
+        using (var writer=new BinaryWriter(sink,Utf8,true)) {
+            foreach (var entry in entries) {
+                writer.Write(entry.name); writer.Write(entry.size);
+                writer.Write(entry.mtime); writer.Write(entry.directory);
+            }
+            writer.Flush(); sink.FlushFinalBlock();
+            return Hex(hash.Hash);
+        }
+    }
+    static JavaScriptSerializer BatchJson() { return new JavaScriptSerializer {MaxJsonLength=ManifestLimit,RecursionLimit=8}; }
+    static long ValidateEntries(BatchEntry[] entries,bool local) {
+        Require(entries!=null && entries.Length>0 && entries.Length<=BatchLimit,"Invalid entry count");
+        var kinds=new Dictionary<string,bool>(StringComparer.OrdinalIgnoreCase);
+        var spellings=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        var explicitNames=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long total=0;
+        foreach (var e in entries) {
+            Require(e!=null && e.name!=null && e.name.Length<=1024 && e.size>=0 && (!e.directory || e.size==0)
+                && explicitNames.Add(e.name),"Invalid or duplicate entry");
+            var parts=e.name.Split('/');
+            Require(parts.Length<=32,"Tree too deep");
+            string name=null;
+            for (int i=0;i<parts.Length;i++) {
+                CheckLeaf(parts[i]);
+                Require(!Regex.IsMatch(parts[i],@"\A[^.]{1,6}~[0-9]+(?:\.|\z)") && !Regex.IsMatch(parts[i],@"\A\.lf-[a-fA-F0-9-]{36}\z",RegexOptions.IgnoreCase),"Reserved transfer name");
+                name=name==null ? parts[i] : name+"/"+parts[i];
+                bool directory=i<parts.Length-1 || e.directory, kind;
+                if (kinds.TryGetValue(name,out kind))
+                    Require(kind==directory && spellings[name]==name,"Conflicting tree paths");
+                else { kinds.Add(name,directory); spellings.Add(name,name); }
+            }
+            total=checked(total+e.size);
+            if (local) {
+                Require(e.path!=null && Path.IsPathRooted(e.path) && Path.GetFullPath(e.path)==e.path,"Invalid source path");
+                Ordinary(e.path);
+                Require(Directory.Exists(e.path)==e.directory,"Source type changed");
+                if (!e.directory) {
+                    var info=new FileInfo(e.path);
+                    if (info.Length!=e.size || (e.mtime!=0 && info.LastWriteTimeUtc.Ticks!=e.mtime)) throw new FileFailure("source-changed");
+                    e.mtime=info.LastWriteTimeUtc.Ticks;
+                }
+            } else Require(e.path==null,"Unexpected source path");
+        }
+        return total;
+    }
+    public int File2SendLimit { get { return 12; } }
+    public Task<string> StartFile2(string recipient,string uuid,string manifestJson,string caption) {
+        CheckUuid(uuid);
+        if (caption!="") CheckMessage(uuid,caption);
+        Require(manifestJson!=null && manifestJson.Length<=ManifestLimit && Utf8.GetByteCount(manifestJson)<=ManifestLimit,"Oversized transfer manifest");
+        var x=new BatchTransfer {Sender=id,Recipient=recipient,Id=uuid,Caption=caption,Direction="outgoing"};
+        string pin;
+        lock (gate) {
+            Binding b;
+            Require(!stopped && trust.TryGetValue(recipient,out b),"Untrusted recipient");
+            pin=trust[recipient].Pin;
+            if (batches.Count(y=>y.Direction=="outgoing")>=File2SendLimit || batches.Any(y=>y.Recipient==recipient && y.Id==uuid))
+                throw new FileFailure("local-busy");
+            batches.Add(x);
+        }
+        return Task.Run(()=>{
+            IPAddress target=null;
+            try {
+                x.Entries=BatchJson().Deserialize<BatchEntry[]>(manifestJson);
+                try { x.Total=ValidateEntries(x.Entries,true); }
+                catch (FileFailure) { throw; }
+                catch (InvalidDataException) { throw; }
+                catch (IOException) { throw new FileFailure("local-source-io"); }
+                catch (UnauthorizedAccessException) { throw new FileFailure("local-source-io"); }
+                bool? modern;
+                lock (gate) { AssertBinding(recipient,pin); modern=trust[recipient].Files2; }
+                if (!modern.HasValue) {
+                    try { ExchangeCore(recipient,uuid,null,out target,"INFO2",null,pin,DeadlineMs,null,null,null,x); modern=true; }
+                    catch (IOException) {
+                        x.Check();
+                        ExchangeCore(recipient,uuid,null,out target,"INFO1",null,pin,DeadlineMs,null,null,null,x);
+                        modern=false;
+                    }
+                }
+                x.Check();
+                if (modern==true) return ExchangeCore(recipient,uuid,caption,out target,"FILE2",null,pin,DeadlineMs,null,null,null,x);
+                lock (gate) { AssertBinding(recipient,pin); if (trust[recipient].Files!=true) throw new FileFailure("legacy-unsupported"); }
+                var e=x.Entries[0];
+                if (x.Entries.Length!=1 || e.directory || e.name.Contains("/") || e.size>MaxFileBytes)
+                    throw new FileFailure("legacy-unsupported");
+                using (var f=OpenSource(e)) {
+                    x.Update("verifying",0);
+                    string sha=CopyFileBytes(f,Stream.Null,e.size,true,bytes=>x.Check());
+                    f.Position=0;
+                    var offer=new FileOffer {name=e.name,size=e.size,sha256=sha};
+                    return ExchangeCore(recipient,uuid,caption,out target,"FILE1",null,pin,DeadlineMs,f,offer,x.Update,x);
+                }
+            } catch (Exception ex) {
+                string reason=x.Cancelled ? "cancelled" : ex is FileFailure ? ((FileFailure)ex).Reason :
+                    ex is AuthenticationException ? "tls-rejected" : ex.Message=="Peer offline" ? "connect-failed" :
+                    ex is ArgumentException || ex is FormatException || ex is OverflowException || ex is InvalidDataException ? "invalid-attachment" :
+                    ex is SocketException ? "connect-failed" : "connection-lost";
+                Note(sendErrors,recipient,recipient,null,target,reason,reason,0);
+                throw new FileFailure(reason);
+            } finally { lock (gate) batches.Remove(x); }
+        });
+    }
+    static FileStream OpenSource(BatchEntry e) {
+        FileStream f;
+        try { f=OpenPlain(e.path,false,false,false); }
+        catch (IOException) { throw new FileFailure("local-source-io"); }
+        catch (UnauthorizedAccessException) { throw new FileFailure("local-source-io"); }
+        try {
+            if (f.Length!=e.size || File.GetLastWriteTimeUtc(e.path).Ticks!=e.mtime) throw new FileFailure("source-changed");
+            return f;
+        } catch { f.Dispose(); throw; }
+    }
+    static void Fill(Stream input,byte[] buffer,int count,Timer timer) {
+        for (int used=0;used<count;) {
+            int n=input.Read(buffer,used,count-used);
+            if (n==0) throw new EndOfStreamException();
+            used+=n;
+            Idle(timer);
+        }
+    }
+    static void Idle(Timer timer) { timer.Change(IdleMs,Timeout.Infinite); }
+    static string[] BatchReply(Stream tls,string op,int count) {
+        var p=ReadFrame(tls);
+        if (p.Length==2 && p[0]=="ERROR" && (RemoteFileReason(p[1]) || p[1]=="remote-space" || p[1]=="cancelled"))
+            throw new FileFailure(p[1]);
+        Require(p.Length==count && p[0]==op,"Invalid transfer reply");
+        return p;
+    }
+    // Re-read both prefixes through the original-file SHA. Exchange small block digests
+    // while verifying so even a long resume keeps both peers' idle timers alive.
+    string StreamEntry(Stream tls,FileStream file,BatchEntry e,long offset,bool sending,BatchTransfer x,long prior,Timer timer) {
+        var buffer=new byte[65536];
+        using (var hash=SHA256.Create())
+        using (var block=SHA256.Create()) {
+            long pos=0;
+            while (pos<e.size) {
+                x.Check();
+                bool prefix=pos<offset;
+                int n=(int)Math.Min(buffer.Length,(prefix ? offset : e.size)-pos);
+                try { Fill(sending || prefix ? (Stream)file : tls,buffer,n,timer); }
+                catch (IOException) { throw new FileFailure(sending ? "local-source-io" : prefix ? "remote-save-io" : "connection-lost"); }
+                hash.TransformBlock(buffer,0,n,buffer,0);
+                if (prefix) {
+                    block.TransformBlock(buffer,0,n,buffer,0);
+                    if (pos+n==offset || (pos+n)%(4*1024*1024)==0) {
+                        block.TransformFinalBlock(buffer,0,0);
+                        string digest=Hex(block.Hash);
+                        if (sending) { Frame(tls,"PREFIX",digest); BatchReply(tls,"MATCH",1); }
+                        else {
+                            if (BatchReply(tls,"PREFIX",2)[1]!=digest) {
+                                if (file.CanWrite) file.SetLength(0);
+                                throw new FileFailure("remote-integrity");
+                            }
+                            Frame(tls,"MATCH");
+                        }
+                        block.Initialize();
+                    }
+                } else if (sending) tls.Write(buffer,0,n);
+                else {
+                    file.Write(buffer,0,n);
+                    lock (reserveGate) reservations[x]-=n;
+                }
+                pos+=n;
+                Idle(timer);
+                x.Update(prefix ? "verifying" : sending ? "sending" : "receiving",prior+pos);
+            }
+            hash.TransformFinalBlock(buffer,0,0);
+            return Hex(hash.Hash);
+        }
+    }
+    string SendBatch(SslStream tls,Timer timer,BatchTransfer x,string pin) {
+        var wire=x.Entries.Select(e=>new BatchEntry {name=e.name,directory=e.directory,size=e.size,mtime=e.mtime}).ToArray();
+        var data=Utf8.GetBytes(BatchJson().Serialize(wire));
+        Require(data.Length<=ManifestLimit,"Oversized manifest");
+        Idle(timer);
+        Frame(tls,Version,"FILE2",id,x.Recipient,x.Id,B64(name),B64(x.Caption),data.Length.ToString(CultureInfo.InvariantCulture));
+        for (int offset=0;offset<data.Length;offset+=65536) {
+            tls.Write(data,offset,Math.Min(65536,data.Length-offset));
+            Idle(timer);
+        }
+        var first=ReadFrame(tls);
+        if (first.Length==2 && first[0]=="ERROR") throw new FileFailure(AllowedReason(first[1]));
+        if (!(first.Length==2 && first[0]=="ACK" && first[1]==x.Id)) {
+            Require(first.Length==1 && first[0]=="READY","Invalid transfer response");
+            long prior=0;
+            foreach (var e in x.Entries.Where(e=>!e.directory)) {
+                var reply=BatchReply(tls,"OFFSET",2);
+                long offset;
+                Require(long.TryParse(reply[1],NumberStyles.None,CultureInfo.InvariantCulture,out offset) && offset<=e.size,"Invalid resume offset");
+                using (var f=OpenSource(e)) {
+                    string digest=StreamEntry(tls,f,e,offset,true,x,prior,timer);
+                    Frame(tls,"SHA",digest);
+                }
+                BatchReply(tls,"STORED",1);
+                Idle(timer);
+                prior+=e.size;
+            }
+            x.Update("saving",x.Total);
+            Require(BatchReply(tls,"ACK",2)[1]==x.Id,"Invalid transfer receipt");
+        }
+        lock (gate) AssertBinding(x.Recipient,pin);
+        x.Update("receipt",x.Total);
+        return x.Id;
+    }
+    static string AllowedReason(string reason) {
+        return RemoteFileReason(reason) || reason=="remote-space" || reason=="cancelled" ? reason : "remote-rejected";
+    }
+    public sealed class BatchRoot {
+        public string name,path,sha256;
+        public bool directory;
+        public long size;
+    }
+    public sealed class BatchReceipt {
+        public string id,sender_id,sender_name,sender_fingerprint,text,manifest_sha256;
+        public BatchRoot attachment;
+        public BatchRoot[] attachments;
+    }
+    public sealed class BatchJournal {
+        public string manifest,destination;
+        public string[] hashes;
+    }
+    static T ReadBatchRecord<T>(string path) where T:class {
+        try {
+            Ordinary(path);
+            using (var f=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete)) {
+                Require(f.Length>0 && f.Length<=ManifestLimit,"Invalid batch record");
+                return BatchJson().Deserialize<T>(Utf8.GetString(Exact(f,(int)f.Length)).TrimStart('\uFEFF'));
+            }
+        } catch (FileNotFoundException) { return null; }
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern bool GetDiskFreeSpaceEx(string folder,out ulong available,out ulong total,out ulong free);
+    readonly object stageGate=new object();
+    readonly object reserveGate=new object();
+    readonly Dictionary<BatchTransfer,long> reservations=new Dictionary<BatchTransfer,long>();
+    void ReserveSpace(BatchTransfer x,string folder,long remaining) {
+        lock (reserveGate) {
+            ulong available,capacity,free;
+            if (!GetDiskFreeSpaceEx(folder,out available,out capacity,out free)) throw new IOException("Cannot check free space");
+            foreach (long held in reservations.Values) available-=(ulong)Math.Min((decimal)available,(decimal)held);
+            if ((ulong)remaining>available) throw new FileFailure("remote-space");
+            reservations.Add(x,remaining);
+        }
+    }
+    static string EntryPath(string folder,string name) { return Path.Combine(folder,name.Replace('/','\\')); }
+    static string OfficeFolder(string downloads) {
+        return Path.Combine(downloads,"\u041e\u0444\u0456\u0441\u043d\u0438\u0439 \u0447\u0430\u0442");
+    }
+    static void EnsureFolder(string path) {
+        if (!Directory.Exists(path)) {
+            EnsureFolder(Path.GetDirectoryName(path));
+            Directory.CreateDirectory(path);
+        }
+        Ordinary(path);
+    }
+    static string[] RootNames(BatchEntry[] entries) {
+        return entries.Select(e=>e.name.Split('/')[0]).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+    static string Candidate(string leaf,int suffix,bool directory) {
+        if (suffix==0) return leaf;
+        string ending=" ("+suffix.ToString(CultureInfo.InvariantCulture)+")";
+        return directory ? leaf+ending : Path.GetFileNameWithoutExtension(leaf)+ending+Path.GetExtension(leaf);
+    }
+    static BatchReceipt MakeReceipt(BatchTransfer x,string senderName,string pin,string manifest,string destination,
+                                   string[] roots,string[] hashes) {
+        var descriptors=new Dictionary<string,BatchRoot>(StringComparer.OrdinalIgnoreCase);
+        foreach (string n in roots) descriptors.Add(n,new BatchRoot {name=n,directory=true,
+            path=roots.Length==1 ? destination : Path.Combine(destination,n)});
+        for (int i=0;i<x.Entries.Length;i++) {
+            var e=x.Entries[i];
+            var r=descriptors[e.name.Split('/')[0]];
+            r.size+=e.size;
+            if (r.name==e.name) { r.directory=e.directory; r.sha256=hashes[i]; }
+        }
+        var items=roots.Select(n=>descriptors[n]).ToArray();
+        return new BatchReceipt {id=x.Id,sender_id=x.Sender,sender_name=senderName,sender_fingerprint=pin,
+            text=x.Caption,manifest_sha256=manifest,attachment=items[0],attachments=items};
+    }
+    void ReceiveBatch(TcpClient client,SslStream tls,string[] p,Timer timer) {
+        Require(p.Length==8,"Invalid batch offer");
+        CheckUuid(p[4]);
+        var x=new BatchTransfer {Sender=p[2],Recipient=id,Id=p[4],Caption=Decode(p[6]),Direction="incoming",Client=client};
+        if (x.Caption!="") CheckMessage(x.Id,x.Caption);
+        string pin=Fingerprint(tls.RemoteCertificate),senderName=Decode(p[5]);
+        lock (gate) Require(AssertBinding(x.Sender,pin)==senderName,"Sender name mismatch");
+        bool acquired=false;
+        try {
+            lock (gate) {
+                if (reclaiming.Contains(x.Id) || receivingFiles.Count>=2 || !receivingFiles.Add(x.Id)) throw new FileFailure("remote-busy");
+                batches.Add(x); acquired=true;
+            }
+            Idle(timer);
+            int length;
+            Require(int.TryParse(p[7],NumberStyles.None,CultureInfo.InvariantCulture,out length) && length>0 && length<=ManifestLimit,"Invalid manifest length");
+            var data=new byte[length];
+            for (int offset=0;offset<length;) {
+                int n=tls.Read(data,offset,Math.Min(length-offset,65536));
+                if (n==0) throw new EndOfStreamException();
+                Idle(timer);
+                offset+=n;
+            }
+            x.Entries=BatchJson().Deserialize<BatchEntry[]>(Utf8.GetString(data));
+            x.Total=ValidateEntries(x.Entries,false);
+            string identity=Digest(Utf8.GetBytes(String.Join("|",pin,x.Sender,x.Id,B64(x.Caption),ManifestDigest(x.Entries))));
+            StoreBatch(tls,timer,x,senderName,pin,identity);
+            Frame(tls,"ACK",x.Id);
+        } catch (Exception ex) {
+            string reason=x.Cancelled ? "cancelled" : ex is FileFailure ? ((FileFailure)ex).Reason :
+                ex is InvalidDataException || ex is ArgumentException || ex is OverflowException ? "remote-rejected" : "remote-save-io";
+            LastReceiveError=reason;
+            Frame(tls,"ERROR",AllowedReason(reason));
+        } finally {
+            if (acquired) lock (gate) { receivingFiles.Remove(x.Id); batches.Remove(x); lock (reserveGate) reservations.Remove(x); }
+        }
+    }
+    void StoreBatch(SslStream tls,Timer timer,BatchTransfer x,string senderName,string pin,string identity) {
+        string folder=OfficeFolder(DownloadsDirectory(downloadsOverride));
+        EnsureFolder(folder);
+        string stage=Path.Combine(folder,".lf-"+x.Id);
+        string journalPath=Path.Combine(stage,"state.json"), data=Path.Combine(stage,"data");
+        var delivered=ReadBatchRecord<BatchReceipt>(FileInbox(x.Id)) ??
+            ReadBatchRecord<BatchReceipt>(Path.Combine(root,"seen",x.Id+".json"));
+        if (delivered!=null) {
+            if (delivered.manifest_sha256!=identity) throw new FileFailure("remote-conflict");
+            return;
+        }
+        FileInboxSpace();
+        BatchJournal journal;
+        lock (stageGate) {
+            if (!Directory.Exists(stage)) {
+                if (Directory.EnumerateFiles(root,"file2-*.lease").Take(32).Count()>=32) throw new FileFailure("remote-busy");
+                var lease=new StageLease {folder=folder,names=x.Entries.Select(e=>e.name).ToArray()};
+                if (!CreateDirectory(stage,IntPtr.Zero)) throw new FileFailure("remote-conflict");
+                try { CreateRecord(LeasePath(x.Id),lease); }
+                catch { Directory.Delete(stage,false); throw; }
+                Ordinary(stage);
+                File.SetAttributes(stage,File.GetAttributes(stage)|FileAttributes.Hidden);
+                journal=ReadBatchRecord<BatchJournal>(Path.Combine(root,"file2-"+x.Id+".published")) ?? new BatchJournal {manifest=identity};
+                if (journal.manifest!=identity) throw new FileFailure("remote-conflict");
+                CreateRecord(journalPath,journal);
+                if (journal.destination==null) EnsureFolder(data);
+            } else {
+                Ordinary(stage);
+                Require(File.Exists(LeasePath(x.Id)),"Unowned transfer stage");
+                journal=ReadBatchRecord<BatchJournal>(journalPath);
+                if (journal==null || journal.manifest!=identity) throw new FileFailure("remote-conflict");
+            }
+        }
+        File.SetLastWriteTimeUtc(LeasePath(x.Id),DateTime.UtcNow);
+        var roots=RootNames(x.Entries);
+        string staged=roots.Length==1 ? Path.Combine(data,roots[0]) : data;
+        bool directory=roots.Length>1 || !x.Entries.Any(e=>e.name==roots[0] && !e.directory);
+        string leaf=roots.Length==1 ? roots[0] : "Transfer "+x.Id;
+        bool renamed=journal.destination!=null && !Directory.Exists(staged) && !File.Exists(staged);
+        if (renamed) {
+            Require(String.Equals(Path.GetDirectoryName(journal.destination),folder,StringComparison.OrdinalIgnoreCase) &&
+                Enumerable.Range(0,1000).Any(i=>Path.GetFileName(journal.destination)==Candidate(leaf,i,directory)) &&
+                journal.hashes!=null && journal.hashes.Length==x.Entries.Length,"Invalid publication journal");
+            Ordinary(journal.destination);
+        } else EnsureFolder(data);
+        var paths=new string[x.Entries.Length];
+        long remaining=x.Total;
+        for (int i=0;i<x.Entries.Length;i++) {
+            var e=x.Entries[i];
+            string path=EntryPath(data,e.name);
+            if (renamed) path=journal.destination+path.Substring(staged.Length);
+            paths[i]=path;
+            if (renamed) Ordinary(path);
+            else EnsureFolder(e.directory ? path : Path.GetDirectoryName(path));
+            if (!e.directory && File.Exists(path)) {
+                Ordinary(path);
+                long length=new FileInfo(path).Length;
+                if (length>e.size || (renamed && length!=e.size)) throw new FileFailure("remote-integrity");
+                remaining-=length;
+            }
+        }
+        ReserveSpace(x,folder,remaining);
+        var hashes=new string[x.Entries.Length];
+        Frame(tls,"READY");
+        long prior=0;
+        for (int i=0;i<x.Entries.Length;i++) {
+            var e=x.Entries[i];
+            if (e.directory) continue;
+            using (var f=OpenPlain(paths[i],!renamed,!renamed,true)) {
+                Ordinary(paths[i]);
+                long offset=f.Length;
+                Frame(tls,"OFFSET",offset.ToString(CultureInfo.InvariantCulture));
+                string digest=StreamEntry(tls,f,e,offset,false,x,prior,timer);
+                if (BatchReply(tls,"SHA",2)[1]!=digest || (renamed && digest!=journal.hashes[i])) {
+                    if (!renamed) f.SetLength(0);
+                    throw new FileFailure("remote-integrity");
+                }
+                if (!renamed) f.Flush(true);
+                hashes[i]=digest;
+            }
+            Frame(tls,"STORED");
+            Idle(timer);
+            prior+=e.size;
+        }
+        x.Update("saving",x.Total);
+        if (!renamed) CheckStagedTree(data,x.Entries);
+        if (!renamed) {
+            bool moved=false;
+            for (int i=0;i<1000;i++) {
+                string dest=Path.Combine(folder,Candidate(leaf,i,directory));
+                if (File.Exists(dest) || Directory.Exists(dest)) continue;
+                journal.destination=dest;
+                journal.hashes=hashes;
+                CreateRecord(journalPath,journal,true);
+                try {
+                    lock (gate) {
+                        x.Check();
+                        Require(AssertBinding(x.Sender,pin)==senderName,"Sender binding changed");
+                        FileInboxSpace();
+                        if (directory) Directory.Move(staged,dest); else File.Move(staged,dest);
+                    }
+                    moved=true; break;
+                } catch (IOException) { if (!File.Exists(dest) && !Directory.Exists(dest)) throw; }
+            }
+            if (!moved) throw new FileFailure("remote-save-io");
+        }
+        var receipt=MakeReceipt(x,senderName,pin,identity,journal.destination,roots,hashes);
+        lock (gate) {
+            Require(AssertBinding(x.Sender,pin)==senderName,"Sender binding changed");
+            FileInboxSpace();
+            CreateRecord(FileInbox(x.Id),receipt);
+        }
+        File.Delete(journalPath);
+        if (Directory.Exists(data)) Directory.Delete(data,false);
+        Directory.Delete(stage,false);
+        File.Delete(LeasePath(x.Id));
+        File.Delete(Path.Combine(root,"file2-"+x.Id+".published"));
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern bool CreateDirectory(string path,IntPtr security);
+    const int ResumeHours=24;
+    readonly HashSet<string> reclaiming=new HashSet<string>();
+    Timer stageMaintenance;
+    int sweeping;
+    public sealed class StageLease { public string folder; public string[] names; }
+    string LeasePath(string uuid) { return Path.Combine(root,"file2-"+uuid+".lease"); }
+    // Pin each ancestor without FILE_SHARE_DELETE before touching its children.
+    // OPEN_REPARSE_POINT opens a junction itself, allowing rejection before descent.
+    static IDisposable HoldDirectory(string path) {
+        var handle=CreateFile(path,0,3,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+        if (handle.IsInvalid) { handle.Dispose(); throw new IOException("Cannot lock transfer directory"); }
+        try {
+            var attrs=File.GetAttributes(path);
+            Require((attrs&(FileAttributes.Directory|FileAttributes.ReparsePoint))==FileAttributes.Directory,
+                "Unsafe transfer directory");
+            return handle;
+        } catch { handle.Dispose(); throw; }
+    }
+    static void WithDirectory(string path,Action action) {
+        string parent=Path.GetDirectoryName(path);
+        Action run=()=>{ using (HoldDirectory(path)) action(); };
+        if (parent==null) run(); else WithDirectory(parent,run);
+    }
+    static void CleanStageTree(string parent,ILookup<string,string> children,string key) {
+        foreach (string leaf in children[key]) {
+            string path=Path.Combine(parent,leaf);
+            FileAttributes attrs;
+            try { attrs=File.GetAttributes(path); } catch (FileNotFoundException) { continue; }
+            if ((attrs&FileAttributes.ReparsePoint)!=0) continue;
+            if ((attrs&FileAttributes.Directory)==0) { File.Delete(path); continue; }
+            using (HoldDirectory(path)) CleanStageTree(path,children,key+"/"+leaf);
+            DeleteIfEmpty(path);
+        }
+    }
+    static void DeleteIfEmpty(string path) {
+        bool empty;
+        using (HoldDirectory(path)) empty=!Directory.EnumerateFileSystemEntries(path).Any();
+        if (empty) Directory.Delete(path,false);
+    }
+    void SweepStages(object unused) {
+        if (Interlocked.Exchange(ref sweeping,1)!=0) return;
+        try {
+            DateTime cutoff=DateTime.UtcNow.AddHours(-ResumeHours);
+            foreach (string leasePath in Directory.EnumerateFiles(root,"file2-*.lease").Take(64)) {
+                if (stopped) break;
+                string stem=Path.GetFileNameWithoutExtension(leasePath);
+                string uuid=stem.Substring(6);
+                Guid parsed;
+                if (!Guid.TryParseExact(uuid,"D",out parsed) || parsed.ToString()!=uuid) continue;
+                lock (gate) {
+                    if (receivingFiles.Contains(uuid) || !reclaiming.Add(uuid)) continue;
+                }
+                try {
+                    if (File.GetLastWriteTimeUtc(leasePath)>cutoff) continue;
+                    var lease=ReadBatchRecord<StageLease>(leasePath);
+                    if (lease==null || lease.names==null || lease.names.Length>BatchLimit ||
+                        Path.GetFileName(lease.folder)!="\u041e\u0444\u0456\u0441\u043d\u0438\u0439 \u0447\u0430\u0442") continue;
+                    string stage=Path.Combine(lease.folder,".lf-"+uuid);
+                    var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase) {"data"};
+                    foreach (string entry in lease.names) {
+                        string key="data";
+                        foreach (string leaf in entry.Split('/')) {
+                            CheckLeaf(leaf);
+                            key+="/"+leaf; paths.Add(key);
+                        }
+                    }
+                    var children=paths.ToLookup(n=>n.Contains("/") ? "/"+n.Substring(0,n.LastIndexOf('/')) : "",
+                        n=>n.Substring(n.LastIndexOf('/')+1),StringComparer.OrdinalIgnoreCase);
+                    WithDirectory(lease.folder,()=>{
+                        if (Directory.Exists(stage)) {
+                            using (HoldDirectory(stage)) {
+                                string state=Path.Combine(stage,"state.json");
+                                var pending=ReadBatchRecord<BatchJournal>(state);
+                                if (pending!=null && pending.destination!=null) {
+                                    // A committed rename may still need its receipt on replay.
+                                    // Keep the small journal, and never touch published files.
+                                    string single=lease.names[0].Split('/')[0];
+                                    bool multi=lease.names.Any(n=>n.Split('/')[0]!=single);
+                                    string staged=multi ? Path.Combine(stage,"data") : Path.Combine(stage,"data",single);
+                                    if (!File.Exists(FileInbox(uuid)) && !File.Exists(Path.Combine(root,"seen",uuid+".json")) &&
+                                        !File.Exists(staged) && !Directory.Exists(staged)) {
+                                        string recovery=Path.Combine(root,"file2-"+uuid+".published");
+                                        if (!File.Exists(recovery)) CreateRecord(recovery,pending);
+                                    }
+                                }
+                                CleanStageTree(stage,children,"");
+                                File.Delete(state);
+                            }
+                            DeleteIfEmpty(stage);
+                        }
+                        File.Delete(leasePath);
+                    });
+                } catch (InvalidDataException) { } catch (IOException) { } catch (UnauthorizedAccessException) { } catch (ArgumentException) { }
+                finally { lock (gate) reclaiming.Remove(uuid); }
+            }
+        } catch (Exception) { } finally { Interlocked.Exchange(ref sweeping,0); }
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileIdentity {
+        public uint Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Creation,Access,Write;
+        public uint Volume,SizeHigh,SizeLow,Links,IndexHigh,IndexLow;
+    }
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle handle,out FileIdentity information);
+    static FileStream OpenPlain(string path,bool create,bool writable,bool exclusive) {
+        FileStream file=null;
+        WithDirectory(Path.GetDirectoryName(path),()=>{
+            // Opening the link itself is essential when a dangling link occupies
+            // the name. File.Exists alone cannot distinguish it from an unused name.
+            var h=CreateFile(path,writable ? 0xc0000000u : 0x80000000u,exclusive ? 0u : 1u,IntPtr.Zero,
+                create ? 4u : 3u,0x00200000,IntPtr.Zero);
+            try {
+                if (h.IsInvalid) throw new IOException("Cannot open transfer file");
+                FileIdentity info;
+                Require(GetFileInformationByHandle(h,out info) &&
+                    (info.Attributes&((uint)FileAttributes.Directory|(uint)FileAttributes.ReparsePoint))==0 &&
+                    (!writable || info.Links==1),"Unsafe transfer file");
+                file=new FileStream(h,writable ? FileAccess.ReadWrite : FileAccess.Read,65536,false);
+            } catch { h.Dispose(); throw; }
+        });
+        return file;
+    }
+    static void CheckTree(string folder,string relative,Dictionary<string,bool> expected,ref int found) {
+        using (HoldDirectory(folder)) {
+            foreach (var item in new DirectoryInfo(folder).EnumerateFileSystemInfos()) {
+                string key=relative=="" ? item.Name : relative+"/"+item.Name;
+                bool directory;
+                Require(expected.TryGetValue(key,out directory) && (item.Attributes&FileAttributes.ReparsePoint)==0 &&
+                    directory==((item.Attributes&FileAttributes.Directory)!=0),"Unexpected staged content");
+                found++;
+                if (directory) CheckTree(item.FullName,key,expected,ref found);
+            }
+        }
+    }
+    static void CheckStagedTree(string data,BatchEntry[] entries) {
+        var expected=new Dictionary<string,bool>(StringComparer.Ordinal);
+        foreach (var e in entries) {
+            expected[e.name]=e.directory;
+            for (int i=e.name.IndexOf('/');i>=0;i=e.name.IndexOf('/',i+1)) expected[e.name.Substring(0,i)]=true;
+        }
+        int found=0;
+        WithDirectory(Path.GetDirectoryName(data),()=>CheckTree(data,"",expected,ref found));
+        Require(found==expected.Count,"Missing staged content");
+    }
     public void Dispose() {
         lock (gate) {
             if (stopped) return;
             stopped = true;
+            if (stageMaintenance!=null) stageMaintenance.Dispose();
+            foreach (var transfer in batches) transfer.Cancelled=true;
             foreach (var client in active) Close(client);
         }
         listener.Stop();

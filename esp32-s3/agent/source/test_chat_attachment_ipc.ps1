@@ -66,7 +66,11 @@ function Test-PackagedAttachmentDelivery {
         [IO.File]::WriteAllBytes($source,$payload)
         $id = New-ChatAttachmentDraft $peerRoots[0] @($ids[1]) 'from sender' $source
         [IO.File]::Delete($source)
-        Send-ChatOutbox $peerRoots[0] $context
+        & {
+            # Force the worker's cycle-start timestamp into the previous second.
+            function Receive-ChatRetryRequests { Start-Sleep -Milliseconds 1100 }
+            Send-ChatOutbox $peerRoots[0] $context
+        }
         $record = Read-ChatObject (Join-Path $peerRoots[0] "deliveries/$id.json")
         Check ($record.targets[0].state -ceq 'delivered') "No transport receipt for staged attachment ($($record.targets[0].file_error), $($record.targets[0].file_phase))"
         Check ($record.targets[0].file_phase -ceq 'receipt' -and $record.targets[0].file_bytes -eq $payload.Length -and
@@ -75,7 +79,7 @@ function Test-PackagedAttachmentDelivery {
         $seen = Join-Path $peerRoots[1] "seen/$id.json"
         [IO.File]::Move($inbox,$seen)
         $history = Read-ChatObject $seen
-        $path = Join-Path $downloads ([IO.Path]::GetFileName($source))
+        $path = Join-Path (Join-Path $downloads 'Офісний чат') ([IO.Path]::GetFileName($source))
         Check ($history.id -ceq $id -and $history.sender_id -ceq $ids[0] -and $history.text -ceq 'from sender' -and
             $history.attachment.path -ceq $path -and $history.attachment.size -eq $payload.Length -and
             [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -ceq [Convert]::ToBase64String($payload)) 'Received file or history metadata differed'
@@ -224,6 +228,26 @@ try {
     Check ((Get-ChatAttachmentPath $root $id $message.attachment -Received) -ceq $receivedPath) 'History lost Downloads path'
     $message.attachment.path = $source
     Check (-not (Get-ChatAttachmentPath $root $id $message.attachment -Received)) 'History accepted a foreign folder'
+    $office = Join-Path $downloads 'Офісний чат'
+    $null = [IO.Directory]::CreateDirectory($office)
+    foreach ($leaf in 'report.csv','report (999).csv','report (0).csv','report (1000).csv','unrelated.csv') {
+        $message.attachment.path = Join-Path $office $leaf
+        [IO.File]::WriteAllBytes($message.attachment.path,[byte[]]@())
+        $resolved = Get-ChatAttachmentPath $root $id $message.attachment -Received
+        if ($leaf -in 'report.csv','report (999).csv') { Check ($resolved -ceq $message.attachment.path) "Rejected $leaf" }
+        else { Check (!$resolved) "Accepted $leaf" }
+    }
+    $nested = [IO.Directory]::CreateDirectory((Join-Path $office 'nested')).FullName
+    $message.attachment.path = Join-Path $nested 'report.csv'
+    [IO.File]::WriteAllBytes($message.attachment.path,[byte[]]@())
+    Check (!(Get-ChatAttachmentPath $root $id $message.attachment -Received)) 'Accepted a nested FILE1 path'
+    $otherOffice = Join-Path $root 'real-office'
+    [IO.Directory]::Move($office,$otherOffice)
+    $null = New-Item -ItemType Junction -Path $office -Target $otherOffice
+    try {
+        $message.attachment.path = Join-Path $office 'report.csv'
+        Check (!(Get-ChatAttachmentPath $root $id $message.attachment -Received)) 'Accepted a redirected office folder'
+    } finally { [IO.Directory]::Delete($office); [IO.Directory]::Move($otherOffice,$office) }
     Test-PackagedAttachmentDelivery
     'PASS: packaged peer round trip, attachment stage, routing, retries, recovery, cleanup and history paths'
 } finally {

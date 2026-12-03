@@ -1,0 +1,173 @@
+﻿#requires -Version 5.1
+$ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'agent_chat_peer.ps1')
+function Check($ok,[string]$message) { if (!$ok) { throw $message } }
+function New-FixtureId {
+    do { $peerId=[guid]::NewGuid().ToString('N').Substring(0,8).ToUpperInvariant() }
+    while (Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -ceq "CN=Codex-LAN-Peer-v1-$peerId")
+    $peerId
+}
+function Entry($path,$name,[bool]$directory=$false) {
+    $length=if ($directory) { 0L } else { [IO.FileInfo]::new($path).Length }
+    @{path=$path;name=$name;directory=$directory;size=$length}
+}
+function Send-Batch($uuid,$entries) {
+    $json=ConvertTo-Json -InputObject @($entries) -Compress
+    $a.StartFile2($bid,$uuid,$json,'fixture')
+}
+function Failure($task,$reason) {
+    try { $null=$task.GetAwaiter().GetResult() } catch {
+        $ex=$_.Exception.GetBaseException()
+        Check ($ex.Data['ChatFileReason'] -ceq $reason) "Expected $reason, got $ex"
+        return
+    }
+    throw "Expected $reason failure"
+}
+$root=Join-Path ([IO.Path]::GetTempPath()) ('lf-file2-'+[guid]::NewGuid().ToString('N'))
+$aid=New-FixtureId
+$bid=New-FixtureId
+$a=$null
+$b=$null
+try {
+    foreach ($sub in 'a\inbox','a\seen','b\inbox','b\seen','downloads','src\empty') {
+        [void][IO.Directory]::CreateDirectory((Join-Path $root $sub))
+    }
+    $downloads=Join-Path $root 'downloads'
+    $folder=Join-Path $downloads 'Офісний чат'
+    $reserve=[Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]'127.0.0.2',0))
+    $port=$reserve.Client.LocalEndPoint.Port
+    $reserve.Close()
+    $a=Start-ChatPeerRuntime "$root\a" $aid Sender '127.0.0.2' '127.0.0.3' $port 0 -DownloadsDirectory "$root\a-downloads"
+    $b=Start-ChatPeerRuntime "$root\b" $bid Receiver '127.0.0.3' '127.0.0.2' $port 0 -DownloadsDirectory $downloads
+    $a.Trust($bid,'Receiver',$b.Pin)
+    $b.Trust($aid,'Sender',$a.Pin)
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    while (!$a.Roster()[0].online) { Check ($clock.Elapsed.TotalSeconds -lt 15) 'Discovery timeout'; Start-Sleep -Milliseconds 50 }
+    $source=Join-Path $root 'src\source.bin'
+    $f=[IO.File]::Create($source)
+    try { $f.SetLength(103MB+17); $f.Position=103MB; $f.WriteByte(237) } finally { $f.Dispose() }
+    $entry=Entry $source 'tree/data.bin'
+    $entries=@($entry;(Entry "$root\src\empty" 'tree/empty' $true);(Entry "$root\src\empty" 'blank' $true))
+    $uuid=[guid]::NewGuid().ToString()
+    $task=Send-Batch $uuid $entries
+    $clock.Restart()
+    do {
+        $row=@($b.File2Progress() | Where-Object { $_.id -eq $uuid -and $_.completed -ge 65536 })
+        if ($row.Count) { break }
+        if ($task.IsCompleted) { $null=$task.GetAwaiter().GetResult(); throw 'Missed cancellable upload' }
+        Check ($clock.Elapsed.TotalSeconds -lt 30) 'Upload did not start'
+        Start-Sleep -Milliseconds 1
+    } while ($true)
+    $a.CancelFile2($uuid,$bid)
+    Failure $task 'cancelled'
+    while ($b.File2Progress().Count) { Check ($clock.Elapsed.TotalSeconds -lt 35) 'Receiver did not release upload'; Start-Sleep -Milliseconds 10 }
+    $stage=Join-Path $folder ".lf-$uuid\data\tree\data.bin"
+    Check ((Get-Item -Force $stage).Length -gt 0) 'Resume prefix missing'
+    Check (!(Test-Path "$folder\Transfer $uuid") -and !(Test-Path "$root\b\inbox\$uuid.json")) 'Partial batch visible'
+    $sweep=$b.GetType().GetMethod('SweepStages',[Reflection.BindingFlags]'Instance,NonPublic')
+    $lease="$root\b\file2-$uuid.lease"
+    $null=$sweep.Invoke($b,[object[]](,$null))
+    Check (Test-Path -LiteralPath $stage) 'Fresh resume prefix reclaimed'
+    # Corrupt a durable prefix. The retry must detect the mismatch before appending.
+    $f=[IO.File]::OpenWrite($stage)
+    try { $f.WriteByte(99) } finally { $f.Dispose() }
+    Failure (Send-Batch $uuid $entries) 'remote-integrity'
+    Check ((Get-Item -Force $stage).Length -eq 0) 'Rejected prefix was not invalidated'
+    $task=Send-Batch $uuid $entries
+    $msg=[guid]::NewGuid().ToString()
+    Check ($a.Send($bid,$msg,'during file transfer') -ceq $msg) 'Text receipt missing'
+    Check ($task.GetAwaiter().GetResult() -ceq $uuid) 'Transfer receipt missing'
+    $dest=Join-Path $folder "Transfer $uuid"
+    Check ((Get-FileHash $source).Hash -eq (Get-FileHash "$dest\tree\data.bin").Hash) 'Published data mismatch'
+    Check ((Test-Path "$dest\tree\empty" -PathType Container) -and (Test-Path "$dest\blank" -PathType Container)) 'Empty directory lost'
+    $record=Get-Content "$root\b\inbox\$uuid.json" -Encoding UTF8 -Raw | ConvertFrom-Json
+    Check ($record.attachments.Count -eq 2 -and $record.attachment.size -eq (103MB+17)) 'Root receipt mismatch'
+    Check ((Send-Batch $uuid $entries).GetAwaiter().GetResult() -ceq $uuid) 'Receipt replay failed'
+    $small=Join-Path $root 'src\small'
+    [IO.File]::WriteAllText($small,'contents')
+    [IO.File]::WriteAllText("$folder\report.txt",'existing')
+    $uuid=[guid]::NewGuid().ToString()
+    Check ((Send-Batch $uuid (Entry $small 'report.txt')).GetAwaiter().GetResult() -ceq $uuid) 'Single file failed'
+    Check ([IO.File]::ReadAllText("$folder\report.txt") -ceq 'existing' -and [IO.File]::ReadAllText("$folder\report (1).txt") -ceq 'contents') 'Collision handling failed'
+    foreach ($bad in 'CON.txt','tree/../report','bad.','bad ','other:stream','X\Y') {
+        Failure (Send-Batch ([guid]::NewGuid().ToString()) (Entry $small $bad)) 'invalid-attachment'
+    }
+    Failure (Send-Batch ([guid]::NewGuid().ToString()) @((Entry $small 'Root/x');(Entry $small 'root/y'))) 'invalid-attachment'
+    Check ($a.File2SendLimit -eq 12) 'Unexpected outgoing concurrency'
+    # Exercise a stale journal with an unexpected junction. Only the peer-owned
+    # regular files may be removed; the junction target must survive.
+    $orphan=[guid]::NewGuid().ToString()
+    $orphanStage="$folder\.lf-$orphan"
+    [void][IO.Directory]::CreateDirectory("$orphanStage\data")
+    [IO.File]::WriteAllText("$orphanStage\data\partial",'abandoned')
+    [void][IO.Directory]::CreateDirectory("$root\outside")
+    [IO.File]::WriteAllText("$root\outside\keep",'sentinel')
+    $junction="$orphanStage\data\linked"
+    [void](New-Item -ItemType Junction -Path $junction -Target "$root\outside")
+    try {
+        $lease="$root\b\file2-$orphan.lease"
+        [IO.File]::WriteAllText($lease,(ConvertTo-Json @{folder=$folder;names=@('partial','linked/keep')} -Compress))
+        [IO.File]::SetLastWriteTimeUtc($lease,[datetime]::UtcNow.AddDays(-2))
+        $null=$sweep.Invoke($b,[object[]](,$null))
+        Check (!(Test-Path $lease) -and !(Test-Path "$orphanStage\data\partial")) 'Stale slot or bytes retained'
+        Check ([IO.File]::ReadAllText("$root\outside\keep") -ceq 'sentinel') 'Cleanup traversed junction'
+    } finally { if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) } }
+
+    function Raw-Offer([long]$length,[scriptblock]$verify) {
+        $rawId=[guid]::NewGuid().ToString()
+        $client=[Net.Sockets.TcpClient]::new([Net.IPEndPoint]::new([ipaddress]'127.0.0.2',0))
+        try {
+            $client.Connect('127.0.0.3',$b.TcpPort)
+            $cert=Get-ChatPeerCertificate $aid
+            $tls=[Net.Security.SslStream]::new($client.GetStream(),$false,{
+                param($sender,$remote,$chain,$errors)
+                $h=[Security.Cryptography.SHA256]::Create()
+                try { [BitConverter]::ToString($h.ComputeHash($remote.GetRawCertData())).Replace('-','') -ceq $b.Pin }
+                finally { $h.Dispose() }
+            },{ return $cert })
+            try {
+                $certs=[Security.Cryptography.X509Certificates.X509CertificateCollection]::new()
+                [void]$certs.Add($cert)
+                $tls.AuthenticateAsClient('fixture',$certs,[Security.Authentication.SslProtocols]::Tls12,$false)
+                $tls.ReadTimeout=40000
+                $manifest=[Text.Encoding]::UTF8.GetBytes('[{"name":"raw","size":'+$length+',"directory":false}]')
+                $frame=[Text.Encoding]::UTF8.GetBytes("LFPEER1|FILE2|$aid|$bid|$rawId|U2VuZGVy||"+$manifest.Length)
+                $tls.WriteByte($frame.Length -shr 8)
+                $tls.WriteByte($frame.Length -band 255)
+                $tls.Write($frame,0,$frame.Length)
+                $tls.Write($manifest,0,$manifest.Length)
+                $read=$b.GetType().GetMethod('ReadFrame',[Reflection.BindingFlags]'Static,NonPublic')
+                & $verify
+            } finally { $tls.Dispose() }
+        } finally { $client.Dispose() }
+    }
+    Raw-Offer ([long]::MaxValue) {
+        Check (($read.Invoke($null,@($tls)) -join '|') -ceq 'ERROR|remote-space') '64-bit free-space rejection'
+    }
+    Raw-Offer (3GB+19) {
+        Check (($read.Invoke($null,@($tls)) -join '|') -ceq 'READY') 'Large file not accepted'
+        Check (($read.Invoke($null,@($tls)) -join '|') -ceq 'OFFSET|0') 'Large file offset'
+        $lease="$root\b\file2-$rawId.lease"
+        [IO.File]::SetLastWriteTimeUtc($lease,[datetime]::UtcNow.AddDays(-2))
+        $null=$sweep.Invoke($b,[object[]](,$null))
+        Check (Test-Path $lease) 'Active transfer reclaimed'
+        $clock.Restart()
+        try { $null=$tls.ReadByte() } catch [IO.IOException] { }
+        Check ($clock.Elapsed.TotalSeconds -ge 27 -and $clock.Elapsed.TotalSeconds -lt 36) '30 second idle disconnect'
+        Check (!(Test-Path "$root\b\inbox\$rawId.json") -and !(Test-Path "$folder\raw")) 'Idle transfer published'
+    }
+    'PASS FILE2 103 MiB, atomic trees, SHA, cancelled prefix integrity, concurrent text, receipts and collisions'
+} finally {
+    Stop-ChatPeerRuntime $a
+    Stop-ChatPeerRuntime $b
+    foreach ($peerId in $aid,$bid) {
+        Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -ceq "CN=Codex-LAN-Peer-v1-$peerId" | ForEach-Object {
+            Remove-Item -LiteralPath ("Cert:\CurrentUser\My\"+$_.Thumbprint) -DeleteKey -Force
+        }
+    }
+    $full=[IO.Path]::GetFullPath($root)
+    if ([IO.Path]::GetDirectoryName($full) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
+        [IO.Path]::GetFileName($full) -match '^lf-file2-[a-f0-9]{32}$' -and [IO.Directory]::Exists($full)) {
+        Remove-Item -LiteralPath $full -Recurse -Force
+    }
+}

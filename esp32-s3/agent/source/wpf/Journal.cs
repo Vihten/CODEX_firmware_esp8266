@@ -23,7 +23,11 @@ namespace OfficeChat {
         ScrollViewer journalScroll;
         StackPanel journalFeed;
         Button journalOlder, journalNewer, journalUnread;
-        TextBlock journalError;
+        TextBlock journalError, journalProgress, toastProgress;
+        long progressRevision=Int64.MinValue;
+        string progressToastId;
+        List<IncomingTransfer> transfers=new List<IncomingTransfer>();
+        readonly HashSet<string> dismissedTransfers=new HashSet<string>();
         string journalPeer = "", journalSelected, journalRevision, shownPending;
         int journalStart;
         bool journalChanging, inboxPolling, toastComposing, journalDragging;
@@ -39,9 +43,19 @@ namespace OfficeChat {
             return items == null ? new string[0] : items.Cast<object>().Select(Convert.ToString).ToArray();
         }
 
+        sealed class JournalItem {
+            public string Name, Key;
+            public bool Directory, Legacy;
+            public bool Actionable { get { return Legacy || !String.IsNullOrEmpty(Key); } }
+            public bool Matches(JournalItem other) {
+                return Name==other.Name && Key==other.Key && Directory==other.Directory && Legacy==other.Legacy;
+            }
+        }
+
         sealed class JournalEntry {
             public string Id, Sender, Text, File, Stamp;
             public string[] Peers, Names, States;
+            public JournalItem[] Items;
             public bool Unread, HasFile, CanReply, MissingText;
             public DateTimeOffset Time;
 
@@ -53,6 +67,11 @@ namespace OfficeChat {
                 Peers = JournalStrings(row,"peers"); Names = JournalStrings(row,"targetNames");
                 States = JournalStrings(row,"status");
                 Unread = Yes(row,"unread"); HasFile = Yes(row,"has_file");
+                Items = DetailRows(row,"items").Select(item=>new JournalItem {
+                    Name=Detail(item,"name"), Key=Detail(item,"key"), Directory=Detail(item,"kind")=="directory"
+                }).Where(item=>item.Name.Length>0).ToArray();
+                if(Items.Length==0 && HasFile && File.Length>0)
+                    Items=new[] {new JournalItem {Name=File,Legacy=true}};
                 CanReply = Yes(row,"can_reply"); MissingText = Yes(row,"missingText");
                 Stamp = Detail(row,"received");
                 if (DateTimeOffset.TryParse(Stamp,CultureInfo.InvariantCulture,DateTimeStyles.AssumeLocal,out Time))
@@ -161,44 +180,67 @@ namespace OfficeChat {
             return button;
         }
 
-        string JournalFilePath(string id) {
-            string path = Detail(Call("FilePath",id),"path");
-            if (String.IsNullOrEmpty(path) || !File.Exists(path)) throw new IOException("Файл недоступний.");
+        string JournalFilePath(string id,JournalItem item) {
+            var result=item.Legacy ? Call("FilePath",id) : Call("ItemPath",id,item.Key);
+            string path=Detail(result,"path");
+            if(!(item.Directory ? Directory.Exists(path) : File.Exists(path)))
+                throw new IOException("Вкладення недоступне.");
             return path;
         }
 
-        FrameworkElement JournalFile(JournalEntry msg) {
-            var row = new DockPanel { Margin=new Thickness(0,4,0,0) };
-            var copy = JournalClipboardButton("Копіювати файл",delegate {
-                var files = new StringCollection {JournalFilePath(msg.Id)};
-                Clipboard.SetFileDropList(files);
+        // Keep the extension visible even when the filename stem is ellipsized.
+        FrameworkElement JournalItemName(JournalItem item) {
+            var name=new DockPanel {LastChildFill=true};
+            string extension=item.Directory ? "" : Path.GetExtension(item.Name);
+            if(extension.Length>0) {
+                var suffix=new TextBlock {Text=extension};
+                DockPanel.SetDock(suffix,Dock.Right); name.Children.Add(suffix);
+            }
+            name.Children.Add(new TextBlock {Text=(item.Directory ? "Папка · " : "")+
+                item.Name.Substring(0,item.Name.Length-extension.Length), TextTrimming=TextTrimming.CharacterEllipsis});
+            name.HorizontalAlignment=HorizontalAlignment.Left;
+            return name;
+        }
+
+        FrameworkElement JournalFile(string id,JournalItem item) {
+            var caption=JournalItemName(item);
+            if(!item.Actionable) {caption.ToolTip=item.Name; return caption;}
+            var row = new DockPanel { Margin=new Thickness(0,4,0,0), Background=journalSoft };
+            Func<string> path=delegate { return JournalFilePath(id,item); };
+            var copy = JournalClipboardButton(item.Directory ? "Копіювати папку" : "Копіювати файл",delegate {
+                Clipboard.SetFileDropList(new StringCollection {path()});
             });
+            var reveal=ActionButton("Показати в папці",delegate {
+                Process.Start(new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                    "explorer.exe"),"/select,\""+path()+"\"") {UseShellExecute=false});
+            });
+            JournalActionFace(reveal); reveal.Width=32; reveal.ToolTip="Показати в папці";
+            reveal.Content=JournalGlyph(reveal,"M 1,5 L 7,5 9,7 17,7 17,16 1,16 Z");
             DockPanel.SetDock(copy,Dock.Right); row.Children.Add(copy);
+            DockPanel.SetDock(reveal,Dock.Right); row.Children.Add(reveal);
             bool dragged = false;
-            var open = ActionButton(msg.File,delegate {
-                if (!dragged) Process.Start(new ProcessStartInfo(JournalFilePath(msg.Id)) {UseShellExecute=true,Verb="open"});
+            var open = ActionButton(item.Name,delegate {
+                if (!dragged) Process.Start(new ProcessStartInfo(path()) {UseShellExecute=true,Verb="open"});
                 dragged = false;
             });
             JournalActionFace(open);
-            open.HorizontalContentAlignment = HorizontalAlignment.Left;
+            open.HorizontalContentAlignment = HorizontalAlignment.Stretch;
             open.Padding=new Thickness(8,0,2,0);
-            var caption = new TextBlock { Text=msg.File,TextTrimming=TextTrimming.CharacterEllipsis };
-            open.Content = caption;
+            open.Content=caption;
             Action availability = delegate {
                 try {
-                    JournalFilePath(msg.Id);
-                    open.IsEnabled=copy.IsEnabled=true; caption.Text=msg.File;
-                    row.ToolTip=open.ToolTip="Відкрити або перетягнути файл";
+                    path();
+                    open.IsEnabled=copy.IsEnabled=reveal.IsEnabled=true;
+                    row.ToolTip=open.ToolTip=item.Name+" · Відкрити або перетягнути";
                 } catch(Exception ex) {
-                    open.IsEnabled=copy.IsEnabled=false; caption.Text="Файл недоступний — "+msg.File;
-                    row.ToolTip=ex.Message;
+                    open.IsEnabled=copy.IsEnabled=reveal.IsEnabled=false;
+                    row.ToolTip=item.Name+" · "+ex.Message;
                 }
             };
-            row.Background=journalSoft;
-            if(SystemParameters.HighContrast) {open.Foreground=copy.Foreground=SystemColors.HighlightTextBrush;}
+            if(SystemParameters.HighContrast) open.Foreground=copy.Foreground=reveal.Foreground=SystemColors.HighlightTextBrush;
             row.MouseEnter+=delegate {if(!journalDragging) availability();};
             open.PreviewKeyDown+=delegate {dragged=false;};
-            availability();
+            if(item.Legacy) availability();
             Point? down = null;
             open.PreviewMouseLeftButtonDown += delegate(object sender,MouseButtonEventArgs e) {
                 down = e.GetPosition(open); dragged = false;
@@ -214,13 +256,34 @@ namespace OfficeChat {
                     Math.Abs(delta.Y) < SystemParameters.MinimumVerticalDragDistance) return;
                 down = null; dragged = true; journalDragging = true;
                 try {
-                    var data = new DataObject(DataFormats.FileDrop,new string[] {JournalFilePath(msg.Id)});
+                    var data = new DataObject(DataFormats.FileDrop,new string[] {path()});
                     open.ReleaseMouseCapture();
                     DragDrop.DoDragDrop(open,data,DragDropEffects.Copy);
                 } catch (Exception ex) { open.ToolTip = ex.Message; } finally { journalDragging = false; }
             };
             row.Children.Add(open);
             return row;
+        }
+
+        // Generate controls only for visible roots, even for large selections.
+        sealed class JournalItemsList : ListBox {
+            public Func<JournalItem,FrameworkElement> MakeRow;
+            protected override void PrepareContainerForItemOverride(DependencyObject element,object item) {
+                base.PrepareContainerForItemOverride(element,item);
+                var container=(ListBoxItem)element;
+                container.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+                container.Padding=new Thickness(0); container.Focusable=false;
+                container.Content=MakeRow((JournalItem)item);
+            }
+        }
+
+        FrameworkElement JournalFiles(JournalEntry msg,bool toast) {
+            if(msg.Items.Length==1) return JournalFile(msg.Id,msg.Items[0]);
+            var list=new JournalItemsList {ItemsSource=msg.Items,MaxHeight=toast ? 112 : 210,
+                Background=Surface,Foreground=Ink,BorderThickness=new Thickness(0),MakeRow=item=>JournalFile(msg.Id,item)};
+            ScrollViewer.SetHorizontalScrollBarVisibility(list,ScrollBarVisibility.Disabled);
+            AutomationProperties.SetName(list,"Вкладення");
+            return list;
         }
 
         sealed class JournalCard {
@@ -256,7 +319,7 @@ namespace OfficeChat {
                 e.Handled=true;
             };
             stack.Children.Add(card.Body);
-            if (m.HasFile) stack.Children.Add(JournalFile(m));
+            if (m.Items.Length>0) stack.Children.Add(JournalFiles(m,false));
             card.States = JournalId(JournalLabel("",Muted),"TargetStatus");
             card.States.FontSize=13;card.States.Margin=new Thickness(0,10,0,0); stack.Children.Add(card.States);
             card.Row.PreviewMouseLeftButtonDown += delegate { SelectJournalCard(card); };
@@ -267,7 +330,7 @@ namespace OfficeChat {
         void PaintJournalCard(JournalCard card, JournalEntry m) {
             card.Message=m; card.Row.BorderBrush=m.Id==journalSelected ? Accent : Surface;
             card.Sender.Text=(m.Unread ? "● " : "")+m.Sender;
-            card.Stamp.Text=m.Stamp+(m.File.Length>0 && !m.HasFile ? "   ·   "+m.File : "");
+            card.Stamp.Text=m.Stamp+(m.File.Length>0 && m.Items.Length==0 ? "   ·   "+m.File : "");
             string body=m.MissingText ? "Текст не збережено" : m.Text;
             if (card.Body.Text!=body) card.Body.Text=body;
             card.Body.Visibility=body.Length>0 ? Visibility.Visible : Visibility.Collapsed;
@@ -344,6 +407,7 @@ namespace OfficeChat {
         }
 
         void RenderConversation(bool navigate,string id=null) {
+            PaintIncomingTransfers();
             bool atTail=journalStart+JournalPageSize>=conversation.Count &&
                 journalScroll.ScrollableHeight-journalScroll.VerticalOffset<=2;
             string first=conversation.Skip(journalStart).Select(m=>m.Id).FirstOrDefault();
@@ -375,7 +439,8 @@ namespace OfficeChat {
             for(int i=0;i<page.Length;i++) {
                 var msg=page[i]; JournalCard card;
                 if(!old.TryGetValue(msg.Id,out card)) card=MakeJournalCard(msg);
-                else if(card.Message.HasFile!=msg.HasFile || card.Message.File!=msg.File ||
+                else if(card.Message.Items.Length!=msg.Items.Length ||
+                    !card.Message.Items.Zip(msg.Items,(a,b)=>a.Matches(b)).All(equal=>equal) ||
                     (card.Message.Text.Length==0)!=(msg.Text.Length==0)) {
                     journalFeed.Children.Remove(card.Row); card=MakeJournalCard(msg);
                 }
@@ -448,12 +513,16 @@ namespace OfficeChat {
                     HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,CanContentScroll=false};
                 Grid.SetRow(journalScroll,1);Grid.SetColumn(journalScroll,1);grid.Children.Add(journalScroll);
                 journalError=JournalFeedback();
-                Grid.SetRow(journalError,2);Grid.SetColumnSpan(journalError,2);grid.Children.Add(journalError);
+                journalProgress=JournalId(JournalFeedback(),"IncomingProgress");
+                var footer=new StackPanel();
+                footer.Children.Add(new ScrollViewer {Content=journalProgress,MaxHeight=85,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
+                footer.Children.Add(journalError);
+                Grid.SetRow(footer,2);Grid.SetColumnSpan(footer,2);grid.Children.Add(footer);
                 window.Content=new Border{Background=Canvas,Child=grid};
                 window.Closed+=delegate {
                     journalWindow=null; journalRevision=null; journalSelected=null;
                     journalFeed=null; journalScroll=null; journalPeers=null;
-                    journalOlder=journalNewer=journalUnread=null; journalError=null;
+                    journalOlder=journalNewer=journalUnread=null; journalError=journalProgress=null;
                     conversation.Clear(); journalEntries.Clear();
                 };
                 window.Show();
@@ -478,6 +547,54 @@ namespace OfficeChat {
             return lastUnreadCount;
         }
 
+        sealed class IncomingTransfer {
+            public string Id, Sender, Peer, Description;
+
+            public IncomingTransfer(Dictionary<string,object> row) {
+                Id=Detail(row,"id"); Peer=Detail(row,"sender_id"); Sender=Detail(row,"sender_name");
+                if(String.IsNullOrWhiteSpace(Sender)) Sender=Peer;
+                long completed,total;
+                double speed;
+                long.TryParse(Detail(row,"file_bytes"),out completed);
+                long.TryParse(Detail(row,"file_total"),out total);
+                object rate;
+                double.TryParse(row.TryGetValue("bytes_per_second",out rate) ? Convert.ToString(rate,CultureInfo.InvariantCulture) : "",
+                    NumberStyles.Float,CultureInfo.InvariantCulture,out speed);
+                string phase;
+                switch(Detail(row,"phase")) {
+                    case "waiting": phase="Очікування"; break;
+                    case "verifying": phase="Перевірка"; break;
+                    case "saving": phase="Збереження"; break;
+                    case "receipt": phase="Підтвердження"; break;
+                    default: phase="Отримання"; break;
+                }
+                Description=phase+" · "+FormatTransferProgress(completed,total,speed);
+            }
+        }
+
+        void PaintIncomingTransfers() {
+            if(journalProgress!=null) journalProgress.Text=String.Join(Environment.NewLine,transfers
+                .Where(t=>journalPeer.Length==0 || t.Peer==journalPeer)
+                .Select(t=>(t.Sender.Length==0 ? "" : t.Sender+" · ")+t.Description));
+            if(toastProgress==null) return;
+            var active=transfers.FirstOrDefault(t=>t.Id==progressToastId);
+            if(active==null) inboxToast.Close();
+            else toastProgress.Text=active.Description;
+        }
+
+        void RefreshIncomingTransfers() {
+            string path=Path.Combine(Root,"incoming-progress.json");
+            long revision=File.GetLastWriteTimeUtc(path).Ticks;
+            if(revision==progressRevision) return;
+            Guid id;
+            transfers=File.Exists(path) ? DetailRows(Call("IncomingProgress"),"transfers")
+                .Select(row=>new IncomingTransfer(row)).Where(t=>Guid.TryParseExact(t.Id,"D",out id) &&
+                    !File.Exists(Path.Combine(Root,"seen",t.Id+".json"))).ToList() : new List<IncomingTransfer>();
+            dismissedTransfers.IntersectWith(transfers.Select(t=>t.Id));
+            progressRevision=revision;
+            PaintIncomingTransfers();
+        }
+
         public void PollInbox() {
             if(inboxPolling) return;
             inboxPolling=true;
@@ -486,24 +603,36 @@ namespace OfficeChat {
                 if(shownPending!=null) { Call("InboxShown",shownPending); shownPending=null; }
                 if(journalWindow!=null && journalWindow.WindowState!=WindowState.Minimized && !journalDragging)
                     RefreshJournal(false);
-                if(inboxToast!=null) {
+                try { RefreshIncomingTransfers(); }
+                catch(Exception ex) { Trace.TraceWarning("Office Chat transfer progress: {0}",ex.Message); }
+                if(inboxToast!=null && toastProgress==null) {
                     if(toastComposing || inboxToast.IsMouseOver || inboxToast.IsMouseCaptureWithin || journalDragging)
                         toastExpires=DateTime.UtcNow.AddSeconds(8);
                     if(DateTime.UtcNow<toastExpires) return;
                     inboxToast.Close();
                 }
                 string revision=Directory.GetLastWriteTimeUtc(Path.Combine(Root,"inbox")).Ticks.ToString(CultureInfo.InvariantCulture);
-                if(revision==emptyInboxRevision) return;
-                object raw;
-                var next=Call("InboxNext");
-                var row=next.TryGetValue("message",out raw) ? raw as Dictionary<string,object> : null;
-                if(row==null) {emptyInboxRevision=revision;return;}
-                var msg=new JournalEntry(row);
-                if(String.IsNullOrEmpty(msg.Id)) return;
-                ShowInboxToast(msg);
-                shownPending=msg.Id;
-                Call("InboxShown",msg.Id);
-                shownPending=null;
+                if(revision!=emptyInboxRevision) {
+                    object raw;
+                    var next=Call("InboxNext");
+                    var row=next.TryGetValue("message",out raw) ? raw as Dictionary<string,object> : null;
+                    if(row!=null) {
+                        var msg=new JournalEntry(row);
+                        if(String.IsNullOrEmpty(msg.Id)) return;
+                        if(inboxToast!=null) inboxToast.Close();
+                        if(transfers.RemoveAll(t=>t.Id==msg.Id)>0) PaintIncomingTransfers();
+                        ShowInboxToast(msg);
+                        shownPending=msg.Id;
+                        Call("InboxShown",msg.Id);
+                        shownPending=null;
+                        return;
+                    }
+                    emptyInboxRevision=revision;
+                }
+                if(inboxToast==null) {
+                    var active=transfers.FirstOrDefault(t=>!dismissedTransfers.Contains(t.Id));
+                    if(active!=null) ShowTransferToast(active);
+                }
             } catch(Exception ex) {
                 if(journalWindow!=null) journalError.Text=ex.Message;
                 Trace.TraceWarning("Office Chat inbox: {0}",ex.Message);
@@ -583,7 +712,7 @@ namespace OfficeChat {
                     more.Visibility=e.ExtentHeight>e.ViewportHeight+1 ? Visibility.Visible : Visibility.Collapsed;
                 }));
             }
-            if(msg.HasFile) content.Children.Add(JournalFile(msg));
+            if(msg.Items.Length>0) content.Children.Add(JournalFiles(msg,true));
             if(msg.CanReply) {
                 Button reply=null;
                 var editor=new DockPanel{Visibility=Visibility.Collapsed,Margin=new Thickness(0,12,0,2),MinHeight=40};
@@ -623,6 +752,34 @@ namespace OfficeChat {
                 reply.HorizontalAlignment=HorizontalAlignment.Right;content.Children.Add(reply);
                 content.Children.Add(editor);content.Children.Add(error);
             }
+            PresentToast(window);
+        }
+
+        void ShowTransferToast(IncomingTransfer transfer) {
+            var window=MakeWindow("Отримання вкладень",320,100);
+            window.WindowStyle=WindowStyle.None; window.ResizeMode=ResizeMode.NoResize;
+            window.Topmost=true; window.ShowInTaskbar=false; window.ShowActivated=false;
+            window.SizeToContent=SizeToContent.Height;window.FontFamily=journalFont;
+            window.WindowStartupLocation=WindowStartupLocation.Manual;
+            var content=new DockPanel {Margin=new Thickness(10,6,10,6)};
+            var close=ActionButton("Закрити",delegate {dismissedTransfers.Add(transfer.Id);window.Close();});
+            JournalActionFace(close); close.Content="×"; close.Width=24; close.ToolTip="Закрити";
+            DockPanel.SetDock(close,Dock.Right); content.Children.Add(close);
+            var labels=new StackPanel();
+            var sender=JournalLabel(transfer.Sender,Ink); sender.FontWeight=FontWeights.SemiBold;
+            labels.Children.Add(sender);
+            toastProgress=JournalId(JournalLabel(transfer.Description,Muted),"ToastTransferProgress");
+            labels.Children.Add(toastProgress); content.Children.Add(labels);
+            window.Content=new Border {Child=content,Background=Surface,BorderBrush=journalLine,BorderThickness=new Thickness(1)};
+            JournalId(window,"IncomingTransferToast");
+            progressToastId=transfer.Id;
+            window.Closed+=delegate {
+                toastProgress=null; progressToastId=null;
+            };
+            PresentToast(window);
+        }
+
+        void PresentToast(Window window) {
             ToastPoint cursor;GetCursorPos(out cursor);
             IntPtr monitor=MonitorFromPoint(cursor,2);
             window.SourceInitialized+=delegate {
@@ -635,7 +792,11 @@ namespace OfficeChat {
             };
             window.SizeChanged+=delegate {AnchorToast(window,monitor);};
             window.Closed+=delegate {inboxToast=null;toastComposing=false;};
-            window.PreviewKeyDown+=delegate(object s,KeyEventArgs e) {if(e.Key==Key.Escape) window.Close();};
+            window.PreviewKeyDown+=delegate(object s,KeyEventArgs e) {
+                if(e.Key!=Key.Escape) return;
+                if(progressToastId!=null) dismissedTransfers.Add(progressToastId);
+                window.Close();
+            };
             toastComposing=false;toastExpires=DateTime.UtcNow.AddSeconds(8);
             window.Show();inboxToast=window;
             AnchorToast(window,monitor);

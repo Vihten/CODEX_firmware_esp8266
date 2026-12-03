@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'agent_chat_peer.ps1')
 function Check($ok,$message) { if (-not $ok) { throw $message } }
@@ -72,7 +72,8 @@ function Invoke-InterruptedUpload($uuid,$leaf,[bool]$blockInbox) {
 $root = Join-Path ([IO.Path]::GetTempPath()) ('lf-file-' + [guid]::NewGuid().ToString('N'))
 $aid = New-FixtureId
 $bid = New-FixtureId
-$downloads = Join-Path $root 'b-downloads'
+$baseDownloads = Join-Path $root 'b-downloads'
+$downloads = Join-Path $baseDownloads 'Офісний чат'
 $redirect = Join-Path $root 'redirected Downloads'
 $inbox = Join-Path $root 'b\inbox'
 $seen = Join-Path $root 'b\seen'
@@ -124,9 +125,9 @@ try {
     Expect-FileReason { Send-File $uuid 'report.bin' } 'remote-save-io'
     Check ($b.LastReceiveError -ceq 'remote-save-io') 'Receiver leaked native IO error'
     [IO.File]::Delete($redirect)
-    $null = New-Item -ItemType Junction -Path $redirect -Target $downloads
-    Check ((Get-ChatDownloadsDirectory ("\\?\" + $redirect)) -ieq $downloads) 'Extended Downloads path'
-    Check ((Get-ChatDownloadsDirectory $redirect) -ieq $downloads) 'Downloads junction target'
+    $null = New-Item -ItemType Junction -Path $redirect -Target $baseDownloads
+    Check ((Get-ChatDownloadsDirectory ("\\?\" + $redirect)) -ieq $baseDownloads) 'Extended Downloads path'
+    Check ((Get-ChatDownloadsDirectory $redirect) -ieq $baseDownloads) 'Downloads junction target'
     Check ((Get-ChatDownloadsDirectory ([IO.Path]::GetPathRoot($root))) -eq [IO.Path]::GetPathRoot($root)) 'Drive root truncated'
     $originalSource=$source
     $source=Join-Path $root 'missing-private-file.bin'
@@ -187,6 +188,17 @@ try {
     Check ([IO.File]::Exists("$downloads\recover.bin")) 'Expected download rename before inbox failure'
     Check ((Send-File $recoverId 'recover.bin' $sha $size '') -ceq $recoverId) 'Post-READY save failure did not recover'
     Check (-not [IO.File]::Exists("$downloads\recover (1).bin")) 'Post-READY retry duplicated file'
+    $legacyId = [guid]::NewGuid().ToString()
+    $legacyPath = Join-Path $baseDownloads 'before-upgrade.bin'
+    [IO.File]::WriteAllBytes($legacyPath,$data)
+    $record.id = $legacyId
+    $record.attachment.name = 'before-upgrade.bin'
+    $record.attachment.path = $legacyPath
+    $oldJournal = @{receipt=$record;temp=(Join-Path $baseDownloads ('.lf-'+[guid]::NewGuid().ToString('N')+'.partial'))}
+    [IO.File]::WriteAllText("$root\b\file-$legacyId.pending",($oldJournal | ConvertTo-Json -Depth 5))
+    Check ((Send-File $legacyId 'before-upgrade.bin') -ceq $legacyId) 'Pre-upgrade journal recovery failed'
+    $oldReceipt = Get-Content "$inbox\$legacyId.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+    Check ($oldReceipt.attachment.path -ceq $legacyPath -and !(Test-Path "$downloads\before-upgrade.bin")) 'Pre-upgrade file relocated'
     [IO.File]::WriteAllBytes($source,[byte[]]@())
     $emptyId = [guid]::NewGuid().ToString()
     $emptySha = (Get-FileHash -LiteralPath $source).Hash.ToLowerInvariant()

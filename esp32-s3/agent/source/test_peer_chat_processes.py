@@ -196,7 +196,8 @@ def verify(base, board, children, logs):
     archive = base / "Креслення 💾.zip"
     with ZipFile(archive, "w") as zipped:
         zipped.writestr("деталь.bin", os.urandom(1024 * 1024))
-    existing = b / "Downloads" / archive.name
+    existing = b / "Downloads" / "Офісний чат" / archive.name
+    existing.parent.mkdir(exist_ok=True)
     existing.write_bytes(b"previous download")
     put(a / "attach.json", {"to": bid, "path": str(archive)})
     file_id = until("attachment staged", lambda: read(a / "attachment-id.json"), children)["id"]

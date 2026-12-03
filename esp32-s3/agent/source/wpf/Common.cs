@@ -23,6 +23,35 @@ namespace OfficeChat {
         readonly Brush Surface = Tone("#FFFFFF", SystemColors.WindowBrush);
         readonly Brush Canvas = Tone("#F4FAF8", SystemColors.ControlBrush);
 
+        static readonly string[] sizeUnits = { "Б","КБ","МБ","ГБ","ТБ","ПБ","ЕБ" };
+        static readonly System.Globalization.CultureInfo transferCulture = System.Globalization.CultureInfo.GetCultureInfo("uk-UA");
+
+        static int TransferUnit(double value) {
+            int unit=0;
+            while(value>=1000 && unit<sizeUnits.Length-1) { value/=1000; unit++; }
+            return unit;
+        }
+        public static string FormatTransferProgress(long completed,long total,double bytesPerSecond) {
+            total=Math.Max(0,total);
+            completed=Math.Max(0,Math.Min(completed,total));
+            int unit=TransferUnit(total);
+            double divisor=Math.Pow(1000,unit);
+            string text=(completed/divisor).ToString("0.##",transferCulture)+" з "+
+                (total/divisor).ToString("0.##",transferCulture)+" "+sizeUnits[unit];
+            if(!(bytesPerSecond>0) || double.IsInfinity(bytesPerSecond)) return text;
+            int speedUnit=TransferUnit(bytesPerSecond);
+            text+=" · "+(bytesPerSecond/Math.Pow(1000,speedUnit)).ToString("0.#",transferCulture)+" "+sizeUnits[speedUnit]+"/с";
+            double seconds=Math.Ceiling((total-completed)/bytesPerSecond);
+            if(seconds>=1 && seconds<TimeSpan.MaxValue.TotalSeconds) {
+                double duration=seconds;
+                string suffix=" с";
+                if(seconds>=3600){duration=seconds/3600;suffix=" год";}
+                else if(seconds>=60){duration=seconds/60;suffix=" хв";}
+                text+=" · ~"+Math.Round(duration,MidpointRounding.AwayFromZero).ToString("0",transferCulture)+suffix;
+            }
+            return text;
+        }
+
         Window MakeWindow(string title, double w, double h) {
             var area = SystemParameters.WorkArea;
             var window = new Window {

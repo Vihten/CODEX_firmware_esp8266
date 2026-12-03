@@ -105,8 +105,14 @@ try {
     [IO.File]::WriteAllText((Join-Path $root "seen/$($message.id).json"),($message | ConvertTo-Json -Depth 4))
     Show-History
     [Windows.Forms.Application]::DoEvents()
-    $file = $historyBody.Parent.Controls['ReceivedFile']
-    Assert ($file.Visible -and $file.Controls['CopyFile'].Enabled -and $historyList.Items[0].SubItems[2].Text -ceq $message.attachment.name) 'History lost attachment'
+    $row = $historyFeed.Controls[$message.id]
+    $file = $row.Controls['ReceivedFile']
+    Assert ($file.Visible -and $file.Controls['CopyFile'].Enabled -and $file.Controls['FileName'].Text -ceq $message.attachment.name) 'History lost attachment name or file action'
+    $drop = Get-ReceivedFileDrop $file
+    Assert ($drop.GetFileDropList().Count -eq 1 -and $drop.GetFileDropList()[0] -ceq $path) 'Journal drag resolved a different file'
+    Send-FileMouse $file.Controls['FileName'] Down Left
+    Send-FileMouse $file.Controls['FileName'] Up Left
+    Assert ($opened.Count -eq 2 -and $opened[1] -ceq $path) 'Journal file action opened the wrong attachment'
     Save-Preview $historyWindow history
     [IO.File]::Delete($path)
     $file.Controls['CopyFile'].PerformClick()

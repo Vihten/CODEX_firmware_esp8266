@@ -305,6 +305,19 @@ public sealed class OfficeChatNotificationText : TextBox {
     }
 }
 
+public sealed class OfficeChatJournalText : TextBox {
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint="SendMessageW")]
+    private static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+    protected override void WndProc(ref Message m) {
+        // The read-only edit shows its full contents. Scroll the surrounding feed.
+        if (m.Msg == 0x020A && Parent != null && Parent.Parent is ScrollableControl) {
+            m.Result = SendMessage(Parent.Parent.Handle, m.Msg, m.WParam, m.LParam);
+            return;
+        }
+        base.WndProc(ref m);
+    }
+}
+
 public sealed class OfficeChatDraft : TextBox {
     public Color HintColor { get; set; }
     public const string Hint = "Повідомлення…";
@@ -2337,11 +2350,7 @@ function Show-Incoming($message) {
         param($control,$e)
         $notification = $control.FindForm()
         Show-History -MessageId $notification.Tag
-        $row = $historyList.Items[$notification.Tag]
-        if ($row) {
-            $row.Selected = $true
-            $row.Focused = $true
-            $row.EnsureVisible()
+        if ($historyCurrentId -eq $notification.Tag) {
             $notification.Close()
         }
     }
@@ -2510,12 +2519,17 @@ function Get-JournalFiles {
     }
 }
 
-function Get-JournalMessages($files) {
+function Get-JournalMessages($files,$cache,$roster = (Get-TrustRoster)) {
     $entries = @{}
     $drafts = @{}
     $labels = @{pending='очікує';delivered='доставлено';failed='не доставлено';uncertain='доставку не підтверджено'}
     foreach ($file in $files) {
-        try { $m = Read-ChatJson $file.FullName } catch { continue }
+        $version = "$($file.Length)/$($file.LastWriteTimeUtc.Ticks)"
+        $cached = if ($null -ne $cache) { $cache[$file.FullName] }
+        if ($cached -and $cached.Version -eq $version) { $m = $cached.Message } else {
+            try { $m = Read-ChatJson $file.FullName } catch { continue }
+            if ($null -ne $cache) { $cache[$file.FullName] = @{Version=$version;Message=$m} }
+        }
         if ($file.BaseName -notmatch $chatUuid -or $file.BaseName -ne $m.id) { continue }
         $folder = $file.Directory.Name
         if ($folder -in 'inbox','seen') {
@@ -2535,10 +2549,6 @@ function Get-JournalMessages($files) {
         }
         if (!$targets) { continue }
         $names = @(foreach ($t in $targets) { if ($t.name) { $t.name } elseif ($t.id -eq 'board') { 'Табло' } else { $t.id } })
-        $states = @(foreach ($t in $targets) {
-            $label = if ($t.id -eq 'board') { 'Табло' } elseif ($t.name) { "$($t.name) ($($t.id))" } else { $t.id }
-            "$label — $($labels[[string]$t.state])"
-        })
         $draft = $drafts[$key]
         $body = if ($m.text -is [string]) { $m.text } elseif ($draft) { $draft.text } else { '' }
         $attachmentName = if ($m.attachment_name) { $m.attachment_name } else { $draft.attachment.name }
@@ -2547,83 +2557,333 @@ function Get-JournalMessages($files) {
             try { $when = [DateTimeOffset]::FromUnixTimeSeconds($m.queued).LocalDateTime } catch { }
         }
         $entries[$key] = [pscustomobject]@{id=$key;sender_name="Кому: $($names -join ', ')";text=[string]$body
-            received=$when;peers=@($targets | ForEach-Object id);targetNames=$names;status=$states;attachment_name=$attachmentName
+            received=$when;peers=@($targets | ForEach-Object id);targetNames=$names;targets=@($targets);status=@();attachment_name=$attachmentName
             missingText=($m.text -isnot [string] -and !$draft)}
     }
-    $entries.Values | Sort-Object received,id -Descending
+    $ordered = @($entries.Values | Sort-Object received,id)
+    $names = @{board='Табло'}
+    foreach ($m in $ordered) {
+        if ($m.sender_id -and $m.sender_name -ne $m.sender_id) { $names[$m.sender_id] = $m.sender_name }
+        foreach ($t in $m.targets) { if ($t.id -and $t.name -and $t.name -ne $t.id) { $names[$t.id] = $t.name } }
+    }
+    foreach ($peer in $roster.agents) {
+        if ($peer.id -and $peer.name -and $peer.name -ne $peer.id -and $peer.id -ne 'board') { $names[$peer.id] = $peer.name }
+    }
+    $aliases = @{}
+    foreach ($seat in $seats) {
+        foreach ($alias in (@($seat.Name) + $seat.Aliases)) { $aliases[$alias] = $seat.Name }
+    }
+    $byName = @{}
+    foreach ($id in @($names.Keys)) {
+        $name = $names[$id]
+        if ($aliases.ContainsKey($name)) { $name = $names[$id] = $aliases[$name] }
+        $byName[$name] = if ($byName.ContainsKey($name)) { '' } else { $id }
+    }
+    foreach ($m in $ordered) {
+        if ($m.id.StartsWith('sent-')) {
+            $m.targetNames = @(foreach ($id in $m.peers) { if ($names[$id]) { $names[$id] } else { $id } })
+            $m.sender_name = "Кому: $($m.targetNames -join ', ')"
+            $m.status = @(for ($i=0; $i -lt $m.targets.Count; $i++) {
+                "$($m.targetNames[$i]) — $($labels[[string]$m.targets[$i].state])"
+            })
+        } else {
+            $id = $m.sender_id
+            $name = $m.sender_name
+            if ($aliases.ContainsKey($name)) { $name = $aliases[$name] }
+            if (!$id) { $id = if ($byName[$name]) { $byName[$name] } else { $name } }
+            $m.peers = @($id)
+            $m | Add-Member NoteProperty targetNames @($(if ($names[$id]) { $names[$id] } else { $name })) -Force
+        }
+        $m
+    }
+}
+
+function Set-JournalCurrent($card) {
+    if (!$card -or $script:loadingJournal -or !$historyFeed.ClientRectangle.IntersectsWith($card.Bounds)) { return }
+    $previous = if ($historyCurrentId) { $historyFeed.Controls[$historyCurrentId] }
+    $script:historyCurrentId = $card.Name
+    if ($previous -and $previous -ne $card) { $previous.Invalidate() }
+    $card.Invalidate()
+    if (!$journalUnreadIds.ContainsKey($card.Name)) { return }
+    try {
+        [void][IO.Directory]::CreateDirectory((Join-Path $MailboxRoot 'read'))
+        [IO.File]::WriteAllText((Join-Path $MailboxRoot "read/$($card.Name).json"),'')
+        $ticket = Join-Path $MailboxRoot "unread/$($card.Name).json"
+        if ([IO.File]::Exists($ticket)) { [IO.File]::Delete($ticket) }
+    } catch [IO.IOException] { return }
+    $journalUnreadIds.Remove($card.Name)
+    $card.Controls['Sender'].Text = $card.Tag.sender_name
+    Update-JournalNavigation
+    Update-JournalTray
+}
+
+function Update-JournalNavigation {
+    $historyOlder.Enabled = $historyStart -gt 0
+    $historyNewer.Enabled = $historyStart + $historyPageSize -lt $historyMessages.Count
+    $remaining = 0
+    foreach ($m in $historyMessages) { if ($journalUnreadIds.ContainsKey($m.id)) { $remaining++ } }
+    $historyUnread.Enabled = $remaining -gt 0
+    $historyUnread.Text = if ($remaining) { "Непрочитані ($remaining)" } else { 'Непрочитані' }
+}
+
+function New-JournalCard($message) {
+    $card = [Windows.Forms.Panel]::new()
+    $card.Name = $message.id
+    $card.BackColor = $chatColors.Surface
+    $card.Tag = $message
+    $card.Add_Paint({ param($source,$paint)
+        if ($source.Name -ne $historyCurrentId) { return }
+        $brush = [Drawing.SolidBrush]::new($chatColors.Accent)
+        try { $paint.Graphics.FillRectangle($brush,0,0,3,$source.Height) } finally { $brush.Dispose() }
+    })
+    $heading = New-ChatLabel ''
+    $heading.Name = 'Sender'
+    $heading.Font = Get-ChatFont Label
+    $stamp = New-ChatLabel ''
+    $stamp.Name = 'Timestamp'
+    $stamp.Font = Get-ChatFont Caption
+    $stamp.ForeColor = $chatColors.Muted
+    $body = [OfficeChatJournalText]::new()
+    $body.Name = 'MessageBody'
+    $body.AccessibleName = 'Текст повідомлення'
+    $body.Multiline = $body.ReadOnly = $body.WordWrap = $true
+    $body.HideSelection = $false
+    $body.BorderStyle = 'None'
+    $body.Font = Get-ChatFont Body
+    $body.ForeColor = $chatColors.Ink
+    $body.BackColor = $card.BackColor
+    $copy = New-ChatCopyAction $body
+    foreach ($control in $heading,$stamp,$body,$copy) {
+        $control.Dock = 'None'
+        $card.Controls.Add($control)
+    }
+    if ($message.attachment) {
+        $file = New-ReceivedFileRow
+        $file.Tag.Message = $message
+        $fileLabel = $file.Controls['FileName']
+        $fileLabel.TabStop = $true
+        $fileLabel.Add_KeyDown({ param($source,$key)
+            if ($key.KeyCode -ne 'Enter') { return }
+            $key.SuppressKeyPress = $true
+            $path = Update-ReceivedFile $source.Parent
+            if ($path) {
+                try { Open-ReceivedFile $path }
+                catch { Show-ChatNotice 'Не вдалося відкрити файл.' $source.FindForm() }
+            }
+        })
+        [void](Update-ReceivedFile $file)
+        $card.Controls.Add($file)
+    }
+    if ($message.id.StartsWith('sent-')) {
+        $status = New-ChatLabel ''
+        $status.Name = 'TargetStatus'
+        $status.Dock = 'None'
+        $status.ForeColor = $chatColors.Muted
+        $status.Font = Get-ChatFont Caption
+        $card.Controls.Add($status)
+    }
+    $activate = { param($control,$e)
+        while ($control -and $control.Parent -ne $historyFeed) { $control = $control.Parent }
+        Set-JournalCurrent $control
+    }
+    $card.Add_MouseDown($activate)
+    foreach ($control in $card.Controls) {
+        $control.Add_MouseDown($activate)
+        $control.Add_KeyDown({ param($source,$key)
+            if ($key.KeyCode -eq 'Enter') { Set-JournalCurrent $source.Parent }
+        })
+        foreach ($child in $control.Controls) { $child.Add_MouseDown($activate) }
+    }
+    return $card
+}
+
+function Sync-JournalCard($card,$message) {
+    $card.Tag = $message
+    $card.Controls['Sender'].Text = if ($journalUnreadIds.ContainsKey($message.id)) { "● $($message.sender_name)" } else { $message.sender_name }
+    $stamp = $message.received.ToString('dd.MM.yyyy HH:mm')
+    if ($message.attachment_name) { $stamp += "   ·   $($message.attachment_name)" }
+    $card.Controls['Timestamp'].Text = $stamp
+    $text = if ($message.missingText) { 'Текст не збережено' } else { $message.text -replace '\r\n|\r|\n',[Environment]::NewLine }
+    $body = $card.Controls['MessageBody']
+    if ($body.Text -cne $text) { $body.Text = $text }
+    $body.Visible = [bool]$text
+    $card.Controls['CopyMessage'].Visible = [bool]$message.text
+    if ($card.Controls['TargetStatus']) { $card.Controls['TargetStatus'].Text = $message.status -join [Environment]::NewLine }
+}
+
+function Resize-JournalFeed {
+    if (!$historyFeed -or $historyFeed.IsDisposed -or $script:sizingJournal -or $script:loadingJournal) { return }
+    $script:sizingJournal = $true
+    $historyFeed.SuspendLayout()
+    try {
+        $scroll = -$historyFeed.AutoScrollPosition.Y
+        $gap = [Math]::Max(6,[int]($historyFeed.Font.Height / 2))
+        # Reserve the scrollbar gutter even on short pages, to keep wrapping stable.
+        $width = [Math]::Max(100,$historyFeed.Width - [Windows.Forms.SystemInformation]::VerticalScrollBarWidth - $gap)
+        $inner = $width - 4*$gap
+        $top = 0
+        foreach ($card in $historyFeed.Controls) {
+            if ($card.Name -eq 'EmptyJournal') {
+                $card.SetBounds(0,0,$width,4*$gap)
+                continue
+            }
+            $left = 2*$gap
+            $y = $gap
+            $copy = $card.Controls['CopyMessage']
+            $copy.SetBounds(($width-5*$gap),$y,(4*$gap),(4*$gap))
+            foreach ($field in 'Sender','Timestamp','MessageBody','ReceivedFile','TargetStatus') {
+                $c = $card.Controls[$field]
+                if (!$c -or !$c.Visible) { continue }
+                $w = if ($field -in 'Sender','Timestamp') { $inner - 4*$gap } else { $inner }
+                if ($field -eq 'MessageBody') {
+                    $c.Width = $w
+                    $lines = 1 + $c.GetLineFromCharIndex($c.TextLength)
+                    $h = $lines * $c.Font.Height + 4
+                } elseif ($field -eq 'ReceivedFile') { $h = 4*$gap }
+                else { $h = $c.GetPreferredSize([Drawing.Size]::new($w,0)).Height + 2 }
+                $c.SetBounds($left,$y,$w,$h)
+                $y += $h
+                if ($field -ne 'Sender') { $y += $gap }
+            }
+            $card.SetBounds(0,($top-$scroll),$width,($y+$gap))
+            $top += $card.Height + 2
+        }
+        $historyFeed.AutoScrollMinSize = [Drawing.Size]::new(0,$top)
+    } finally {
+        $historyFeed.ResumeLayout()
+        $script:sizingJournal = $false
+    }
+}
+
+function Show-JournalPage([int]$start,[string]$target,[switch]$PreserveScroll,[switch]$Bottom) {
+    $anchor = $null
+    $offset = 0
+    if ($PreserveScroll) {
+        $anchor = $historyFeed.Controls | Where-Object { $_.Bottom -gt 0 } | Select-Object -First 1
+        if ($anchor) { $offset = $anchor.Top }
+    }
+    $script:historyStart = [Math]::Max(0,[Math]::Min($start,[Math]::Max(0,$historyMessages.Count-1)))
+    $items = @($historyMessages | Select-Object -Skip $historyStart -First $historyPageSize)
+    $keep = @{}
+    foreach ($m in $items) { $keep[$m.id] = $true }
+    $script:loadingJournal = $true
+    $historyFeed.SuspendLayout()
+    try {
+        foreach ($card in @($historyFeed.Controls)) {
+            if (!$keep.ContainsKey($card.Name)) { $card.Dispose() }
+        }
+        if (!$items.Count) {
+            $empty = New-ChatLabel 'Повідомлень ще немає.'
+            $empty.Dock = 'None'
+            $empty.Name = 'EmptyJournal'
+            $empty.TextAlign = 'MiddleCenter'
+            $historyFeed.Controls.Add($empty)
+        }
+        for ($i=0; $i -lt $items.Count; $i++) {
+            $m = $items[$i]
+            $card = $historyFeed.Controls[$m.id]
+            if (!$card) {
+                $card = New-JournalCard $m
+                $historyFeed.Controls.Add($card)
+            }
+            Sync-JournalCard $card $m
+            $historyFeed.Controls.SetChildIndex($card,$i)
+        }
+    } finally { $historyFeed.ResumeLayout(); $script:loadingJournal = $false }
+    Resize-JournalFeed
+    $card = if ($target) { $historyFeed.Controls[$target] }
+    if ($card) { $anchor = $card; $offset = 0 }
+    $y = if ($Bottom) { $historyFeed.DisplayRectangle.Height }
+        elseif ($anchor -and !$anchor.IsDisposed) { $anchor.Top - $historyFeed.AutoScrollPosition.Y - $offset } else { 0 }
+    $historyFeed.AutoScrollPosition = [Drawing.Point]::new(0,[Math]::Max(0,$y))
+    if ($card) { Set-JournalCurrent $card }
+    Update-JournalNavigation
+}
+
+function Open-JournalTarget([string]$id) {
+    $index = 0
+    foreach ($m in $historyMessages) {
+        if (($id -and $m.id -eq $id) -or (!$id -and $journalUnreadIds.ContainsKey($m.id))) {
+            Show-JournalPage ([Math]::Floor($index / $historyPageSize)*$historyPageSize) $m.id
+            return
+        }
+        $index++
+    }
+    $script:historyCurrentId = $null
+    if ($id) {
+        Show-JournalPage ([Math]::Max(0,$historyMessages.Count-$historyPageSize)) -Bottom
+        return
+    }
+    $latest = if ($historyMessages.Count) { $historyMessages[-1].id }
+    Show-JournalPage ([Math]::Max(0,$historyMessages.Count-$historyPageSize)) $latest
 }
 
 function Update-Journal([switch]$Choose,[string]$MessageId,[switch]$FilterChanged) {
-    # The worker publishes by atomic replacement. Poll directories, not every archived file.
+    $rosterStamp = [IO.File]::GetLastWriteTimeUtc((Join-Path $MailboxRoot 'roster.json')).Ticks
+    if ($rosterStamp -ne $journalRosterStamp) {
+        $script:journalRosterStamp = $rosterStamp
+        $script:journalRoster = Get-TrustRoster
+        # Online state, counters and heartbeat times do not affect conversation names.
+        $script:journalRosterNames = @($journalRoster.agents | Sort-Object id,name | ForEach-Object {
+            "$($_.id)=$($_.name)"
+        }) -join [char]0
+    }
     $signature = @(
         foreach ($folder in 'inbox','seen','recovered','outbox','failed','deliveries') {
             [IO.Directory]::GetLastWriteTimeUtc((Join-Path $MailboxRoot $folder)).Ticks
         }
+        $journalRosterNames
     ) -join ','
-    if (!$Choose -and !$FilterChanged -and $signature -ceq $script:journalSignature) { return }
-    $previous = ($historyList.SelectedItems | Select-Object -First 1).Name
-    $selectionStart = $historyBody.SelectionStart
-    $selectionLength = $historyBody.SelectionLength
-    $script:journalSignature = $signature
-    $peer = if (!$Choose -and $historyFilter.SelectedIndex -gt 0) { $historyFilter.SelectedItem.Id }
-    $messages = @(Get-JournalMessages @(Get-JournalFiles))
-    $unread = Get-UnreadJournalIds
+    $changed = $signature -cne $script:journalSignature
+    if (!$Choose -and !$FilterChanged -and !$changed) { return }
+    $peer = if (!$Choose -and $historyPeers.SelectedItem) { $historyPeers.SelectedItem.Id } else { '' }
+    $oldFirst = if ($historyMessages.Count) { $historyMessages[$historyStart].id }
+    $followBottom = $historyStart + $historyPageSize -ge $historyMessages.Count -and
+        $historyFeed.DisplayRectangle.Bottom -le $historyFeed.ClientSize.Height + 2
+    if ($changed) {
+        $files = @(Get-JournalFiles)
+        $script:journalAll = @(Get-JournalMessages $files $journalFileCache $journalRoster)
+        $paths = @{}
+        foreach ($file in $files) { $paths[$file.FullName] = $true }
+        foreach ($path in @($journalFileCache.Keys)) { if (!$paths.ContainsKey($path)) { $journalFileCache.Remove($path) } }
+        $script:journalSignature = $signature
+    }
+    $script:journalUnreadIds = Get-UnreadJournalIds
     $script:loadingJournal = $true
-    $historyList.BeginUpdate()
     try {
-        $names = @{}
-        foreach ($m in $messages) {
-            for ($i=0; $i -lt $m.peers.Count; $i++) {
-                $id = $m.peers[$i]
-                $name = if ($m.targetNames) { $m.targetNames[$i] } else { $m.sender_name }
-                if (!$names.ContainsKey($id) -or $name -ne $id) { $names[$id] = $name }
+        if ($changed) {
+            $names = @{}
+            foreach ($m in $journalAll) {
+                for ($i=0; $i -lt $m.peers.Count; $i++) { $names[$m.peers[$i]] = $m.targetNames[$i] }
             }
+            $duplicates = @{}
+            foreach ($name in $names.Values) { $duplicates[$name]++ }
+            $historyPeers.BeginUpdate()
+            try {
+                $historyPeers.Items.Clear()
+                [void]$historyPeers.Items.Add([pscustomobject]@{Id='';Label='Усі повідомлення'})
+                foreach ($id in ($names.Keys | Sort-Object { $names[$_] }, { $_ })) {
+                    $label = $names[$id]
+                    if ($duplicates[$label] -gt 1) { $label += " ($id)" }
+                    [void]$historyPeers.Items.Add([pscustomobject]@{Id=$id;Label=$label})
+                }
+            } finally { $historyPeers.EndUpdate() }
         }
-        $historyFilter.Items.Clear()
-        [void]$historyFilter.Items.Add([pscustomobject]@{Label='Усі співрозмовники';Id=''})
-        $historyFilter.SelectedIndex = 0
-        foreach ($id in ($names.Keys | Sort-Object { $names[$_] })) {
-            $label = if ($names[$id] -eq $id -or $id -eq 'board') { $names[$id] } else { "$($names[$id]) ($id)" }
-            $idx = $historyFilter.Items.Add([pscustomobject]@{Label=$label;Id=$id})
-            if ($id -eq $peer) { $historyFilter.SelectedIndex = $idx }
+        $selection = 0
+        for ($i=1; $i -lt $historyPeers.Items.Count; $i++) {
+            if ($historyPeers.Items[$i].Id -eq $peer) { $selection = $i; break }
         }
-        $historyList.Items.Clear()
-        foreach ($m in $messages) {
-            if ($peer -and $peer -notin $m.peers) { continue }
-            Add-HistoryMessage $m $m.received $false
-        }
-        $hasRows = $historyList.Items.Count -gt 0
-        $historyList.Parent.Visible = $hasRows
-        $historyList.Parent.Parent.Controls['EmptyJournal'].Visible = !$hasRows
-    } finally { $historyList.EndUpdate(); $script:loadingJournal = $false }
-    $row = if ($MessageId) { $historyList.Items[$MessageId] }
-        elseif (!$Choose -and !$FilterChanged -and $previous) { $historyList.Items[$previous] }
-    if (!$row -and ($Choose -or $FilterChanged)) {
-        $row = $historyList.Items | Where-Object { $unread.ContainsKey($_.Name) } | Select-Object -First 1
-        if (!$row -and $hasRows) { $row = $historyList.Items[0] }
+        $historyPeers.SelectedIndex = $selection
+    } finally { $script:loadingJournal = $false }
+    $peer = $historyPeers.SelectedItem.Id
+    $script:historyMessages = @(foreach ($m in $journalAll) { if (!$peer -or $peer -in $m.peers) { $m } })
+    if ($Choose -or $FilterChanged) { Open-JournalTarget $MessageId; return }
+    if ($followBottom) {
+        Show-JournalPage ([Math]::Max(0,$historyMessages.Count-$historyPageSize)) -Bottom
+        return
     }
-    if ($row) {
-        $row.Selected = $true
-        $row.Focused = $true
-        $row.EnsureVisible()
-        if ($row.Name -eq $previous) { $historyBody.Select($selectionStart,$selectionLength) }
-    }
-}
-
-function Add-HistoryMessage($message,[datetime]$received,[bool]$prepend) {
-    if (-not $message.sender_name -or $message.text -isnot [string] -or $historyList.Items.ContainsKey($message.id)) { return }
-    $row = [Windows.Forms.ListViewItem]::new([string]$message.sender_name)
-    $row.Name = $message.id
-    $row.Tag = $message
-    [void]$row.SubItems.Add($received.ToString('dd.MM.yyyy HH:mm'))
-    $snippet = ($message.text -replace '\s+',' ').Trim()
-    if ($message.missingText) { $snippet = 'Текст не збережено' }
-    if ($message.attachment) { $snippet = ("$($message.attachment.name)  $snippet").TrimEnd() }
-    if ($message.attachment_name) { $snippet = ("$($message.attachment_name)  $snippet").TrimEnd() }
-    $message | Add-Member NoteProperty journalUnread ($unread.ContainsKey($message.id)) -Force
-    if ($message.journalUnread) { $row.Text = "● $($row.Text)" }
-    [void]$row.SubItems.Add($snippet)
-    if ($prepend) { [void]$historyList.Items.Insert(0,$row) } else { [void]$historyList.Items.Add($row) }
+    $start = if ($oldFirst) { [array]::IndexOf(@($historyMessages | ForEach-Object id),$oldFirst) } else { 0 }
+    Show-JournalPage ([Math]::Max(0,$start)) -PreserveScroll
 }
 
 function New-JournalMenuItem {
@@ -2633,213 +2893,101 @@ function New-JournalMenuItem {
 }
 
 function Show-History([string]$MessageId) {
-    if ($historyWindow -and -not $historyWindow.IsDisposed) {
+    if ($historyWindow -and !$historyWindow.IsDisposed) {
         if ($historyWindow.WindowState -eq 'Minimized') { $historyWindow.WindowState = 'Normal' }
         $historyWindow.Activate()
         Update-Journal -Choose -MessageId $MessageId
         return
     }
+    $script:journalFileCache = @{}
+    $script:journalSignature = $null
+    $script:journalRosterStamp = $null
+    $script:historyMessages = @()
+    $script:historyStart = 0
+    $script:historyPageSize = 24
     $script:historyWindow = [OfficeChatWindow]::new($true)
     $historyWindow.Text = 'Журнал повідомлень'
     $historyWindow.Font = Get-ChatFont Body
     $historyWindow.AutoScaleMode = 'Dpi'
-    $historyWindow.ClientSize = [Drawing.Size]::new(828,464)
-    $historyWindow.MinimumSize = [Drawing.Size]::new(560,320)
+    $historyWindow.ClientSize = [Drawing.Size]::new(880,540)
+    $historyWindow.MinimumSize = [Drawing.Size]::new(620,340)
     $historyWindow.BackColor = $chatColors.Canvas
     $historyWindow.ForeColor = $chatColors.Ink
 
-    $page = [Windows.Forms.Panel]::new()
-    $page.Padding = [Windows.Forms.Padding]::new(20,0,20,20)
-    $page.Dock = 'Fill'
-    $historyWindow.Controls.Add($page)
-    $content = [Windows.Forms.Panel]::new()
-    $content.Dock = 'Fill'
-    $content.BackColor = $chatColors.Surface
-    $page.Controls.Add($content)
-    $script:historyFilter = [Windows.Forms.ComboBox]::new()
-    $historyFilter.DropDownStyle = 'DropDownList'
-    $historyFilter.AccessibleName = 'Співрозмовник'
-    $historyFilter.DisplayMember = 'Label'
-    $historyFilter.Dock = 'Top'
-    $page.Controls.Add($historyFilter)
-    $historyFilter.Add_SelectedIndexChanged({ if (!$script:loadingJournal) { Update-Journal -FilterChanged } })
-    $title = New-ChatLabel 'Журнал повідомлень'
-    $title.Font = Get-ChatFont Title
-    $title.Dock = 'Top'
-    $title.Height = $title.Font.Height + 30
-    $page.Controls.Add($title)
-
-    $empty = New-ChatLabel 'Повідомлень ще немає.'
-    $empty.Name = 'EmptyJournal'
-    $empty.ForeColor = $chatColors.Muted
-    $empty.TextAlign = 'MiddleCenter'
-    $content.Controls.Add($empty)
-    $panes = [Windows.Forms.TableLayoutPanel]::new()
-    $panes.Dock = 'Fill'
-    $panes.BackColor = $chatColors.Canvas
-    $panes.ColumnCount = 2
-    [void]$panes.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent',42))
-    [void]$panes.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent',58))
-    $content.Controls.Add($panes)
-    $panes.Visible = $false
-
-    $script:historyList = [Windows.Forms.ListView]::new()
-    $historyList.AccessibleName = 'Повідомлення'
-    $historyList.View = 'Details'
-    $historyList.HeaderStyle = 'None'
-    $historyList.OwnerDraw = $true
-    $historyList.FullRowSelect = $true
-    $historyList.MultiSelect = $false
-    $historyList.HideSelection = $false
-    $historyList.Dock = 'Fill'
-    $historyList.BackColor = $chatColors.Surface
-    $historyList.ForeColor = $chatColors.Ink
-    $historyList.BorderStyle = 'None'
-    $historyList.Margin = [Windows.Forms.Padding]::new(0,0,2,0)
-    $historyList.TabIndex = 0
-    # The native details view derives its row height from the small image list.
-    $rowHeight = [Windows.Forms.ImageList]::new()
-    $rowHeight.ImageSize = [Drawing.Size]::new(1,($historyList.Font.Height * 2 + 26))
-    $historyList.SmallImageList = $rowHeight
-    $historyList.Add_Disposed({ $rowHeight.Dispose() }.GetNewClosure())
-    [void]$historyList.Columns.Add('Повідомлення')
-    $historyList.Add_Resize({ param($list,$e)
-        $list.Columns[0].Width = [Math]::Max(1,$list.ClientSize.Width)
-    })
-    $historyList.Add_DrawSubItem({ param($list,$e)
-        if ($e.ColumnIndex -ne 0) { return }
-        $r = $e.Bounds
-        $selected = $e.Item.Selected
+    $grid = New-ChatGrid
+    $grid.Dock = 'Fill'
+    $grid.Padding = [Windows.Forms.Padding]::new(14,8,14,12)
+    $grid.ColumnCount = $grid.RowCount = 2
+    [void]$grid.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent',25))
+    [void]$grid.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent',75))
+    [void]$grid.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'))
+    [void]$grid.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent',100))
+    $historyWindow.Controls.Add($grid)
+    $heading = New-ChatLabel 'Співрозмовники'
+    $heading.Font = Get-ChatFont Label
+    $grid.Controls.Add($heading,0,0)
+    $script:historyPeers = [Windows.Forms.ListBox]::new()
+    $historyPeers.Name = 'HistoryPeers'
+    $historyPeers.AccessibleName = $heading.Text
+    $historyPeers.DisplayMember = 'Label'
+    $historyPeers.Dock = 'Fill'
+    $historyPeers.IntegralHeight = $false
+    $historyPeers.HorizontalScrollbar = $true
+    $historyPeers.BorderStyle = 'None'
+    $historyPeers.BackColor = $chatColors.Surface
+    $historyPeers.ForeColor = $chatColors.Ink
+    $historyPeers.Font = Get-ChatFont Body
+    $historyPeers.DrawMode = 'OwnerDrawFixed'
+    $historyPeers.ItemHeight = $historyPeers.Font.Height + 15
+    $historyPeers.Add_DrawItem({ param($list,$e)
+        if ($e.Index -lt 0) { return }
+        $selected = ($e.State -band [Windows.Forms.DrawItemState]::Selected) -ne 0
         $bg = if ($selected) { $chatColors.Soft } else { $chatColors.Surface }
         $ink = $chatColors.Ink
-        $muted = $chatColors.Muted
         if ($selected -and [Windows.Forms.SystemInformation]::HighContrast) {
             $bg = [Drawing.SystemColors]::Highlight
-            $ink = $muted = [Drawing.SystemColors]::HighlightText
+            $ink = [Drawing.SystemColors]::HighlightText
         }
         $brush = [Drawing.SolidBrush]::new($bg)
-        try {
-            $e.Graphics.FillRectangle($brush,$r)
-            if ($selected) {
-                $brush.Color = $chatColors.Accent
-                $e.Graphics.FillRectangle($brush,$r.Left,$r.Top,3,$r.Height)
-            }
-        } finally { $brush.Dispose() }
-        $pad = [int]($list.Font.Height * 0.7)
-        $x = $r.Left + $pad
-        $width = [Math]::Max(1,$r.Width - 2*$pad)
-        $h = [int]($r.Height / 2)
-        $flags = [Windows.Forms.TextFormatFlags]'VerticalCenter,SingleLine,EndEllipsis,NoPrefix'
-        $time = $e.Item.SubItems[1].Text.Substring(11)
-        $font = Get-ChatFont Caption
-        $tw = [Windows.Forms.TextRenderer]::MeasureText($time,$font).Width
-        $nameRect = [Drawing.Rectangle]::new($x,($r.Top+3),([Math]::Max(1,$width-$tw-6)),$h)
-        $timeRect = [Drawing.Rectangle]::new(($x+$width-$tw),($r.Top+3),$tw,$h)
-        $snippetRect = [Drawing.Rectangle]::new($x,($r.Top+$h-3),$width,$h)
-        [Windows.Forms.TextRenderer]::DrawText($e.Graphics,$e.Item.Text,(Get-ChatFont Label),$nameRect,$ink,$flags)
-        [Windows.Forms.TextRenderer]::DrawText($e.Graphics,$time,$font,$timeRect,$muted,$flags)
-        [Windows.Forms.TextRenderer]::DrawText($e.Graphics,$e.Item.SubItems[2].Text,$font,$snippetRect,$muted,$flags)
-        if ($list.Focused -and $e.Item.Focused) { $e.DrawFocusRectangle($r) }
+        try { $e.Graphics.FillRectangle($brush,$e.Bounds) } finally { $brush.Dispose() }
+        $r = $e.Bounds
+        $r.Inflate(-8,0)
+        [Windows.Forms.TextRenderer]::DrawText($e.Graphics,$list.Items[$e.Index].Label,$list.Font,$r,$ink,
+            [Windows.Forms.TextFormatFlags]'Left,VerticalCenter,SingleLine,EndEllipsis,NoPrefix')
+        $e.DrawFocusRectangle()
     })
-    $panes.Controls.Add($historyList,0,0)
+    $historyPeers.Add_SelectedIndexChanged({ if (!$script:loadingJournal) { Update-Journal -FilterChanged } })
+    $grid.Controls.Add($historyPeers,0,1)
 
-    $reader = [Windows.Forms.Panel]::new()
-    $reader.Dock = 'Fill'
-    $reader.Margin = 0
-    $reader.Padding = 20
-    $reader.BackColor = $chatColors.Surface
-    $panes.Controls.Add($reader,1,0)
-    $script:historyBody = [Windows.Forms.TextBox]::new()
-    $historyBody.AccessibleName = 'Текст повідомлення'
-    $historyBody.Multiline = $true
-    $historyBody.ReadOnly = $true
-    $historyBody.BorderStyle = 'None'
-    $historyBody.BackColor = $reader.BackColor
-    $historyBody.ForeColor = $chatColors.Ink
-    $historyBody.HideSelection = $false
-    $historyBody.Dock = 'Fill'
-    $reader.Controls.Add($historyBody)
-    $fileRow = New-ReceivedFileRow
-    $fileRow.Dock = 'Top'
-    $fileRow.Height = 34
-    $fileRow.Visible = $false
-    $reader.Controls.Add($fileRow)
-    $fitBody = { param($body,$e)
-        if (-not $body.IsHandleCreated -or $body.Height -le 0) { return }
-        $lines = 1 + $body.GetLineFromCharIndex($body.TextLength)
-        $scroll = if ($lines * $body.Font.Height -gt $body.ClientSize.Height) { 'Vertical' } else { 'None' }
-        if ($body.ScrollBars -ne $scroll) { $body.ScrollBars = $scroll }
+    $nav = [Windows.Forms.FlowLayoutPanel]::new()
+    $nav.Dock = 'Fill'
+    $nav.AutoSize = $true
+    foreach ($name in 'Older','Newer','Unread') {
+        $button = [Windows.Forms.Button]::new()
+        Set-ChatButtonStyle $button
+        $button.Name = "History$name"
+        $button.AutoSize = $true
+        switch ($name) {
+            Older { $script:historyOlder = $button; $button.Text = 'Раніше'; $button.Add_Click({ Show-JournalPage ([Math]::Max(0,$historyStart-$historyPageSize)) }) }
+            Newer { $script:historyNewer = $button; $button.Text = 'Пізніше'; $button.Add_Click({ Show-JournalPage ($historyStart+$historyPageSize) }) }
+            Unread { $script:historyUnread = $button; $button.Text = 'Непрочитані'; $button.Add_Click({ Open-JournalTarget }) }
+        }
+        $nav.Controls.Add($button)
     }
-    $historyBody.Add_TextChanged($fitBody)
-    $historyBody.Add_SizeChanged($fitBody)
-    $stamp = New-ChatLabel ''
-    $stamp.Name = 'Received'
-    $stamp.Dock = 'Top'
-    $stamp.Height = (Get-ChatFont Caption).Height + 24
-    $stamp.TextAlign = 'TopLeft'
-    $stamp.Font = Get-ChatFont Caption
-    $stamp.ForeColor = $chatColors.Muted
-    $reader.Controls.Add($stamp)
-    $status = [Windows.Forms.ListBox]::new()
-    $status.Name = 'TargetStatus'
-    $status.AccessibleName = 'Стан доставки отримувачам'
-    $status.Dock = 'Top'
-    $status.HorizontalScrollbar = $true
-    $status.Visible = $false
-    $reader.Controls.Add($status)
-    $head = [Windows.Forms.Panel]::new()
-    $head.Dock = 'Top'
-    $head.Height = [Math]::Max(36,(Get-ChatFont Heading).Height + 12)
-    $reader.Controls.Add($head)
-    $senderLabel = New-ChatLabel ''
-    $senderLabel.Name = 'Sender'
-    $senderLabel.Font = Get-ChatFont Heading
-    $senderLabel.AutoEllipsis = $true
-    $head.Controls.Add($senderLabel)
-    $script:historyCopy = New-ChatCopyAction $historyBody
-    $historyCopy.Enabled = $false
-    $head.Controls.Add($historyCopy)
-    $historyList.Add_SelectedIndexChanged({
-        Reset-ChatCopyFeedback $historyCopy
-        $historyCopy.Enabled = $historyList.SelectedItems.Count -gt 0
-        $reader = $historyBody.Parent
-        $row = $historyList.SelectedItems | Select-Object -First 1
-        if ($row.Tag.journalUnread -and !$script:loadingJournal) {
-            try {
-                [void][IO.Directory]::CreateDirectory((Join-Path $MailboxRoot 'read'))
-                [IO.File]::WriteAllText((Join-Path $MailboxRoot "read/$($row.Name).json"),'')
-                $ticket = Join-Path $MailboxRoot "unread/$($row.Name).json"
-                if ([IO.File]::Exists($ticket)) { [IO.File]::Delete($ticket) }
-                $row.Tag.journalUnread = $false
-                $row.Text = $row.Tag.sender_name
-                Update-JournalTray
-            } catch [IO.IOException] { }
-        }
-        $status = $reader.Controls['TargetStatus']
-        $status.Items.Clear()
-        foreach ($line in $row.Tag.status) { [void]$status.Items.Add($line) }
-        $status.Visible = $status.Items.Count -gt 0
-        $status.Height = [Math]::Min(4,$status.Items.Count) * $status.ItemHeight + 6
-        $reader.Controls.Find('Sender',$true)[0].Text = if ($row) { $row.Text } else { '' }
-        $reader.Controls['Received'].Text = if ($row) { $row.SubItems[1].Text } else { '' }
-        if ($row.Tag.attachment_name) { $reader.Controls['Received'].Text += " · $($row.Tag.attachment_name)" }
-        $fileRow = $reader.Controls['ReceivedFile']
-        $fileRow.Tag.Message = $row.Tag
-        $fileRow.Visible = [bool]$row.Tag.attachment
-        if ($row.Tag.attachment) {
-            $copy = $fileRow.Controls['CopyFile']
-            $copy.Glyph = 'Copy'
-            $copy.Hint = $copy.AccessibleName
-            [void](Update-ReceivedFile $fileRow)
-        }
-        $historyCopy.Visible = $historyCopy.Enabled = [bool]$row.Tag.text
-        $historyBody.Text = if ($row) { $row.Tag.text -replace '\r\n|\r|\n',[Environment]::NewLine } else { '' }
-    })
+    $grid.Controls.Add($nav,1,0)
+    $script:historyFeed = [Windows.Forms.Panel]::new()
+    $historyFeed.Name = 'HistoryFeed'
+    $historyFeed.AccessibleName = 'Повідомлення'
+    $historyFeed.AutoScroll = $true
+    $historyFeed.Dock = 'Fill'
+    $historyFeed.BackColor = $chatColors.Canvas
+    $historyFeed.Add_SizeChanged({ Resize-JournalFeed })
+    $grid.Controls.Add($historyFeed,1,1)
     $historyWindow.Add_FormClosed({
         $script:historyWindow = $null
-        $script:historyList = $null
-        $script:historyBody = $null
-        $script:historyCopy = $null
+        $script:historyFeed = $null
+        $script:historyPeers = $null
+        $script:journalFileCache = $script:journalAll = $script:historyMessages = $null
     })
     Add-ChatWindowCaption $historyWindow
     $historyWindow.Show()

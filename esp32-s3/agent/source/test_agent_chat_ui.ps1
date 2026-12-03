@@ -4,6 +4,12 @@ $ErrorActionPreference = 'Stop'
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ("office-chat-ui-" + [guid]::NewGuid())
 . (Join-Path $PSScriptRoot 'agent_chat_ui.ps1') -MailboxRoot $testRoot
 function Check($condition,[string]$description) { if (-not $condition) { throw $description } }
+function Select-JournalPeer([string]$peerId) {
+    $matches = @($historyPeers.Items | Where-Object { $_.Id -ceq $peerId })
+    Check ($matches.Count -eq 1) "Expected one sidebar entry for '$peerId'"
+    $historyPeers.SelectedItem = $matches[0]
+    [Windows.Forms.Application]::DoEvents()
+}
 function Assert-VisibleLayout($parent) {
     foreach ($child in $parent.Controls) {
         if (-not $child.Visible) { continue }
@@ -382,7 +388,16 @@ public static class ToastCaretProbe {
     try { $journalItem.PerformClick() } finally { $journalItem.Dispose() }
     [Windows.Forms.Application]::DoEvents()
     Check ($historyWindow.Visible -and $historyWindow.Text -ceq 'Журнал повідомлень' -and -not $form.Visible) 'Tray action did not open the journal independently'
-    Check ($historyList.Items.Count -eq 3 -and $historyList.Items[0].Name -eq $queuedId) 'Journal should include outgoing, unread and previously seen messages'
+    $sentId = "sent-$($envelope.id)"
+    $ordered = @($historyFeed.Controls | Where-Object Tag | Sort-Object Top | ForEach-Object Name)
+    Check (($ordered -join ',') -ceq "$sentId,$id,$queuedId") 'All conversations must show each incoming and group send once, oldest first'
+    Check ($historyCurrentId -ceq $id -and (Get-UnreadJournalIds).Count -eq 1 -and
+        (Get-UnreadJournalIds).ContainsKey($queuedId)) 'Opening the oldest unread marked another row read'
+    $row = $historyFeed.Controls[$queuedId]
+    $historyBody = $row.Controls['MessageBody']
+    $historyCopy = $row.Controls['CopyMessage']
+    Check ($row.Controls['Sender'].Visible -and $historyBody.Visible -and $historyCopy.Visible -and
+        $historyBody.ReadOnly -and $historyBody.Text -ceq "Рядок 1`r`nРядок 2") 'Incoming row lost sender, selectable full text or copy action'
     $historyCopy.PerformClick()
     Check ($copiedIdentity -ceq "Рядок 1`r`nРядок 2") 'Copy whole multiline message'
     $historyBody.Select(0,5)
@@ -396,34 +411,35 @@ public static class ToastCaretProbe {
     }
     Check ($historyCopy.Glyph -eq 'Copy' -and $historyBody.SelectedText -ceq 'Рядок') 'Journal feedback did not reset cleanly'
     Receive-Incoming
-    Check ($historyList.Items.Count -eq 3 -and $historyBody.SelectedText -ceq 'Рядок') 'Showing a notification disturbed archive selection'
+    Check ($historyFeed.Controls[$queuedId].Controls['MessageBody'].SelectedText -ceq 'Рядок') 'Showing a notification disturbed archive selection'
     $historyWindow.Close()
     Open-ChatWindow
     $journalLink = $form.Controls.Find('JournalLink',$true)[0]
     Check ($journalLink.Visible -and $journalLink.Text -ceq 'Журнал повідомлень') 'Compact header missing journal'
     ([Windows.Forms.IButtonControl]$journalLink).PerformClick()
     [Windows.Forms.Application]::DoEvents()
-    Check ($historyList.Items.Count -eq 3) 'Reopening lost history'
-    Check ($historyList.SelectedItems[0].Name -eq $id -and !(Get-UnreadJournalIds).Count) 'Reopen did not select and persist the remaining unread message'
+    Check ($historyFeed.Controls[$sentId] -and $historyFeed.Controls[$id] -and $historyFeed.Controls[$queuedId]) 'Reopening lost history'
+    Check (!(Get-UnreadJournalIds).Count) 'Reopen left incoming messages unread'
     Check ($tray.Icon -eq $chatIcon -and $menu.Items['Journal'].Text -ceq 'Журнал повідомлень') 'Reading the last unread entry did not clear tray feedback'
-    $boardIndex = 0
-    foreach ($option in $historyFilter.Items) {
-        if ($option.Id -eq 'board') { break }
-        $boardIndex++
+    Select-JournalPeer '00000005'
+    Check ($historyFeed.Controls[$id] -and $historyFeed.Controls[$queuedId] -and !$historyFeed.Controls[$sentId]) 'Sender filter included unrelated recipients or hid incoming history'
+    foreach ($target in '00000002','board') {
+        Select-JournalPeer $target
+        $rows = @($historyFeed.Controls | Where-Object Tag)
+        Check ($rows.Count -eq 1 -and $rows[0].Name -ceq $sentId -and
+            $rows[0].Controls['MessageBody'].Text -ceq ($envelope.text -replace "`n","`r`n")) "Group message missing or duplicated for $target"
+        $statuses = $rows[0].Controls['TargetStatus'].Text
+        Check ($statuses.Contains('Табло — не доставлено') -and
+            $statuses.Contains('00000002 — доставлено')) "Group filter lost the old recipient ID or individual delivery states: $statuses"
     }
-    $historyFilter.SelectedIndex = $boardIndex
-    Check ($historyList.Items.Count -eq 1 -and $historyBody.Text -ceq ($envelope.text -replace "`n","`r`n")) 'Board filter lost group history or message text'
-    $statuses = $historyBody.Parent.Controls['TargetStatus'].Items
-    Check ($statuses.Count -eq 2 -and ($statuses -join ' ').Contains('не доставлено')) 'Group filter lost individual delivery states'
     $journalPath = Join-Path $testRoot "deliveries/$($envelope.id).json"
     $retryRecord = Read-ChatObject $journalPath
     $retried = $retryRecord.targets | Where-Object state -eq 'failed' | Select-Object -First 1
     $retried.state = 'pending'
     Write-ChatObject $journalPath $retryRecord
     Update-Journal
-    Check ($historyFilter.SelectedItem.Id -ceq 'board' -and $historyList.Items.Count -eq 1 -and
-        $historyList.SelectedItems[0].Name -ceq "sent-$($envelope.id)" -and
-        ($historyBody.Parent.Controls['TargetStatus'].Items -join ' ').Contains('очікує')) 'Retry did not refresh the selected group in place'
+    Check ($historyPeers.SelectedItem.Id -ceq 'board' -and
+        $historyFeed.Controls[$sentId].Controls['TargetStatus'].Text.Contains('очікує')) 'Retry did not refresh the selected group in place'
     $firstJournal = $historyWindow
     Set-ComposerMode $true
     Check $journalLink.Visible 'Expanded header missing journal'
@@ -458,9 +474,10 @@ public static class ToastCaretProbe {
         $previewBody.Select(0,4)
         $popup.Controls.Find('CopyMessage',$true)[0].PerformClick()
         Check ($copiedIdentity -ceq $previewBody.SelectedText) 'Long toast ignored selected text'
-        if ($historyWindow) { $historyList.Items[$id].Selected = $true }
+        if ($historyWindow) { Select-JournalPeer 'board' }
         ([Windows.Forms.IButtonControl]$popup.Controls.Find($action,$true)[0]).PerformClick()
-        Check ($popup.IsDisposed -and $historyList.SelectedItems.Count -eq 1 -and $historyList.SelectedItems[0].Name -ceq $messageId) "Wrong journal message via $action"
+        Check ($popup.IsDisposed -and $historyCurrentId -ceq $messageId -and
+            $historyFeed.Controls[$messageId].Controls['MessageBody'].Text -ceq ($sample -replace '\r?\n',[Environment]::NewLine)) "Wrong or truncated journal message via $action"
     }
     $historyWindow.Close()
     $form.Hide()

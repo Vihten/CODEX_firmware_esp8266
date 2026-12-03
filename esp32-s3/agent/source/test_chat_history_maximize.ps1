@@ -1,4 +1,5 @@
 ﻿#requires -Version 5.1
+param([string]$PreviewPath)
 $ErrorActionPreference = 'Stop'
 $mailbox = Join-Path ([IO.Path]::GetTempPath()) ('chat-history-maximize-' + [guid]::NewGuid())
 . (Join-Path $PSScriptRoot agent_chat_ui.ps1) -MailboxRoot $mailbox
@@ -77,9 +78,42 @@ function Check-CloseButton([string]$phase) {
     Check ($area.Contains($bounds)) "$phase native close button $bounds outside $area"
 }
 
+function Write-JournalFixture($folder,$message,[int]$minute) {
+    $path = Join-Path $mailbox "$folder/$($message.id).json"
+    [IO.File]::WriteAllText($path,($message | ConvertTo-Json -Depth 4))
+    [IO.File]::SetLastWriteTime($path,[datetime]::new(2026,12,3,9,0,0).AddMinutes($minute))
+}
+function Check-FeedLayout([string]$phase) {
+    $sidebar = $journal.RectangleToClient($historyPeers.RectangleToScreen($historyPeers.ClientRectangle))
+    $feed = $journal.RectangleToClient($historyFeed.RectangleToScreen($historyFeed.ClientRectangle))
+    Check ($journal.ClientRectangle.Contains($sidebar) -and $journal.ClientRectangle.Contains($feed) -and
+        $sidebar.Right -le $feed.Left -and $feed.Width -gt $sidebar.Width) "$phase sidebar or feed clipped/overlapping"
+    $previousBottom = [int]::MinValue
+    foreach ($row in @($historyFeed.Controls | Where-Object Tag | Sort-Object Top)) {
+        $body = $row.Controls['MessageBody']
+        $copy = $row.Controls['CopyMessage']
+        Check ($row.Top -ge $previousBottom -and $row.Left -ge 0 -and $row.Right -le $historyFeed.ClientSize.Width) "$phase message panel overlapped or clipped horizontally"
+        $previousBottom = $row.Bottom
+        Check ($body.Visible -and $body.ReadOnly -and $copy.Visible -and $copy.AccessibleName -and
+            $row.ClientRectangle.Contains($body.Bounds) -and $row.ClientRectangle.Contains($copy.Bounds) -and
+            !$body.Bounds.IntersectsWith($copy.Bounds)) "$phase message body or copy action clipped/overlapping"
+        $last = $body.GetPositionFromCharIndex([Math]::Max(0,$body.TextLength-1))
+        Check ($last.Y -ge 0 -and ($last.Y + $body.Font.Height) -le $body.ClientSize.Height + 2) "$phase last fixture line clipped"
+    }
+}
 $previousDpi = [OfficeChatDpi]::Enter()
 try {
     Initialize-Mailbox
+    $peer = '0A0B0C01'
+    $other = '0A0B0C02'
+    $group = [guid]::NewGuid().ToString()
+    $incoming = [guid]::NewGuid().ToString()
+    $reply = [guid]::NewGuid().ToString()
+    $elsewhere = [guid]::NewGuid().ToString()
+    Write-JournalFixture seen @{id=$incoming;sender_id=$peer;sender_name='Олена';text="План на четвер готовий.`nПеревірте, будь ласка, час зустрічі."} 10
+    Write-JournalFixture outbox @{id=$group;recipient_ids=@($peer,$other);text='Зустрічаємося о 14:30. Обговоримо макет і підписи до схеми.'} 14
+    Write-JournalFixture inbox @{id=$reply;sender_id=$peer;sender_name='Олена';text='Час підходить. Візьму роздруковану схему.'} 18
+    Write-JournalFixture inbox @{id=$elsewhere;sender_id=$other;sender_name='Максим';text='Я теж буду на зустрічі.'} 21
     foreach ($screen in [Windows.Forms.Screen]::AllScreens) {
         $area = $screen.WorkingArea
         $location = [Drawing.Point]::new(($area.Left + 32),($area.Top + 40))
@@ -100,6 +134,41 @@ try {
         $journal.Location = $location
         $journal.Activate()
         [Windows.Forms.Application]::DoEvents()
+        $option = @($historyPeers.Items | Where-Object { $_.Id -ceq $peer })
+        Check ($option.Count -eq 1 -and $option[0].Label.Contains('Олена')) 'Legacy group ID and named sender did not resolve to one sidebar conversation'
+        $historyPeers.SelectedItem = $option[0]
+        [Windows.Forms.Application]::DoEvents()
+        $names = @($historyFeed.Controls | Where-Object Tag | Sort-Object Top | ForEach-Object Name)
+        Check (($names -join ',') -ceq "$incoming,sent-$group,$reply") 'Peer feed lost chronology, duplicated group send, or included unrelated message'
+        if (!$extra) {
+            $extra = [guid]::NewGuid().ToString()
+            Write-JournalFixture inbox @{id=$extra;sender_id=$other;sender_name='Максим';text='Дякую за уточнення.'} 24
+            Update-Journal
+            $unreadIds = Get-UnreadJournalIds
+            Check ($unreadIds.ContainsKey($elsewhere) -and $unreadIds.ContainsKey($extra) -and
+                !$historyFeed.Controls[$extra] -and $historyPeers.SelectedItem.Id -ceq $peer) 'Passive refresh marked unrelated messages read or changed peer filter'
+            $historyPeers.SelectedItem = @($historyPeers.Items | Where-Object Id -ceq $other)[0]
+            Check ($historyCurrentId -ceq $elsewhere -and $historyUnread.Enabled -and
+                (Get-UnreadJournalIds).ContainsKey($extra)) 'Opening peer did not select only its oldest unread'
+            $historyUnread.PerformClick()
+            Check ($historyCurrentId -ceq $extra -and !$historyUnread.Enabled -and
+                [IO.File]::Exists((Join-Path $mailbox "read/$extra.json"))) 'Unread action did not navigate and persist the last unread'
+            $historyPeers.SelectedItem = @($historyPeers.Items | Where-Object Id -ceq $peer)[0]
+        }
+        $defaultSize = $journal.Size
+        $journal.Size = $journal.MinimumSize
+        [Windows.Forms.Application]::DoEvents()
+        Check-FeedLayout 'minimum size'
+        $journal.Size = $defaultSize
+        [Windows.Forms.Application]::DoEvents()
+        Check-FeedLayout 'normal'
+        if ($PreviewPath) {
+            $image = [Drawing.Bitmap]::new($journal.Width,$journal.Height)
+            try {
+                $journal.DrawToBitmap($image,[Drawing.Rectangle]::new([Drawing.Point]::Empty,$image.Size))
+                $image.Save($PreviewPath,[Drawing.Imaging.ImageFormat]::Png)
+            } finally { $image.Dispose() }
+        }
         $normal = $journal.Bounds
         $monitor = $screen.DeviceName
         Check ([Windows.Forms.Screen]::FromHandle($journal.Handle).DeviceName -eq $monitor) "Journal failed to move to $monitor"
@@ -111,6 +180,7 @@ try {
             Check ($area.Contains($client) -and $client -eq $expected) "$phase maximized client $client expected $expected in $area"
             Check ($journal.RestoreBounds -eq $normal) "$phase RestoreBounds $($journal.RestoreBounds) expected $normal"
             Check-CloseButton "$phase maximized"
+            Check-FeedLayout "$phase maximized"
 
             Invoke-CaptionDoubleClick
             Check ($journal.WindowState -eq 'Normal' -and $journal.Bounds -eq $normal) "$phase restored to $($journal.WindowState) $($journal.Bounds) expected $normal"
@@ -120,15 +190,48 @@ try {
         Check ($journal.IsDisposed -and $null -eq $historyWindow) "$monitor native close left the journal open"
         Write-Host "$monitor working area $area, native maximized client $expected, normal bounds $normal"
     }
+    $archive = @(for ($i=0; $i -lt 36; $i++) {
+        $messageId = [guid]::NewGuid().ToString()
+        Write-JournalFixture seen @{id=$messageId;sender_id=$peer;sender_name='Олена';text="Повідомлення $($i+1)"} (30+$i)
+        $messageId
+    })
+    Show-History -MessageId $archive[-1]
+    $historyPeers.SelectedItem = @($historyPeers.Items | Where-Object Id -ceq $peer)[0]
+    [Windows.Forms.Application]::DoEvents()
+    Check ($historyFeed.Controls[$archive[-1]] -and $historyOlder.Enabled -and !$historyNewer.Enabled -and
+        $historyFeed.Controls.Count -le 24) 'Latest page omitted the newest record or exceeded the page limit'
+    $historyOlder.PerformClick()
+    Check ($historyFeed.Controls[$incoming] -and !$historyFeed.Controls[$archive[-1]] -and $historyNewer.Enabled) 'Earlier page did not show the oldest record for the active peer'
+    $historyNewer.PerformClick()
+    Check ($historyFeed.Controls[$archive[-1]] -and !$historyNewer.Enabled) 'Later page did not reach the newest record'
+
+    $historyFeed.AutoScrollPosition = [Drawing.Point]::new(0,100)
+    [Windows.Forms.Application]::DoEvents()
+    $anchor = $historyFeed.Controls | Where-Object { $_.Bottom -gt 0 } | Sort-Object Top | Select-Object -First 1
+    $anchorId = $anchor.Name
+    $anchorY = $anchor.Top
+    $newest = [guid]::NewGuid().ToString()
+    Write-JournalFixture inbox @{id=$newest;sender_id=$peer;sender_name='Олена';text='Нова відповідь.'} 90
+    Update-Journal
+    Check ($historyFeed.Controls[$anchorId] -and $historyFeed.Controls[$anchorId].Top -eq $anchorY -and
+        (Get-UnreadJournalIds).ContainsKey($newest)) 'New arrival moved the reader or marked the new message read'
+
+    $historyFeed.AutoScrollPosition = [Drawing.Point]::new(0,$historyFeed.VerticalScroll.Maximum)
+    [Windows.Forms.Application]::DoEvents()
+    $tail = [guid]::NewGuid().ToString()
+    Write-JournalFixture inbox @{id=$tail;sender_id=$peer;sender_name='Олена';text='Останнє повідомлення.'} 91
+    Update-Journal
+    $last = $historyFeed.Controls[$tail]
+    Check ($last -and $last.Bottom -gt 0 -and $last.Bottom -le $historyFeed.ClientSize.Height -and
+        (Get-UnreadJournalIds).ContainsKey($tail)) 'Pinned feed did not follow the new tail or passively marked it read'
     if ($failures.Count) { throw ($failures -join [Environment]::NewLine) }
-    'PASS: three native caption maximize/restore cycles and native close on every monitor.'
+    'PASS: peer feed, unread navigation, pagination, scroll anchoring, and three native maximize/restore cycles on every monitor.'
 } finally {
     if ($historyWindow) { $historyWindow.Dispose() }
     [OfficeChatDpi]::Restore($previousDpi)
-    # Remove only the empty directories created by Initialize-Mailbox in this fixture.
-    foreach ($folder in 'inbox','outbox','seen') {
-        $path = Join-Path $mailbox $folder
-        if ([IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path) }
+    $fixture = [IO.Path]::GetFullPath($mailbox)
+    if ([IO.Path]::GetDirectoryName($fixture) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
+        [IO.Path]::GetFileName($fixture) -match '^chat-history-maximize-[0-9a-f-]{36}$' -and [IO.Directory]::Exists($fixture)) {
+        [IO.Directory]::Delete($fixture,$true)
     }
-    if ([IO.Directory]::Exists($mailbox)) { [IO.Directory]::Delete($mailbox) }
 }

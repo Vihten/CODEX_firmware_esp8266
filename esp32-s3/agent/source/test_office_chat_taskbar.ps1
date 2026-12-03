@@ -27,7 +27,7 @@ try {
     $env:LOCALAPPDATA = $fixture
     [void][IO.Directory]::CreateDirectory($root)
     [void][IO.Directory]::CreateDirectory($pins)
-    foreach ($file in 'agent_update.ps1','agent_chat_ui.ps1') {
+    foreach ($file in 'agent_update.ps1','agent_chat_ui.ps1','agent_chat_ipc.ps1','agent_chat_peer.ps1','agent_chat_audio.ps1') {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $root
     }
     . (Join-Path $root 'agent_update.ps1')

@@ -194,7 +194,7 @@ try {
     $area = [Windows.Forms.Screen]::FromControl($form).WorkingArea
     Check ($area.Contains($form.Bounds)) 'Compact map must open on screen'
     $initialLocation = $form.Location
-    Check ($form.CaptionStrip.Text -ceq $form.Text -and $form.CaptionStrip.AccessibleName -ceq $form.Text) 'Main caption duplicates the title or lost its accessible name'
+    Check ($form.NativeCaption -and $null -eq $form.CaptionStrip -and $form.Text -ceq 'Офісний чат') 'Main composer must use its native window title'
     Check ($null -eq $form.Region) 'Main window has a binary clipping region'
     Assert-VisibleLayout $form
     if ($PreviewPath) {

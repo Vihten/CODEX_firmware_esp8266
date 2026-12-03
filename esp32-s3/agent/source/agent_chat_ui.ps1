@@ -590,43 +590,6 @@ public class OfficeChatWindow : Form {
     }
 }
 
-// A resize can reveal previously uncovered desktop pixels behind native child HWNDs.
-public sealed class OfficeChatComposerWindow : OfficeChatWindow {
-    private bool paintQueued;
-    protected override CreateParams CreateParams {
-        get {
-            var cp = base.CreateParams;
-            cp.ExStyle |= 0x02000000; // WS_EX_COMPOSITED: paint native child windows into one frame.
-            return cp;
-        }
-    }
-
-    protected override void OnClientSizeChanged(EventArgs e) {
-        base.OnClientSizeChanged(e);
-        QueueLayoutPaint();
-    }
-
-    public void PaintFirstFrame() {
-        paintQueued = false;
-        Refresh();
-    }
-
-    public void QueueLayoutPaint() {
-        if (!Visible || !IsHandleCreated || IsDisposed || Disposing || paintQueued) return;
-        paintQueued = true;
-        BeginInvoke((MethodInvoker)delegate {
-            if (!paintQueued) return;
-            paintQueued = false;
-            if (Visible && !IsDisposed && !Disposing) Invalidate(true);
-        });
-    }
-
-    protected override void OnHandleDestroyed(EventArgs e) {
-        paintQueued = false;
-        base.OnHandleDestroyed(e);
-    }
-}
-
 public sealed class OfficeChatMaximizeButton : Button {
     protected override void WndProc(ref Message m) {
         if (m.Msg == 0x84) { m.Result = (IntPtr)(-1); return; }
@@ -1505,7 +1468,7 @@ function Select-DraftAttachment([string]$path) {
 }
 
 function Update-ComposerSize {
-    if ($script:deferComposerSize -or $script:resizingComposer -or -not $form.CaptionStrip) { return }
+    if ($script:deferComposerSize -or $script:resizingComposer -or -not $script:composerReady) { return }
     $script:resizingComposer = $true
     try {
         $scale = $form.CurrentAutoScaleDimensions.Width / 96.0
@@ -1520,7 +1483,7 @@ function Update-ComposerSize {
             $width = [Math]::Max(1,$main.ClientSize.Width - $deliveryResults.Margin.Horizontal)
             $deliveryResults.GetPreferredSize([Drawing.Size]::new($width,0)).Height + $deliveryResults.Margin.Vertical
         } else { 0 }
-        $size = [Drawing.Size]::new([int](768 * $scale),[int](268 * $scale) + $form.CaptionStrip.Height + $height + $receiptHeight)
+        $size = [Drawing.Size]::new([int](768 * $scale),[int](268 * $scale) + $height + $receiptHeight)
         if ($form.ClientSize -eq $size -and $main.RowStyles[2].Height -eq $height -and
             $main.RowStyles[4].Height -eq $receiptHeight) { return }
         $main.SuspendLayout()
@@ -1550,7 +1513,7 @@ function Set-ComposerMode([bool]$expanded) {
         $form.ResumeLayout($true)
         $main.ResumeLayout($true)
     }
-    if ($modeChanged) { $form.QueueLayoutPaint() }
+    if ($modeChanged -and $form.Visible) { $form.Refresh() }
     if ($expanded) { [void]$draft.Focus() }
 }
 
@@ -1559,7 +1522,7 @@ function Open-ChatWindow {
     Update-Seats
     if (-not $form.Visible) {
         # Keep a dragged window where the user left it. Recover if its monitor disappeared.
-        $caption = [Drawing.Rectangle]::new($form.Left, $form.Top, $form.Width, $form.CaptionStrip.Height)
+        $caption = [Drawing.Rectangle]::new($form.Left, $form.Top, $form.Width, [Windows.Forms.SystemInformation]::CaptionHeight)
         $reachable = $false
         if ($script:chatPositioned) {
             foreach ($screen in [Windows.Forms.Screen]::AllScreens) {
@@ -1573,18 +1536,19 @@ function Open-ChatWindow {
             $script:chatPositioned = $true
         }
     }
-    if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
     Update-ComposerSize
     $form.Show()
+    if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
     # First handle creation can change the DPI and native frame metrics.
     if ($showing) { Update-ComposerSize }
     $form.Activate()
-    if ($showing) { $form.PaintFirstFrame() }
+    if ($showing) { $form.Refresh() }
 }
 
 function New-ChatWindow {
     $script:chatPositioned = $false
-    $script:form = New-Object OfficeChatComposerWindow
+    $script:composerReady = $false
+    $script:form = [OfficeChatWindow]::new($true)
     $form.Text = 'Офісний чат'
     $form.Font = New-Object Drawing.Font('Segoe UI',10)
     $form.AutoScaleMode = 'Dpi'
@@ -1877,7 +1841,7 @@ function New-ChatWindow {
         if ($e.CloseReason -eq 'UserClosing') { $e.Cancel = $true; $src.Hide() }
     })
     Add-ChatWindowCaption $form
-    $form.CaptionStrip.Font = Get-ChatFont Heading
+    $script:composerReady = $true
     $grid.ResumeLayout($false)
     $main.ResumeLayout($false)
     $form.ResumeLayout($true)

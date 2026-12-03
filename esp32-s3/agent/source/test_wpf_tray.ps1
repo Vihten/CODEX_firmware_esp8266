@@ -91,7 +91,7 @@ try {
                 $mouse=[Windows.Forms.MouseEventArgs]::new('Left',1,0,0,0)
                 $tray.GetType().GetMethod('OnMouseClick',$flags).Invoke($tray,@($mouse))
                 $chat=Field 'composerWindow'
-                Check ($chat.IsVisible -and (Field 'officeMap').IsVisible -and !(Field 'threadPane').IsVisible) 'Unread tray click did not open the office map'
+                Check ($chat.IsVisible -and (Field 'threadPane').IsVisible) 'Unread tray click did not open the conversations'
                 $chat.Hide()
                 $menu.Items['Compose'].PerformClick()
                 Check ([object]::ReferenceEquals($chat,(Field 'composerWindow')) -and $chat.IsVisible) 'Open chat did not reuse unified window'

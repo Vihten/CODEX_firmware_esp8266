@@ -33,16 +33,18 @@ namespace OfficeChat {
             while(value>=BytesPerUnit && unit<sizeUnits.Length-1) { value/=BytesPerUnit; unit++; }
             return unit;
         }
+        static string FormatByteSize(double bytes,string format) {
+            int unit=TransferUnit(bytes);
+            return (bytes/Math.Pow(BytesPerUnit,unit)).ToString(format,transferCulture)+" "+sizeUnits[unit];
+        }
         public static string FormatTransferProgress(long completed,long total,double bytesPerSecond) {
             total=Math.Max(0,total);
             completed=Math.Max(0,Math.Min(completed,total));
-            int unit=TransferUnit(total);
-            double divisor=Math.Pow(BytesPerUnit,unit);
+            double divisor=Math.Pow(BytesPerUnit,TransferUnit(total));
             string text=(completed/divisor).ToString("0.##",transferCulture)+" / "+
-                (total/divisor).ToString("0.##",transferCulture)+" "+sizeUnits[unit];
+                FormatByteSize(total,"0.##");
             if(!(bytesPerSecond>0) || double.IsInfinity(bytesPerSecond)) return text;
-            int speedUnit=TransferUnit(bytesPerSecond);
-            text+=" · "+(bytesPerSecond/Math.Pow(BytesPerUnit,speedUnit)).ToString("0.#",transferCulture)+" "+sizeUnits[speedUnit]+"/с";
+            text+=" · "+FormatByteSize(bytesPerSecond,"0.#")+"/с";
             double seconds=Math.Ceiling((total-completed)/bytesPerSecond);
             if(seconds>=1 && seconds<TimeSpan.MaxValue.TotalSeconds) {
                 double duration=seconds;

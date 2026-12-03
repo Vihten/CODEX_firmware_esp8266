@@ -58,7 +58,7 @@ $read=[Collections.Concurrent.ConcurrentDictionary[string,int]]::new()
 $calls=[Collections.Concurrent.ConcurrentDictionary[string,int]]::new()
 $rows=@(foreach($i in 1..46){
     @{id=[guid]::NewGuid().ToString();conversation_id=$peer;sender_name='Робоче місце';text="Повідомлення $i";
-      received=[datetimeoffset]::Now.AddMinutes($i-100).ToString('o');unread=$true;outgoing=$false}
+      received=([datetimeoffset][datetime]::Today.AddDays(-2).AddHours(12).AddMinutes($i)).ToString('o');unread=$true;outgoing=$false}
 })
 $rows[44]=@{id='sent-'+[guid]::NewGuid().ToString();conversation_id=$peer;sender_name='Ви';text='Чернетка';
     received=[datetimeoffset]::Now.AddSeconds(-20).ToString('o');outgoing=$true;can_recover=$true;items=@(@{name='archive.zip';kind='file'})}
@@ -68,6 +68,20 @@ $rows+=@{id=$sent;conversation_id=$peer;sender_name='Ви';text='Надісла�
 $group=[guid]::NewGuid().ToString()
 $rows+=@{id=$group;conversation_id='all';sender_name='Колега';text='Усі';received=[datetimeoffset]::Now.ToString('o');unread=$true}
 $rows+=@{id=$other;conversation_id=$other;sender_name='Інший';text='Приватне';received=[datetimeoffset]::Now.ToString('o');unread=$true}
+$boardCopy='sent-'+[guid]::NewGuid().ToString()
+$legacyCopy='sent-'+[guid]::NewGuid().ToString()
+$rows+=@{id=$boardCopy;conversation_id=$other;outgoing=$true;text='Копія';received=[datetimeoffset]::Now.ToString('o');targets=@(
+    @{id=$other;name='ПК';state='delivered'},@{id='board';name='Табло';state='failed';can_retry=$true})}
+$rows+=@{id=$legacyCopy;conversation_id=$other;outgoing=$true;text='Архів';received=[datetimeoffset]::Now.ToString('o');
+    status=@('ПК — доставлено','Табло — не доставлено')}
+$groupTransfer='sent-'+[guid]::NewGuid().ToString()
+$secondTransfer='sent-'+[guid]::NewGuid().ToString()
+foreach($transfer in $groupTransfer,$secondTransfer){
+    $rows+=@{id=$transfer;conversation_id='all';sender_name='Ви';text='Звіт';received=[datetimeoffset]::Now.ToString('o');outgoing=$true;
+        items=@(@{name='report.pdf';kind='file';size=2048});targets=@(
+        @{id=$peer;name='Ірина';state='pending';file_phase='sending';file_bytes=1024;file_total=2048;bytes_per_second=200;can_cancel=$true},
+        @{id=$other;name='Олег';state='delivered';file_total=2048;file_bytes=2048;can_cancel=$false})}
+}
 $progress=@{id=$transferId;sender_id=$peer;sender_name='Колега';file_total=100000;file_bytes=30000;bytes_per_second=12500}
 [IO.File]::WriteAllText((Join-Path $Fixture 'incoming-progress.json'),'{}')
 $rs=[RunspaceFactory]::CreateRunspace()
@@ -85,6 +99,7 @@ try {
                 }
                 IncomingProgress {$data=@{transfers=@($progress)}}
                 MarkRead {$read[$Arguments[0]]=1;$data=@{}}
+                'composer-cancel' {$calls['cancel/'+($Arguments -join '/')]=1;$data=@{}}
                 'composer-retry' {$calls[($Arguments -join '/')]=1;$data=@{}}
                 default {throw "Unexpected action $Action"}
             }
@@ -94,7 +109,7 @@ try {
     $init.Dispose()
     $type.GetField('backend','NonPublic,Instance').SetValue($app,$rs)
     $pane=$app.BuildConversationPane()
-    $window=[Windows.Window]::new(); $window.Content=$pane; $window.Width=420; $window.Height=340
+    $window=[Windows.Window]::new(); $window.Content=$pane; $window.Width=420; $window.Height=500
     SelectPeer $peer
     Until { (Field 'threadCards').ContainsKey($sent) -and !(Field 'threadLoading') } 'Initial snapshot missing'
     Check ($read.Count -eq 0) 'Hidden pane acknowledged unread rows'
@@ -111,7 +126,24 @@ try {
     Check (ById $legacy 'RecoverDraft') 'Legacy failed bubble lacks recovery action'
     $oldFile=$legacy.Child.Children | Where-Object {$_ -is [Windows.Controls.DockPanel]} | Select-Object -Last 1
     Check (@($oldFile.Children | Where-Object {$_ -is [Windows.Controls.Button]}).Count -eq 0) 'Unkeyed outgoing attachment offered a file action'
-    $bar=ById $pane 'TransferProgress'
+    $active=$cards["incoming-$peer-$transferId"]
+    Check ($active -and $active.Parent -eq (Field 'threadFeed')) 'Incoming transfer is outside the scrollable history'
+    Check ($out.Sender.Visibility -eq 'Collapsed' -and $active.Sender.Visibility -eq 'Collapsed') 'Direct bubbles expose sender names'
+    Check ((ById $out 'TargetStatus').Text -notmatch $peer) 'Direct receipt shows peer name'
+    Check ($out.Stamp.Text -match '^\d{2}:\d{2}$') 'Time contains a date or extra metadata'
+    $days=@((Field 'threadFeed').Children | Where-Object {$_ -is [Windows.Controls.TextBlock]})
+    $today=[datetime]::Today
+    Check ($days.Count -eq 2 -and $days[0].Text -ceq $today.AddDays(-2).ToString('dd.MM.yyyy') -and
+        $days[1].Text -ceq 'Сьогодні') 'Expected a dated history separator and Сьогодні'
+    $rollover=$type.GetMethod('RefreshThreadDays',[Reflection.BindingFlags]'Instance,NonPublic')
+    $null=$rollover.Invoke($app,@($today.AddDays(1)))
+    Check ($days[1].Text -ceq 'Вчора') 'Midnight did not relabel the existing today separator'
+    $null=$rollover.Invoke($app,@($today.AddDays(2)))
+    Check ($days[1].Text -ceq $today.ToString('dd.MM.yyyy')) 'Former yesterday did not become a date'
+    $snapshotCalls=$calls['ConversationSnapshot']
+    $app.RefreshConversation()
+    Check ($days[1].Text -ceq 'Сьогодні' -and $calls['ConversationSnapshot'] -eq $snapshotCalls) 'Idle poll failed to update the local day in place'
+    $bar=ById $active 'TransferProgress'
     Check ($bar.Value -eq 30000 -and $bar.Maximum -eq 100000) 'Missing transfer fraction'
     Check ([Windows.Automation.AutomationProperties]::GetName($bar) -match 'КБ/с') 'Missing humanized transfer speed'
     $body=ById $out 'MessageBody'
@@ -135,7 +167,33 @@ try {
     Check ($scroll.VerticalOffset -gt 0) 'Older batch displaced viewport anchor'
     SelectPeer 'all'
     Until {$cards.ContainsKey($group) -and !$cards.ContainsKey($sent)} 'Group contains direct history'
-    Check (!(ById $pane 'TransferProgress')) 'Transfer leaked across threads'
+    Check (!$cards.ContainsKey("incoming-$peer-$transferId")) 'Incoming transfer leaked across threads'
+    Check ($cards[$group].Sender.IsVisible -and $cards[$group].Sender.Text -eq 'Колега') 'Group lost incoming attribution'
+    $groupCard=$cards[$groupTransfer]
+    $labels=@($groupCard.Receipts.Children | Where-Object {$_ -is [Windows.Controls.TextBlock]} | ForEach-Object Text)
+    Check (@($labels -like 'Ірина · ✓ надсилання*').Count -eq 1 -and @($labels -ceq 'Олег · ✓✓ доставлено').Count -eq 1) 'Group receipts lost attribution or delivery checkmark'
+    Check (@($labels -like 'Олег*КБ*').Count -eq 0 -and (ById $groupCard 'AttachmentSize').Text -match '2 КБ') 'Completed size must appear only in attachment metadata'
+    Check (ById $groupCard 'TransferProgress') 'Sending bubble missing progress'
+    Check (!(ById $groupCard ("CancelTransfer"+$other))) 'Completed target can be cancelled'
+    Click (ById $groupCard ("CancelTransfer"+$peer))
+    Until {$calls.ContainsKey(('cancel/'+$groupTransfer.Substring(5)+'/'+$peer))} 'Cancel missed selected transfer or recipient'
+    Check (!$calls.ContainsKey(('cancel/'+$secondTransfer.Substring(5)+'/'+$peer)) -and $calls['composer-cancel'] -eq 1) 'Cancellation leaked to another transfer'
+    Until {!(Field 'threadLoading') -and !(Field 'threadMarking')} 'Group refresh pending'
+    $completed=@{id=$transferId;conversation_id=$peer;sender_name='Колега';text='';received=[datetimeoffset]::Now.ToString('o');
+        items=@(@{name='report.pdf';kind='file';size=100000})}
+    $rs.SessionStateProxy.SetVariable('rows',($rows+@($completed)))
+    $null=[IO.Directory]::CreateDirectory((Join-Path $Fixture 'seen'))
+    SelectPeer $peer
+    Until {$cards.ContainsKey($transferId) -and !$cards.ContainsKey("incoming-$peer-$transferId")} 'Completed receipt duplicated its active transfer'
+    $finished=$cards[$transferId]
+    Check (!(ById $finished 'TransferProgress') -and (ById $finished 'AttachmentSize').Text -match 'КБ') 'Completed incoming transfer still displays live progress or lost compact size'
+    SelectPeer $other
+    Until {$cards.ContainsKey($boardCopy) -and $cards.ContainsKey($legacyCopy)} 'Missing direct chat with a board copy'
+    $mixed=$cards[$boardCopy]
+    $labels=@($mixed.Receipts.Children | Where-Object {$_ -is [Windows.Controls.TextBlock]} | ForEach-Object Text)
+    Check ($mixed.Sender.Visibility -eq 'Collapsed' -and $labels -ccontains 'ПК · ✓✓ доставлено' -and
+        $labels -ccontains 'Табло · не доставлено') 'Direct chat lost multi-target receipt attribution'
+    Check ((ById $cards[$legacyCopy] 'TargetStatus').Text -ceq ("ПК — ✓✓ доставлено"+[Environment]::NewLine+"Табло — не доставлено")) 'Legacy multi-target labels were stripped'
     Write-Output 'Conversation pane WPF checks passed.'
 } finally {
     if($window){$window.Close()}

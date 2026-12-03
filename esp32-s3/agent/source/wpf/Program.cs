@@ -123,13 +123,13 @@ namespace OfficeChat {
                 signals=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(80)};
                 signals.Tick+=delegate {
                     if((stop!=null && stop.WaitOne(0)) || (parent!=null && parent.HasExited)) { ExitChat(); return; }
-                    if(open.WaitOne(0)) Guard(OpenOfficeMap);
+                    if(open.WaitOne(0)) Guard(OpenComposer);
                 };
                 poll=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(1500)};
                 poll.Tick+=delegate {RefreshTray();};
                 application.SessionEnding+=delegate {ExitChat();};
                 signals.Start(); poll.Start();
-                if(show) Guard(OpenOfficeMap);
+                if(show) Guard(OpenComposer);
                 RefreshTray();
                 application.Run();
             } finally {
@@ -176,7 +176,7 @@ namespace OfficeChat {
                 AccessibleName="Офісний чат",ShowImageMargin=true,Padding=new Forms.Padding(6,8,6,8),
                 Font=(Font)Execute(s=>s.AddScript("Get-ChatFont Body"))
             };
-            AddAction(menu.Items,"Compose","Відкрити чат",OpenOfficeMap);
+            AddAction(menu.Items,"Compose","Відкрити чат",OpenComposer);
             var more=new Forms.ToolStripMenuItem("Додатково") {Name="More",Padding=new Forms.Padding(10,8,16,8)};
             menu.Items.Add(more);
             var extra=more.DropDown;
@@ -211,7 +211,7 @@ namespace OfficeChat {
             badgeInk=(Color)Execute(s=>s.AddScript("$chatColors.Surface"));
             tray=new Forms.NotifyIcon {Icon=appIcon,Text="Офісний чат",ContextMenuStrip=menu};
             tray.MouseClick+=delegate(object sender,Forms.MouseEventArgs e) {
-                if(e.Button==Forms.MouseButtons.Left) Guard(OpenOfficeMap);
+                if(e.Button==Forms.MouseButtons.Left) Guard(OpenComposer);
             };
             tray.Visible=true;
         }

@@ -1,8 +1,8 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 param([Parameter(Mandatory)][int]$UiPid,[Parameter(Mandatory)][string]$PeerId,
-    [ValidateSet('Send','Broadcast','Reply','Review','MapSubset','MapGroup','MapAll')][string]$Action='Send',[Parameter(Mandatory)][string]$Text,[string]$FilePath,
+    [ValidateSet('Send','Broadcast','Reply','Review','MapSubset','MapGroup','MapAll','MapBoard','BoardReceipt','RecentThread')][string]$Action='Send',[Parameter(Mandatory)][string]$Text,[string]$FilePath,
     [string]$OutgoingText,[string]$Screenshot,[string]$NotificationText,[switch]$CaptureTransfer,
-    [string]$NarrowScreenshot,[string]$NarrowText,[string]$SecondPeer,[string]$ExcludedPeer)
+    [string]$NarrowScreenshot,[string]$NarrowText,[string]$SecondPeer,[string]$ExcludedPeer,[string]$ExpectedFileSize)
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
@@ -81,20 +81,63 @@ function Assert-MapSelection([string[]]$expected) {
         if($selected -ne ($expected -contains $id)){throw "Unexpected map selection for $id"}
     }
 }
-if($Action -in 'MapSubset','MapGroup','MapAll'){
-    $window=Get-ControlWindow (Find-Widget 'OpenChats')
+function Select-Thread($id) {
+    $button=Find-Widget ("Seat"+$id)
+    $toggle=$button.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+    if($toggle.Current.ToggleState -ne 'On'){$toggle.Toggle()}
+}
+function Assert-WindowControls($window,[string[]]$ids) {
+    $bounds=$window.Current.BoundingRectangle
+    foreach($id in $ids){
+        $box=(Find-Widget $id $window).Current.BoundingRectangle
+        if($box.IsEmpty -or $box.Width -lt 1 -or $box.Left -lt $bounds.Left -or $box.Right -gt $bounds.Right -or
+            $box.Top -lt $bounds.Top -or $box.Bottom -gt $bounds.Bottom){throw "$id clipped at $($bounds.Width)px"}
+    }
+}
+if($Action -eq 'BoardReceipt'){
+    Select-Thread 'board'
+    $pane=Find-Widget 'ConversationScroll'
+    $body=Find-Widget 'MessageBody' $pane
+    if($body.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -cne $Text){
+        throw 'Board history opened the wrong message'
+    }
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    while((Find-Widget 'TargetStatus' $pane).Current.Name -notmatch 'доставлено'){
+        if($timer.Elapsed.TotalSeconds -gt 12){throw 'Delivered board bubble missing receipt'}
+        Start-Sleep -Milliseconds 150
+    }
+    Press 'NewBroadcast'
+    return
+}
+if($Action -eq 'RecentThread'){
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        $top=(Find-Widget ("Seat"+$ExcludedPeer)).Current.BoundingRectangle.Top
+        $others=@(foreach($id in @('SeatAll','Seatboard',("Seat"+$PeerId),("Seat"+$SecondPeer))){
+            (Find-Widget $id).Current.BoundingRectangle.Top
+        })
+        if(!@($others | Where-Object {$_ -le $top}).Count){break}
+        if($timer.Elapsed.TotalSeconds -gt 20){throw 'Newest conversation did not move to the top of the persistent rail'}
+        Start-Sleep -Milliseconds 150
+    } while($true)
+    Select-Thread $ExcludedPeer
+    $scroll=Find-Widget 'ConversationScroll'
+    $body=Find-Widget 'MessageBody' $scroll
+    if($body.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -cne $Text){
+        throw 'Newest rail entry opened the wrong message'
+    }
+    return
+}
+if($Action -in 'MapSubset','MapGroup','MapAll','MapBoard'){
     if($Action -eq 'MapSubset'){
+        $window=Get-ControlWindow (Find-Widget 'ConversationScroll')
+        $initial=$window.Current.BoundingRectangle
+        Press 'NewBroadcast'
+        $null=Find-Widget 'OfficeMap' $window
+        if(!$initial.Equals($window.Current.BoundingRectangle)){throw 'Broadcast entry changed window bounds'}
+        Assert-WindowControls $window @('SeatAll',("Seat"+$PeerId),("Seat"+$ExcludedPeer))
         Assert-MapSelection @()
-        foreach($hidden in 'ConversationScroll','MessageText'){
-            $match=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,$hidden)
-            foreach($item in $window.FindAll('Descendants',$match)){
-                if(!$item.Current.IsOffscreen){throw "$hidden visible on compact initial map"}
-            }
-        }
-        $null=Find-Widget 'WriteMessage'
         if($Screenshot){Save-FixtureWindow $window $Screenshot}
-        Press 'WriteMessage'
-        $null=Find-Widget 'MessageText'
         Press ("MapSeat"+$PeerId)
         Press ("MapSeat"+$SecondPeer)
         Press 'MapSeatboard'
@@ -102,6 +145,9 @@ if($Action -in 'MapSubset','MapGroup','MapAll'){
     } elseif($Action -eq 'MapGroup'){
         Press 'MapAllPeers'
         $expected=@($PeerId,$SecondPeer,$ExcludedPeer)
+    } elseif($Action -eq 'MapBoard'){
+        Press 'MapSeatboard'
+        $expected=@('board')
     } else {
         Press 'MapAllWithBoard'
         $expected=@($PeerId,$SecondPeer,$ExcludedPeer,'board')
@@ -109,8 +155,7 @@ if($Action -in 'MapSubset','MapGroup','MapAll'){
     Assert-MapSelection $expected
     (Find-Widget 'MessageText').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($Text)
     if($Action -eq 'MapSubset'){
-        Press 'OpenChats'
-        Press ("Seat"+$ExcludedPeer)
+        Select-Thread $ExcludedPeer
         $null=Find-Widget 'ConversationScroll'
         $other=Find-Widget ("Seat"+$ExcludedPeer)
         if($other.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne 'On'){
@@ -120,7 +165,8 @@ if($Action -in 'MapSubset','MapGroup','MapAll'){
         foreach($button in (Get-ControlWindow $other).FindAll('Descendants',$sendId)){
             if($button.Current.IsEnabled -and !$button.Current.IsOffscreen){throw 'Map draft can be sent from excluded peer chat'}
         }
-        Press 'BackToMap'
+        if(!$initial.Equals($window.Current.BoundingRectangle)){throw 'Opening a conversation changed window bounds'}
+        Press 'NewBroadcast'
         Assert-MapSelection $expected
         if((Find-Widget 'MessageText').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -cne $Text){
             throw 'Map draft changed after visiting another chat'
@@ -128,6 +174,30 @@ if($Action -in 'MapSubset','MapGroup','MapAll'){
         if($Screenshot){
             $selected=Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Screenshot))) (([IO.Path]::GetFileNameWithoutExtension($Screenshot))+'-selected.png')
             Save-FixtureWindow (Get-ControlWindow (Find-Widget 'SendMessage')) $selected
+        }
+        if($NarrowScreenshot){
+            $transform=$window.GetCurrentPattern([Windows.Automation.TransformPattern]::Pattern)
+            $transform.Resize(520,$initial.Height)
+            if([Math]::Abs($window.Current.BoundingRectangle.Width-520) -gt 1){throw 'Broadcast window did not resize to 520px'}
+            Assert-WindowControls $window @('SeatAll',("Seat"+$ExcludedPeer),("MapSeat"+$SecondPeer),'MapSeatboard',
+                'MapAllPeers','MapAllWithBoard','MessageText','SendMessage')
+            Save-FixtureWindow $window $NarrowScreenshot
+            $node=Find-Widget ("MapSeat"+$PeerId)
+            $pattern=$null
+            while($node){
+                if($node.TryGetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern,[ref]$pattern) -and
+                    $pattern.Current.HorizontallyScrollable){break}
+                $node=[Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($node)
+            }
+            if(!$node){throw 'Cannot scroll the narrow seating map to its far desks'}
+            $pattern.SetScrollPercent(100,-1)
+            $farId=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'MapDeskОлег')
+            $far=$node.FindFirst('Descendants',$farId)
+            if(!$far -or $far.Current.IsOffscreen -or $far.Current.BoundingRectangle.Right -gt $node.Current.BoundingRectangle.Right){
+                throw 'Far desk unreachable at 520px'
+            }
+            $pattern.SetScrollPercent(0,-1)
+            $transform.Resize($initial.Width,$initial.Height)
         }
     }
     Press 'SendMessage'
@@ -147,6 +217,10 @@ if($Action -eq 'Review'){
         if($timer.Elapsed.TotalSeconds -gt 20){throw "Expected both visible message bodies. Found: $($bodies -join ', ')"}
         Start-Sleep -Milliseconds 150
     } while($true)
+    if($ExpectedFileSize){
+        $actualSize=(Find-Widget 'AttachmentSize' $scroll).Current.Name
+        if($actualSize -cne $ExpectedFileSize){throw "Expected file size '$ExpectedFileSize', found '$actualSize'"}
+    }
     if($Screenshot){Save-FixtureWindow $window $Screenshot}
     if($NarrowScreenshot){
         $transform=$window.GetCurrentPattern([Windows.Automation.TransformPattern]::Pattern)
@@ -155,12 +229,7 @@ if($Action -eq 'Review'){
         $send=Find-Widget 'SendMessage' $window
         $bounds=$window.Current.BoundingRectangle
         if([Math]::Abs($bounds.Width-520) -gt 1){throw "Expected 520px width, got $($bounds.Width)"}
-        foreach($id in 'SeatAll','ConversationScroll','MessageText','AttachFile','AttachFolder','IncludeBoard','SendMessage'){
-            $control=Find-Widget $id $window
-            $box=$control.Current.BoundingRectangle
-            if($box.IsEmpty -or $box.Width -lt 1 -or $box.Left -lt $bounds.Left -or $box.Right -gt $bounds.Right -or
-                $box.Top -lt $bounds.Top -or $box.Bottom -gt $bounds.Bottom){throw "$id clipped at 520px"}
-        }
+        Assert-WindowControls $window @('SeatAll','ConversationScroll','MessageText','AttachFile','AttachFolder','SendMessage','NewBroadcast')
         Save-FixtureWindow $window $NarrowScreenshot
         $send.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     }
@@ -176,8 +245,7 @@ do {
 } while($true)
 if($Action -in 'Send','Broadcast'){
     if($Action -eq 'Send'){
-        Press 'OpenChats'
-        Press "Seat$PeerId"
+        Select-Thread $PeerId
     } else {
         Press 'ToastSender'
     }

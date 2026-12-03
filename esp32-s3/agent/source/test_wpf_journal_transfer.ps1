@@ -69,7 +69,7 @@ try {
     $batch=Join-Path $downloads "Офісний чат/Transfer $id"
     $folder=Join-Path $batch 'project'
     $null=[IO.Directory]::CreateDirectory((Join-Path $folder 'nested'))
-    $leaf='release, notes.tar.gz'
+    $leaf='release, notes for distributed controller validation v2026.12.tar.gz'
     $file=Join-Path $batch $leaf
     [IO.File]::WriteAllText($file,'test')
     [IO.File]::WriteAllText((Join-Path $folder 'nested/readme.txt'),'fixture')
@@ -110,21 +110,45 @@ try {
     Check ($list.Items.Count -eq 2) 'Expected two roots in one toast'
     foreach($index in 0,1) {
         $item=$list.Items[$index]
+        $list.ScrollIntoView($item)
+        $list.UpdateLayout()
         $container=$list.ItemContainerGenerator.ContainerFromIndex($index)
         Check ($container.Content.Children.Count -eq 3) 'Missing copy, reveal, or open control'
-        Check ($container.Content.Children[2].Content.ActualWidth -gt 0) 'Filename did not render'
+        $name=FindControl $container 'AttachmentName'
+        $open=FindControl $container 'OpenAttachment'
+        $kind=if($index -eq 0){'FileGlyph'}else{'FolderGlyph'}
+        Check ((FindControl $container $kind).IsVisible) 'Missing file or folder icon'
+        Check ($name.Text.Replace(([char]0x200B).ToString(),'') -ceq $item.Name -and $name.ActualWidth -gt 0) 'Filename did not render in full'
+        Check ($open.IsEnabled -and [Windows.Automation.AutomationProperties]::GetName($open) -ceq $item.Name) 'Missing named open action'
+        $size=FindControl $container 'AttachmentSize'
+        $expectedSize=if($index -eq 0){'4 Б'}else{'7 Б'}
+        Check ($size.Text -ceq $expectedSize) "Missing attachment size for $($item.Name)"
         $path=InvokeFixture $app 'JournalFilePath' @($id,$item)
         $drag=InvokeFixture $app 'AttachmentDragData' @($id,$item)
         $paths=$drag.GetData([Windows.DataFormats]::FileDrop)
         Check ($paths.Count -eq 1 -and $paths[0] -ceq $path) 'Drag payload must contain the received root'
         Check ($path -eq (Join-Path $batch $item.Name)) 'Action lost original filename or folder'
     }
-    $fileCaption=$list.ItemContainerGenerator.ContainerFromIndex(0).Content.Children[2].Content
-    Check ($fileCaption.Children[0].Text -eq '.gz') 'Filename extension must remain visible'
+    # Exercise real measure/arrange on the toast, including a multi-part extension at narrow widths.
+    foreach($width in 240,320) {
+        $group.Width=$width
+        $list.ScrollIntoView($list.Items[0])
+        $group.UpdateLayout()
+        $container=$list.ItemContainerGenerator.ContainerFromIndex(0)
+        $name=FindControl $container 'AttachmentName'
+        $start=$name.ContentStart.GetCharacterRect([Windows.Documents.LogicalDirection]::Forward)
+        $end=$name.ContentEnd.GetCharacterRect([Windows.Documents.LogicalDirection]::Backward)
+        Check ($name.Text.Replace(([char]0x200B).ToString(),'').EndsWith('.tar.gz') -and $end.Top -gt $start.Top) "Name did not wrap at width $width"
+        $suffix=$name.ContentEnd.GetPositionAtOffset(-4).GetCharacterRect([Windows.Documents.LogicalDirection]::Forward)
+        Check ([Math]::Abs($suffix.Top-$end.Top) -lt 1) 'Filename extension split across lines'
+        Check ($end.Right -le $name.ActualWidth+1 -and $end.Bottom -le $name.ActualHeight+1) 'Wrapped extension clipped'
+        $reveal=FindControl $container 'RevealAttachment'
+        Check ($reveal.Content -is [Windows.Shapes.Path] -and $reveal.ToolTip -ceq 'Показати в папці' -and
+            [Windows.Automation.AutomationProperties]::GetName($reveal) -ceq $reveal.ToolTip) 'Reveal needs an icon, tooltip and accessible name'
+    }
     # Reveal a generated file without opening it. Verify the shell selection using Explorer automation.
     $shell=New-Object -ComObject Shell.Application
     $existing=@($shell.Windows() | ForEach-Object { $_.HWND })
-    $reveal=$list.ItemContainerGenerator.ContainerFromIndex(0).Content.Children[1]
     $reveal.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
     $timer=[Diagnostics.Stopwatch]::StartNew()
     do {
@@ -141,6 +165,24 @@ try {
         Start-Sleep -Milliseconds 100
     } while($timer.Elapsed.TotalSeconds -lt 10)
     Check ($selected -contains $file) 'Explorer did not select the received file'
+    $list.ScrollIntoView($list.Items[1])
+    $group.UpdateLayout()
+    $folderOpen=FindControl ($list.ItemContainerGenerator.ContainerFromIndex(1)) 'OpenAttachment'
+    $folderOpen.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+    $timer.Restart()
+    do {
+        foreach($window in $shell.Windows()) {
+            try {
+                if($window.Document.Folder.Self.Path -ieq $folder) {
+                    $openedFolder=$true
+                    if($existing -notcontains $window.HWND){$folderExplorer=$window}
+                    break
+                }
+            } catch [Runtime.InteropServices.COMException] {}
+        }
+        if(!$openedFolder){Start-Sleep -Milliseconds 100}
+    } while(!$openedFolder -and $timer.Elapsed.TotalSeconds -lt 10)
+    Check $openedFolder 'Open action did not open received folder'
     $sender=FindControl $group 'ToastSender'
     $sender.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
     $chat=Field $app 'composerWindow'
@@ -168,10 +210,27 @@ try {
     $entry=(Field (FindControl $chat $legacyId).Tag 'Entry')
     Check ($entry.Items.Count -eq 1 -and $entry.Items[0].Legacy) 'Legacy envelope lost attachment'
     Check ((InvokeFixture $app 'JournalFilePath' @($legacyId,$entry.Items[0])) -eq $legacyPath) 'Legacy collision suffix lost'
-    Write-Output 'PASS WPF transfer progress, toast navigation, receipt, drag data, Explorer reveal and legacy attachment'
+    Check ((FindControl (FindControl $chat $legacyId) 'AttachmentSize').Text -ceq '4 Б') 'Legacy descriptor size missing'
+    $parser=[Web.Script.Serialization.JavaScriptSerializer]::new()
+    $metadata=$parser.DeserializeObject('{"items":[{"name":"empty","size":0},{"name":"old.txt"},{"name":"part.bin","size":1536}]}')
+    $sample=[Activator]::CreateInstance($entry.GetType(),[object[]]@($metadata))
+    foreach($index in 0,1,2) {
+        $caption=InvokeFixture $app 'JournalItemName' @($sample.Items[$index])
+        $size=FindControl $caption 'AttachmentSize'
+        if($index -eq 1){Check (!$size) 'Missing size appeared as zero'}
+        else {
+            $expected=if($index -eq 0){'0 Б'}else{'1,5 КБ'}
+            Check ($size.Text -ceq $expected) 'Size lost zero, binary unit or locale'
+        }
+    }
+    $sent=$parser.DeserializeObject('{"outgoing":true,"attachment_name":"sent.zip","attachment_size":2048}')
+    $old=[Activator]::CreateInstance($entry.GetType(),[object[]]@($sent))
+    Check ($old.Items.Count -eq 1 -and !$old.Items[0].Actionable -and $old.Items[0].Size -eq 2048) 'Legacy sent item lost size or gained a file action'
+    Write-Output 'PASS WPF attachment icons, sizes, wrapping, accessible reveal, shell open, drag data, toast, progress and legacy receipt'
 } finally {
     if($app){$window=Field $app 'inboxToast'; if($window){$window.Close()}}
     if($chat){$app.SaveOnExit();$chat.Close()}
+    if($folderExplorer -and $folderExplorer.Document.Folder.Self.Path -ieq $folder){$folderExplorer.Quit()}
     if($fixtureExplorer -and $fixtureExplorer.Document.Folder.Self.Path -ieq $batch){$fixtureExplorer.Quit()}
     if($bootstrap){$bootstrap.Dispose()}
     if($rs){$rs.Dispose()}

@@ -18,11 +18,9 @@ namespace OfficeChat {
 
         readonly List<MapDesk> mapDesks=new List<MapDesk>();
         readonly Dictionary<string,string> pinnedDesks=new Dictionary<string,string>(StringComparer.Ordinal);
-        bool showingMap, mapExpanded, mapSubset, messengerMaximized;
-        double messengerWidth=900, messengerHeight=610;
-        Grid messengerRoot;
-        StackPanel mapPage, editorPage, mapGroups;
-        ScrollViewer officeMap, messengerBottom;
+        bool showingMap, mapExpanded, mapSubset;
+        StackPanel mapGroups;
+        ScrollViewer officeMap;
         Button mapWrite, mapPeers, mapEveryone;
 
         void AddMapDesk(Grid grid,string name,int col,int row,int width,int height) {
@@ -64,16 +62,12 @@ namespace OfficeChat {
         }
 
         void BuildOfficeMap(DockPanel footer) {
-            mapPage=new StackPanel {Margin=new Thickness(17,9,17,16)};
+            var mapPage=new StackPanel {Margin=new Thickness(8)};
             officeMap=new ScrollViewer {Content=mapPage,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
             ComposerId(officeMap,"OfficeMap");
             var header=new DockPanel {Height=40,Margin=new Thickness(6,0,0,0)};
             mapPage.Children.Add(header);
-            var chats=ComposerLink("Чати",OpenComposer);
-            ComposerId(chats,"OpenChats");
-            DockPanel.SetDock(chats,Dock.Right);
-            header.Children.Add(chats);
             var heading=ComposerLabel("Оберіть отримувачів",Ink);
             heading.FontSize=17;
             heading.FontWeight=FontWeights.SemiBold;
@@ -91,10 +85,15 @@ namespace OfficeChat {
             AddMapDesk(grid,"Саша",3,1,1,1);
             AddMapDesk(grid,"Микола",4,1,1,1);
             AddMapDesk(grid,"Олег",6,0,1,2);
-            mapPage.Children.Add(new Border {Child=grid,Padding=new Thickness(8),Height=156,Background=Surface});
+            var mapScroll=new ScrollViewer {HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,
+                VerticalScrollBarVisibility=ScrollBarVisibility.Disabled};
+            var deskFrame=new Border {Child=grid,Padding=new Thickness(8),Height=156,MinWidth=540,Background=Surface};
+            deskFrame.SetBinding(FrameworkElement.WidthProperty,new System.Windows.Data.Binding("ActualWidth") {Source=mapScroll});
+            mapScroll.Content=deskFrame;
+            mapPage.Children.Add(mapScroll);
             mapGroups=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
-            DockPanel.SetDock(mapGroups,Dock.Left);
-            footer.Children.Insert(0,mapGroups);
+            mapGroups.Margin=new Thickness(0,6,0,0);
+            mapPage.Children.Add(mapGroups);
             mapPeers=ActionButton("Усім",delegate {SelectMappedGroup(false);});
             mapEveryone=ActionButton("Усім і на табло",delegate {SelectMappedGroup(true);});
             ComposerId(mapPeers,"MapAllPeers");
@@ -114,7 +113,7 @@ namespace OfficeChat {
             mapWrite.BorderThickness=new Thickness(0);
             ComposerId(mapWrite,"WriteMessage");
             DockPanel.SetDock(mapWrite,Dock.Right);
-            footer.Children.Insert(1,mapWrite);
+            footer.Children.Insert(0,mapWrite);
         }
 
         bool MapAvailable(MapDesk desk) {
@@ -129,7 +128,11 @@ namespace OfficeChat {
                 desk.Binding=new ComposerSeat {Id=id,Pin=pin,Name=desk.Name,
                     Eligible=ComposerFlag(row,"enabled") && ValidComposerIdentity(id,pin)};
                 string status=Detail(row,"status");
-                desk.Detail.Text=status.Length>0 ? status : "Поза мережею";
+                bool self=id.Length>0 && id==Detail(roster,"self_id");
+                if (self) desk.Binding.Eligible=false;
+                desk.Detail.Text=self ? "Ваш стіл" : status.Length>0 ? status : "Поза мережею";
+                desk.Button.BorderBrush=self ? Accent : Tone("#879491",SystemColors.WindowTextBrush);
+                desk.Button.BorderThickness=new Thickness(self ? 2 : 1);
                 AutomationProperties.SetName(desk.Button,desk.Name+" · "+desk.Detail.Text);
                 ComposerId(desk.Button,id.Length>0 ? "MapSeat"+id : "MapDesk"+desk.Name);
             }
@@ -217,37 +220,12 @@ namespace OfficeChat {
         void SetOfficeView(bool map) {
             if (map==showingMap) return;
             showingMap=map;
-            var area=SystemParameters.WorkArea;
+            officeMap.Visibility=map ? Visibility.Visible : Visibility.Collapsed;
+            conversationSurface.Visibility=map ? Visibility.Collapsed : Visibility.Visible;
             if (map) {
-                messengerMaximized=composerWindow.WindowState==WindowState.Maximized;
-                if (composerWindow.WindowState==WindowState.Normal) {
-                    messengerWidth=composerWindow.Width; messengerHeight=composerWindow.Height;
-                }
-                composerWindow.WindowState=WindowState.Normal;
-                messengerBottom.Content=null;
-                mapPage.Children.Add(editorPage);
-                composerWindow.Content=officeMap;
-                composerWindow.ResizeMode=ResizeMode.CanMinimize;
-                composerWindow.MinHeight=0;
-                composerWindow.MaxHeight=area.Height;
-                composerWindow.Width=Math.Min(784,area.Width);
-                composerWindow.SizeToContent=SizeToContent.Height;
                 ConversationId=draftConversation;
-                if (HasComposerDraft() || composerSelection.Count>0) mapExpanded=true;
-            } else {
-                mapPage.Children.Remove(editorPage);
-                messengerBottom.Content=editorPage;
-                composerWindow.SizeToContent=SizeToContent.Manual;
-                composerWindow.ResizeMode=ResizeMode.CanResize;
-                composerWindow.MaxHeight=Double.PositiveInfinity;
-                composerWindow.MinHeight=Math.Min(380,area.Height);
-                composerWindow.Width=Math.Min(messengerWidth,area.Width);
-                composerWindow.Height=Math.Min(messengerHeight,area.Height);
-                composerWindow.Content=messengerRoot;
-                if (messengerMaximized) composerWindow.WindowState=WindowState.Maximized;
+                mapExpanded=HasComposerDraft() || composerSelection.Count>0;
             }
-            editorPage.Background=map ? Canvas : Surface;
-            composerSend.Width=map ? 132 : 96; composerSend.Height=map ? 46 : 36;
             UpdateComposerControls();
         }
     }

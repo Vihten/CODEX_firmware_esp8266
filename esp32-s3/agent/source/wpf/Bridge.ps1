@@ -400,6 +400,9 @@ function Send-WpfEnvelope($draft,$stage,$replyTo) {
     $msg = Read-ChatObject (Join-Path $prep "$id.json") 2MB
     $endpoint = if ($ids -ccontains 'board') { Get-WpfControllerEndpoint }
     $record = New-ChatDelivery @{Client=$client;Bindings=$bindings;Endpoint=$endpoint} $msg $false
+    $now = [DateTimeOffset]::UtcNow
+    $record.queued = $now.ToUnixTimeSeconds()
+    $record | Add-Member NoteProperty queued_ms $now.ToUnixTimeMilliseconds()
     foreach ($target in $record.targets) {
         if ($msg.attachment) { $target | Add-Member NoteProperty file_total ([long]$msg.attachment.size) }
     }
@@ -433,11 +436,33 @@ function Get-WpfPeers {
     @{self_id=$roster.self_id;self_fingerprint=$roster.self_fingerprint;candidates=$list}
 }
 
+function Get-WpfByteSize($value) {
+    if (($value -is [int] -or $value -is [long]) -and $value -ge 0) { return [long]$value }
+    return $null
+}
+
+function Get-WpfLegacySentSize($id,$name,$record) {
+    if (!$name) { return $null }
+    $size = Get-WpfByteSize $record.attachment_size
+    if ($null -ne $size) { return $size }
+    foreach ($target in $record.targets) {
+        $size = Get-WpfByteSize $target.file_total
+        if ($null -ne $size -and !$record.items) { return $size }
+    }
+    foreach ($folder in 'outbox','failed','recovered') {
+        $path = Join-Path $MailboxRoot "$folder/$id.json"
+        if (![IO.File]::Exists($path)) { continue }
+        try { $draft = Read-ChatObject $path 2MB } catch { continue }
+        if ($draft.id -ceq $id -and $draft.attachment.name -ceq $name) { return (Get-WpfByteSize $draft.attachment.size) }
+    }
+    return $null
+}
+
 function Get-WpfReceivedItems($m) {
     for ($i = 0; $i -lt $m.attachments.Count; $i++) {
         $item = $m.attachments[$i]
         if (Test-ChatAttachmentName $item.name) {
-            @{key=[string]$i;kind=$(if ($item.directory) {'directory'} else {'file'});name=$item.name}
+            @{key=[string]$i;size=(Get-WpfByteSize $item.size);kind=$(if ($item.directory) {'directory'} else {'file'});name=$item.name}
         }
     }
 }
@@ -465,7 +490,7 @@ function Get-WpfJournal {
     $unread = Get-UnreadJournalIds
     $files = @(Get-JournalFiles | Where-Object { $_.BaseName -cmatch $chatUuid -and $_.Length -le 2MB -and
         !(($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) })
-    @{messages=@(foreach ($m in (Get-JournalMessages $files $null)) {
+    $messages = foreach ($m in (Get-JournalMessages $files $null)) {
         $outgoing = $m.id.StartsWith('sent-')
         if ($outgoing) {
             for ($index=0; $index -lt $m.targets.Count; $index++) {
@@ -481,9 +506,16 @@ function Get-WpfJournal {
                     for ($i=0; $i -lt $record.items.Count; $i++) {
                         $item = $record.items[$i]
                         if ((Test-ChatAttachmentName $item.name) -and $item.kind -cin 'file','directory') {
-                            $row = @{name=$item.name;kind=$item.kind}
+                            $row = @{name=$item.name;kind=$item.kind;size=(Get-WpfByteSize $item.size)}
                             if ($record.local_sources.Count -eq $record.items.Count -and $record.local_sources[$i].Name -ceq $item.name) {
                                 $row.key = [string]$i
+                                $source = $record.local_sources[$i]
+                                if ($null -eq $row.size -and $item.kind -ceq 'file' -and $source.Kind -ceq 'file') {
+                                    $row.size = Get-WpfByteSize $source.size
+                                }
+                            }
+                            if ($null -eq $row.size -and $item.kind -ceq 'file' -and $record.items.Count -eq 1) {
+                                $row.size = Get-WpfByteSize ($record.targets | Select-Object -First 1).file_total
                             }
                             $row
                         }
@@ -493,20 +525,33 @@ function Get-WpfJournal {
         }
         $file = !$outgoing -and (Test-ChatAttachmentDescriptor $m.attachment)
         $rawId = if ($outgoing) { $m.id.Substring(5) } else { $m.id }
+        $received = [DateTimeOffset]$m.received
+        if ($record -and $record.queued_ms -is [long] -and $record.queued_ms -ge 0) {
+            try {
+                $precise = [DateTimeOffset]::FromUnixTimeMilliseconds($record.queued_ms)
+                if ($precise.ToUnixTimeSeconds() -eq $record.queued) { $received = $precise.ToLocalTime() }
+            } catch [ArgumentOutOfRangeException] {}
+        }
+        $legacySize = $null
+        if ($file) { $legacySize = [long]$m.attachment.size }
+        if ($outgoing -and $m.attachment_name -and !$items) {
+            $legacySize = Get-WpfLegacySentSize $rawId $m.attachment_name $record
+        }
         $targets = if ($outgoing) {
             if ($record) { Get-WpfTargetRows $record } else { Get-WpfTargetRows @{targets=$m.targets} }
         }
         $recover = $outgoing -and !$record.digest -and [IO.File]::Exists((Join-Path $MailboxRoot "failed/$rawId.json"))
-        @{id=$m.id;can_recover=[bool]$recover;conversation_id=(Get-WpfConversationId $rawId $m.peers);outgoing=$outgoing;targets=@($targets | Where-Object {$_});sender_name=$m.sender_name;text=$m.text;received=$m.received.ToString('o')
+        @{id=$m.id;can_recover=[bool]$recover;conversation_id=(Get-WpfConversationId $rawId $m.peers);outgoing=$outgoing;targets=@($targets | Where-Object {$_});sender_name=$m.sender_name;text=$m.text;received=$received.ToString('o');received_ms=$received.ToUnixTimeMilliseconds()
           peers=@($m.peers);targetNames=@($m.targetNames);status=@($m.status | Where-Object {$_})
           missingText=[bool]$m.missingText;unread=$unread.ContainsKey($m.id);has_file=[bool]($file -or (!$outgoing -and $items));items=@($items | Where-Object {$_})
-          attachment_name=$(if ($outgoing) {$m.attachment_name} elseif ($file) {$m.attachment.name})}
-    })}
+          attachment_size=$legacySize;attachment_name=$(if ($outgoing) {$m.attachment_name} elseif ($file) {$m.attachment.name})}
+    }
+    @{messages=@($messages | Sort-Object { $_.received_ms },{ $_.id })}
 }
 
 function New-WpfConversationRow($id,$name,$recipients) {
     @{id=$id;name=$name;kind=$(if ($id -ceq 'all') {'group'} else {'direct'})
-      recipient_ids=@($recipients);unread=0;color=(Get-WpfConversationColor $id)}
+      recipient_ids=@($recipients);last_message=0L;unread=0;color=(Get-WpfConversationColor $id)}
 }
 
 function Get-WpfSavedConversations {
@@ -570,9 +615,10 @@ function Get-WpfConversationSnapshot {
             $name = if ($m.outgoing) { $m.targetNames[0] } else { $m.sender_name }
             $threads[$id] = New-WpfConversationRow $id $name @($id)
         }
+        $threads[$id].last_message = [Math]::Max([long]$threads[$id].last_message,[long]$m.received_ms)
         if ($m.unread -and !$m.outgoing) { $threads[$id].unread++; $unread++ }
     }
-    @{messages=$messages;conversations=@($threads.Values | Sort-Object { $_.id });unread_count=$unread}
+    @{messages=$messages;conversations=@($threads.Values | Sort-Object @{Expression={ $_.last_message };Descending=$true},{ $_.id });unread_count=$unread}
 }
 
 function Get-WpfNextInbox {
@@ -582,7 +628,7 @@ function Get-WpfNextInbox {
         try { $m = Get-WpfIncoming $id } catch { continue }
         $hasFile = Test-ChatAttachmentDescriptor $m.attachment
         return @{message=@{id=$id;conversation_id=(Get-WpfConversationId $id @($m.sender_id));sender_name=$m.sender_name;text=$m.text;has_file=[bool]($hasFile -or $m.attachments);items=@(Get-WpfReceivedItems $m)
-            attachment_name=$(if ($hasFile) {$m.attachment.name});can_reply=(Test-WpfReplySender $m)}}
+            attachment_size=$(if ($hasFile) { [long]$m.attachment.size } else { $null });attachment_name=$(if ($hasFile) {$m.attachment.name});can_reply=(Test-WpfReplySender $m)}}
     }
     @{message=$null}
 }

@@ -158,7 +158,8 @@ $ErrorActionPreference='Stop'
                 return status["state"] == "delivered"
 
             until("new worker accepted old message", reverse_delivered, workers)
-            args=["-OutgoingText",text]
+            size_text=f"{sample.stat().st_size // (1024*1024)} МБ" if modern else "96 КБ"
+            args=["-OutgoingText",text,"-ExpectedFileSize",size_text]
             if screenshot:
                 args.extend(["-Screenshot",str(screenshot)])
             narrow_text="Дякую за підтвердження."
@@ -179,7 +180,7 @@ $ErrorActionPreference='Stop'
             act("Broadcast",broadcast,extra=["-NotificationText",broadcast_prompt])
             group_id=until("peer received WPF broadcast",lambda: delivered(broadcast),workers)
             assert group_id.split("-")[2]=="8a11", "Broadcast lost its conversation discriminator"
-            print("PASS WPF toast entry, attachment picker, byte-identical file, live bubbles, inline reply, broadcast and authenticated receipts.",
+            print("PASS WPF conversation entry, attachment picker, file size, byte-identical transfer, live bubbles, toast reply, broadcast and authenticated receipts.",
                   f"FILE2 ({sample.stat().st_size // (1024*1024)} MiB)" if modern else "Legacy peer")
         except Exception:
             print("Reverse UUID:", incoming, "transitions:", json.dumps(transitions))

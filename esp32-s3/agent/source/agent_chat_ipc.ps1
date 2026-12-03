@@ -981,12 +981,12 @@ function New-ChatDelivery($Context,$Message,$Legacy) {
         [pscustomobject]@{id=$id;name=$name;state=$state;started=0L;retry=0L;pin=$pin;device=$device;boot=$null}
     })
     $record = [pscustomobject]@{id=$Message.id;digest=(Get-ChatDraftDigest $Message);queued=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-        targets=$targets;text=$Message.text;attachment_name=$Message.attachment.name}
+        targets=$targets;text=$Message.text;attachment_name=$Message.attachment.name;attachment_size=$Message.attachment.size}
     if ($Message.sources) {
         # Sender-local references survive outbox retirement. Network sends use the transfer manifest.
         $record | Add-Member NoteProperty local_sources @($Message.sources)
         $record | Add-Member NoteProperty items @(foreach ($s in $Message.sources) {
-            @{name=$s.Name;kind=$(if ($s.Kind -eq 'folder') {'directory'} else {'file'})}
+            @{name=$s.Name;size=$(if ($s.Kind -ceq 'file') {$s.size});kind=$(if ($s.Kind -eq 'folder') {'directory'} else {'file'})}
         })
         foreach ($t in $targets) {
             $t | Add-Member NoteProperty file_phase 'waiting'
@@ -1321,6 +1321,7 @@ function Write-ChatSourceManifest($Root,$Message,$Digest) {
     $stack = [Collections.Generic.Stack[object]]::new()
     $entries = [Collections.Generic.List[object]]::new()
     $names = @{}
+    $rootBytes = @{}
     foreach ($s in $Message.sources) {
         $stack.Push(@{path=$s.Path;name=$s.Name;root=$s})
     }
@@ -1339,6 +1340,7 @@ function Write-ChatSourceManifest($Root,$Message,$Digest) {
         }
         $names[$entry.name] = $true
         $entries.Add([ordered]@{path=$info.FullName;name=$entry.name;directory=$dir;size=$size;mtime=$info.LastWriteTimeUtc.Ticks})
+        $rootBytes[$entry.name.Split('/')[0]] += [long]$size
         $total += $size
         if ($dir) {
             foreach ($child in $info.EnumerateFileSystemInfos()) {
@@ -1349,7 +1351,7 @@ function Write-ChatSourceManifest($Root,$Message,$Digest) {
     }
     $json = ConvertTo-Json -InputObject $entries.ToArray() -Depth 4 -Compress
     if ($json.Length -gt 2MB) { throw 'Attachment manifest too large' }
-    $result = [ordered]@{digest=$Digest;total=$total;manifest=$json}
+    $result = [ordered]@{digest=$Digest;total=$total;root_sizes=@(foreach ($s in $Message.sources) { $rootBytes[$s.Name] });manifest=$json}
     $path = Join-Path $Root "attempts/$($Message.id).manifest"
     $bytes = $chatUtf8.GetBytes((ConvertTo-Json $result -Compress))
     if ($bytes.Length -gt 32MB) { throw 'Attachment manifest too large' }
@@ -1443,6 +1445,11 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
             } elseif ($Context.Peer -and $Context.Online.ContainsKey($t.id) -and $Now -ge $t.retry -and $Context.TransferJobs.Count -lt $sendLimit) {
                 if (!$manifest) { $manifest = Read-ChatObject $manifestPath 32MB }
                 if ($manifest.digest -cne $Record.digest) { throw 'Attachment manifest changed' }
+                if ($manifest.root_sizes -is [array] -and $manifest.root_sizes.Count -eq $Record.items.Count) {
+                    for ($i=0; $i -lt $Record.items.Count; $i++) {
+                        $Record.items[$i] | Add-Member NoteProperty size $manifest.root_sizes[$i] -Force
+                    }
+                }
                 $t.file_phase = 'verifying'
                 $t.file_total = [long]$manifest.total
                 $t.PSObject.Properties.Remove('file_error')

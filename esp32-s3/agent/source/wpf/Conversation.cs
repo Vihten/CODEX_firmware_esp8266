@@ -16,6 +16,7 @@ namespace OfficeChat {
             public JournalEntry Entry;
             public string Thread, Signature, ContentSignature;
             public bool Outgoing, CanRecover;
+            public Dictionary<string,object> Progress;
             public Dictionary<string,object>[] Targets;
 
             public ThreadMessage(Dictionary<string,object> row) {
@@ -26,7 +27,7 @@ namespace OfficeChat {
                 Targets=DetailRows(row,"targets").ToArray();
                 var serializer=new JavaScriptSerializer {MaxJsonLength=Int32.MaxValue};
                 ContentSignature=serializer.Serialize(new object[] {Entry.Text,Entry.File,Entry.MissingText,Entry.Items.Select(
-                    item=>new object[] {item.Name,item.Key,item.Directory,item.Legacy}).ToArray()});
+                    item=>new object[] {item.Name,item.Key,item.Directory,item.Legacy,item.Size}).ToArray()});
                 Signature=serializer.Serialize(new object[] {Entry.Unread,Entry.Stamp,Entry.Sender,Entry.States,CanRecover,Targets});
             }
         }
@@ -34,12 +35,14 @@ namespace OfficeChat {
         const int ThreadPageSize=40;
         DockPanel threadPane;
         ScrollViewer threadScroll;
-        StackPanel threadFeed, threadTransfers;
+        StackPanel threadFeed;
         TextBlock threadHint, threadError;
         List<ThreadMessage> threadMessages=new List<ThreadMessage>();
         readonly Dictionary<string,int> threadUnread=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string,ThreadCard> threadCards=new Dictionary<string,ThreadCard>();
-        List<Dictionary<string,object>> threadProgress=new List<Dictionary<string,object>>();
+        Dictionary<string,ThreadMessage> threadProgress=new Dictionary<string,ThreadMessage>();
+        DateTime threadToday;
+        readonly Dictionary<DateTime,TextBlock> threadDays=new Dictionary<DateTime,TextBlock>();
         string threadPeer, threadRevision, threadProgressRevision;
         bool threadPainting, threadHasOlder;
         bool threadLoading, threadMarking, threadReadScheduled;
@@ -53,11 +56,9 @@ namespace OfficeChat {
             threadPane=JournalId(new DockPanel {LastChildFill=true,Background=Canvas},"ConversationPane");
             threadPeer=null; threadRevision=threadProgressRevision=null;
             threadCards.Clear();
-            var footer=new StackPanel();
-            threadTransfers=new StackPanel();
-            footer.Children.Add(new ScrollViewer {Content=threadTransfers,MaxHeight=110,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
-            threadError=JournalFeedback(); footer.Children.Add(threadError);
-            DockPanel.SetDock(footer,Dock.Bottom); threadPane.Children.Add(footer);
+            threadDays.Clear();
+            threadError=JournalFeedback();
+            DockPanel.SetDock(threadError,Dock.Bottom); threadPane.Children.Add(threadError);
             threadHint=JournalLabel("",Muted); threadHint.Margin=new Thickness(12,10,12,10);
             DockPanel.SetDock(threadHint,Dock.Top); threadPane.Children.Add(threadHint);
             threadFeed=new StackPanel {Margin=new Thickness(8,4,8,4)};
@@ -73,13 +74,26 @@ namespace OfficeChat {
             return threadPane;
         }
 
+        static string ThreadDayLabel(DateTime day,DateTime today) {
+            if(day==today) return "Сьогодні";
+            if((today-day).Days==1) return "Вчора";
+            return day.ToString("dd.MM.yyyy",CultureInfo.InvariantCulture);
+        }
+
+        void RefreshThreadDays(DateTime today) {
+            if(today==threadToday) return;
+            threadToday=today;
+            foreach(var pair in threadDays) pair.Value.Text=ThreadDayLabel(pair.Key,today);
+        }
+
         public async void RefreshConversation() {
             if(threadPane==null || journalDragging || composerExit) return;
+            RefreshThreadDays(DateTime.Today);
             var pane=threadPane;
             string peer=ConversationId ?? "";
             if(peer!=threadPeer) {
                 threadPeer=peer; threadError.Text="";
-                PaintThread(true); PaintThreadTransfers();
+                PaintThread(true);
             }
             if(threadLoading) return;
             threadLoading=true;
@@ -102,7 +116,7 @@ namespace OfficeChat {
                     foreach(var message in threadMessages.Where(m=>m.Entry.Unread && !m.Outgoing))
                         threadUnread[message.Thread]=ConversationUnreadCount(message.Thread)+1;
                     threadRevision=revision;
-                    PaintThread(false); PaintThreadTransfers();
+                    PaintThread(false);
                     if(composerWindow!=null) {
                         ApplyComposerHistory(snapshot.Conversations);
                         UpdateComposerControls();
@@ -114,8 +128,8 @@ namespace OfficeChat {
                             : new List<Dictionary<string,object>>();
                     });
                     if(pane!=threadPane || composerExit) return;
-                    threadProgress=rows; threadProgressRevision=progressVersion;
-                    PaintThreadTransfers();
+                    threadProgressRevision=progressVersion;
+                    if(SetThreadProgress(rows)) PaintThread(false);
                 }
                 threadError.Text="";
                 ScheduleThreadReads();
@@ -127,8 +141,35 @@ namespace OfficeChat {
             }
         }
 
+        bool SetThreadProgress(List<Dictionary<string,object>> rows) {
+            var next=new Dictionary<string,ThreadMessage>();
+            foreach(var row in rows) {
+                Guid uuid;
+                string id=Detail(row,"id"), sender=Detail(row,"sender_id");
+                if(!Guid.TryParseExact(id,"D",out uuid) || sender.Length==0) continue;
+                string key="incoming-"+sender+"-"+id;
+                ThreadMessage previous;
+                var time=threadProgress.TryGetValue(key,out previous) ? previous.Entry.Time : DateTimeOffset.Now;
+                var data=new Dictionary<string,object>(row);
+                data["id"]=key;
+                data["received"]=time.ToString("o",CultureInfo.InvariantCulture);
+                if(Detail(data,"conversation_id").Length==0) data["conversation_id"]=sender;
+                var message=new ThreadMessage(data) {Progress=row};
+                message.Signature=new JavaScriptSerializer().Serialize(row);
+                next[key]=message;
+            }
+            bool changed=next.Values.Any(m=>m.Thread==threadPeer &&
+                (!threadProgress.ContainsKey(m.Entry.Id) || threadProgress[m.Entry.Id].Signature!=m.Signature)) ||
+                threadProgress.Values.Any(m=>m.Thread==threadPeer && (!next.ContainsKey(m.Entry.Id) || next[m.Entry.Id].Thread!=threadPeer));
+            threadProgress=next;
+            return changed;
+        }
+
         List<ThreadMessage> SelectedThread() {
-            return threadMessages.Where(m=>threadPeer!="" && String.Equals(m.Thread,threadPeer,StringComparison.OrdinalIgnoreCase)).ToList();
+            var messages=threadMessages.Where(m=>threadPeer!="" && String.Equals(m.Thread,threadPeer,StringComparison.OrdinalIgnoreCase)).ToList();
+            var received=new HashSet<string>(messages.Where(m=>!m.Outgoing).Select(m=>m.Entry.Id));
+            return messages.Concat(threadProgress.Values.Where(m=>m.Thread==threadPeer && !received.Contains(Detail(m.Progress,"id"))))
+                .OrderBy(m=>m.Entry.Time).ThenBy(m=>m.Entry.Id,StringComparer.Ordinal).ToList();
         }
 
         void PaintThread(bool switched,bool loadOlder=false) {
@@ -153,17 +194,30 @@ namespace OfficeChat {
             foreach(string id in threadCards.Keys.Where(id=>!keep.Contains(id)).ToArray()) {
                 threadFeed.Children.Remove(threadCards[id]); threadCards.Remove(id);
             }
-            for(int i=0;i<visible.Length;i++) {
-                var m=visible[i];
+            var days=new HashSet<DateTime>();
+            int position=0;
+            foreach(var m in visible) {
+                DateTime day=m.Entry.Time.LocalDateTime.Date;
+                if(m.Entry.Time!=default(DateTimeOffset) && days.Add(day)) {
+                    TextBlock separator;
+                    if(!threadDays.TryGetValue(day,out separator)) {
+                        separator=JournalId(JournalLabel(ThreadDayLabel(day,threadToday),Muted),"ConversationDay");
+                        separator.HorizontalAlignment=HorizontalAlignment.Center;
+                        separator.Margin=new Thickness(0,8,0,4); separator.FontSize=12;
+                        threadDays.Add(day,separator);
+                    }
+                    PlaceThreadElement(separator,position++);
+                }
                 ThreadCard card;
                 if(!threadCards.TryGetValue(m.Entry.Id,out card) || ((ThreadMessage)card.Tag).ContentSignature!=m.ContentSignature) {
                     if(card!=null) threadFeed.Children.Remove(card);
                     card=ThreadBubble(m); threadCards[m.Entry.Id]=card;
                 }
                 else if(((ThreadMessage)card.Tag).Signature!=m.Signature) UpdateThreadBubble(card,m);
-                if(threadFeed.Children.Count<=i || threadFeed.Children[i]!=card) {
-                    threadFeed.Children.Remove(card); threadFeed.Children.Insert(i,card);
-                }
+                PlaceThreadElement(card,position++);
+            }
+            foreach(var obsolete in threadDays.Keys.Where(day=>!days.Contains(day)).ToArray()) {
+                threadFeed.Children.Remove(threadDays[obsolete]); threadDays.Remove(obsolete);
             }
             threadHint.Text=threadPeer=="" ? "Оберіть розмову" : threadRevision==null ? "Завантаження…" : "Ще немає повідомлень";
             threadHint.Visibility=messages.Count==0 ? Visibility.Visible : Visibility.Collapsed;
@@ -175,6 +229,11 @@ namespace OfficeChat {
             ScheduleThreadReads();
         }
 
+        void PlaceThreadElement(UIElement element,int position) {
+            if(threadFeed.Children.Count>position && threadFeed.Children[position]==element) return;
+            threadFeed.Children.Remove(element); threadFeed.Children.Insert(position,element);
+        }
+
         sealed class ThreadCard : Border {
             public TextBlock Sender, Stamp;
             public StackPanel Receipts;
@@ -183,12 +242,36 @@ namespace OfficeChat {
         void UpdateThreadBubble(ThreadCard card,ThreadMessage message) {
             var entry=message.Entry;
             card.Tag=message;
-            card.Sender.Text=(entry.Unread ? "● " : "")+(message.Outgoing ? "Ви" : entry.Sender);
-            card.Stamp.Text=entry.Stamp;
+            bool group=message.Thread=="all";
+            card.Sender.Text=group ? (message.Outgoing ? "Ви" : entry.Sender) : "";
+            card.Sender.Visibility=group ? Visibility.Visible : Visibility.Collapsed;
+            card.BorderBrush=entry.Unread ? Accent : SystemParameters.HighContrast ? Ink : journalLine;
+            card.Stamp.Text=entry.Time==default(DateTimeOffset) ? "" : entry.Time.LocalDateTime.ToString("HH:mm",CultureInfo.InvariantCulture);
             card.Receipts.Children.Clear();
-            foreach(var target in message.Targets) AddThreadReceipt(card.Receipts,entry.Id,target);
-            if(message.Targets.Length==0 && entry.States.Length>0)
-                card.Receipts.Children.Add(JournalId(JournalLabel(String.Join(Environment.NewLine,entry.States),Muted),"TargetStatus"));
+            if(message.Progress!=null) {
+                var description=new IncomingTransfer(message.Progress).Description;
+                card.Receipts.Children.Add(JournalLabel(description,Muted));
+                AddThreadBar(card.Receipts,message.Progress,description);
+            }
+            bool showRecipient=group || message.Targets.Length>1 || entry.States.Length>1;
+            foreach(var target in message.Targets) AddThreadReceipt(card.Receipts,entry.Id,target,showRecipient);
+            if(message.Targets.Length==0 && entry.States.Length>0) {
+                var statuses=entry.States.Select(state=>{
+                    int separator=state.IndexOf(" — ",StringComparison.Ordinal);
+                    string prefix=showRecipient && separator>=0 ? state.Substring(0,separator+3) : "";
+                    string label=separator<0 ? state : state.Substring(separator+3);
+                    if(label=="доставлено") label="✓✓ "+label;
+                    else if(label=="очікує") label="✓ "+label;
+                    return prefix+label;
+                });
+                card.Receipts.Children.Add(JournalId(JournalLabel(String.Join(Environment.NewLine,statuses),Muted),"TargetStatus"));
+            }
+            if(message.Outgoing && entry.Items.All(item=>!item.Size.HasValue)) {
+                var completed=message.Targets.FirstOrDefault(target=>Detail(target,"state")=="delivered" && Detail(target,"file_total").Length>0);
+                long total;
+                if(Int64.TryParse(Detail(completed,"file_total"),out total) && total>=0)
+                    card.Receipts.Children.Add(JournalId(JournalLabel(FormatByteSize(total,"0.##"),Muted),"AttachmentSize"));
+            }
             if(message.CanRecover && message.Outgoing && entry.Id.StartsWith("sent-",StringComparison.Ordinal)) {
                 var recover=JournalId(ActionButton("Повторити надсилання",delegate {RecoverConversationDraft(entry.Id.Substring(5));}),"RecoverDraft");
                 recover.HorizontalAlignment=HorizontalAlignment.Left;
@@ -206,9 +289,9 @@ namespace OfficeChat {
                 Background=message.Outgoing ? Tone("#DFEFEB",SystemColors.WindowBrush) : Surface,
                 BorderThickness=new Thickness(1),BorderBrush=SystemParameters.HighContrast ? Ink : journalLine},entry.Id);
             var header=new DockPanel();
-            var stamp=card.Stamp=JournalLabel("",Muted); stamp.FontSize=12; stamp.Margin=new Thickness(8,0,0,0);
+            var stamp=card.Stamp=JournalId(JournalLabel("",Muted),"MessageTime"); stamp.FontSize=12; stamp.Margin=new Thickness(8,0,0,0);
             DockPanel.SetDock(stamp,Dock.Right); header.Children.Add(stamp);
-            var sender=card.Sender=JournalLabel("",Ink);
+            var sender=card.Sender=JournalId(JournalLabel("",Ink),"MessageSender");
             sender.FontWeight=FontWeights.SemiBold; header.Children.Add(sender); stack.Children.Add(header);
             if(entry.Text.Length>0 || entry.MissingText) {
                 var body=JournalId(JournalBody(entry.MissingText ? "Текст не збережено" : entry.Text),"MessageBody");
@@ -234,39 +317,39 @@ namespace OfficeChat {
                 IsIndeterminate=total<=0,Height=4,Margin=new Thickness(0,4,0,2)},"TransferProgress");
         }
 
-        void AddThreadReceipt(StackPanel stack,string id,Dictionary<string,object> target) {
-            string name=ComposerTargetName(target);
-            var status=JournalId(JournalLabel(name+" · "+ComposerReceiptText(target),Muted),"TargetStatus");
-            status.FontSize=12; status.Margin=new Thickness(0,4,0,0); stack.Children.Add(status);
-            if(Detail(target,"state")=="pending" && (Detail(target,"file_total").Length>0 || Detail(target,"file_phase").Length>0)) {
-                var bar=ThreadBar(target); bar.Foreground=Accent; AutomationProperties.SetName(bar,status.Text); stack.Children.Add(bar);
-            }
-            if(!ComposerFlag(target,"can_retry") || !id.StartsWith("sent-",StringComparison.Ordinal)) return;
-            string peer=Detail(target,"id");
-            Button retry=null;
-            retry=JournalId(ActionButton("Повторити",async delegate {
-                retry.IsEnabled=false;
-                try { await ComposerWork(delegate {return Call("composer-retry",id.Substring(5),peer);}); threadRevision=null; RefreshConversation(); }
-                catch(Exception ex) {threadError.Text=ex.GetBaseException().Message;}
-                finally {retry.IsEnabled=true;}
-            }),"Retry"+peer);
-            AutomationProperties.SetName(retry,"Повторити · "+name); retry.HorizontalAlignment=HorizontalAlignment.Left;
-            stack.Children.Add(retry);
+        void AddThreadBar(StackPanel stack,Dictionary<string,object> row,string description) {
+            var bar=ThreadBar(row); bar.Foreground=Accent;
+            AutomationProperties.SetName(bar,description); stack.Children.Add(bar);
         }
 
-        void PaintThreadTransfers() {
-            threadTransfers.Children.Clear();
+        void AddThreadReceipt(StackPanel stack,string id,Dictionary<string,object> target,bool showRecipient) {
+            string peer=Detail(target,"id"), name=ComposerTargetName(target);
+            string state=Detail(target,"state");
+            string label=ComposerReceiptText(target);
+            var status=JournalId(JournalLabel((showRecipient ? name+" · " : "")+label,Muted),"TargetStatus");
+            status.FontSize=12; status.Margin=new Thickness(0,4,0,0); stack.Children.Add(status);
+            bool active=state=="pending" && Detail(target,"file_phase")!="cancelled" && Detail(target,"file_phase")!="canceled";
+            if(active && (Detail(target,"file_total").Length>0 || Detail(target,"file_phase").Length>0))
+                AddThreadBar(stack,target,status.Text);
+            if(!id.StartsWith("sent-",StringComparison.Ordinal) || peer.Length==0) return;
+            if(active && ComposerFlag(target,"can_cancel"))
+                AddThreadAction(stack,"Скасувати","composer-cancel",id.Substring(5),peer,name,"CancelTransfer"+peer);
+            if(ComposerFlag(target,"can_retry"))
+                AddThreadAction(stack,"Повторити","composer-retry",id.Substring(5),peer,name,"Retry"+peer);
+        }
 
-            foreach(var row in threadProgress) {
-                var transfer=new IncomingTransfer(row);
-                string peer=Detail(row,"conversation_id");
-                if(!String.Equals(peer.Length==0 ? transfer.Peer : peer,threadPeer,StringComparison.OrdinalIgnoreCase) ||
-                    threadMessages.Any(m=>!m.Outgoing && m.Entry.Id==transfer.Id)) continue;
-                var caption=JournalLabel(transfer.Sender+" · "+transfer.Description,Muted);
-                threadTransfers.Children.Add(caption);
-                var bar=ThreadBar(row); bar.Foreground=Accent;
-                AutomationProperties.SetName(bar,caption.Text); threadTransfers.Children.Add(bar);
-            }
+        void AddThreadAction(StackPanel stack,string caption,string action,string uuid,string peer,string name,string automationId) {
+            Button button=null;
+            button=JournalId(ActionButton(caption,async delegate {
+                button.IsEnabled=false;
+                try {
+                    await ComposerWork(delegate {return Call(action,uuid,peer);});
+                    threadRevision=null; RefreshConversation();
+                } catch(Exception ex) {threadError.Text=ex.GetBaseException().Message;}
+                finally {button.IsEnabled=true;}
+            }),automationId);
+            AutomationProperties.SetName(button,caption+" · "+name);
+            button.HorizontalAlignment=HorizontalAlignment.Left; stack.Children.Add(button);
         }
 
         void ScheduleThreadReads() {

@@ -38,6 +38,7 @@ namespace OfficeChat {
 
         sealed class JournalItem {
             public string Name, Key;
+            public long? Size;
             public bool Directory, Legacy;
             public bool Actionable { get { return Legacy || !String.IsNullOrEmpty(Key); } }
         }
@@ -58,14 +59,19 @@ namespace OfficeChat {
                 States = JournalStrings(row,"status");
                 Unread = Yes(row,"unread"); HasFile = Yes(row,"has_file");
                 Items = DetailRows(row,"items").Select(item=>new JournalItem {
-                    Name=Detail(item,"name"), Key=Detail(item,"key"), Directory=Detail(item,"kind")=="directory"
+                    Name=Detail(item,"name"), Key=Detail(item,"key"), Size=ReadSize(item,"size"), Directory=Detail(item,"kind")=="directory"
                 }).Where(item=>item.Name.Length>0).ToArray();
-                if(Items.Length==0 && HasFile && File.Length>0)
-                    Items=new[] {new JournalItem {Name=File,Legacy=true}};
+                if(Items.Length==0 && File.Length>0 && (HasFile || Yes(row,"outgoing")))
+                    Items=new[] {new JournalItem {Name=File,Legacy=HasFile && !Yes(row,"outgoing"),Size=ReadSize(row,"attachment_size")}};
                 CanReply = Yes(row,"can_reply"); MissingText = Yes(row,"missingText");
                 Stamp = Detail(row,"received");
                 if (DateTimeOffset.TryParse(Stamp,CultureInfo.InvariantCulture,DateTimeStyles.AssumeLocal,out Time))
                     Stamp = Time.LocalDateTime.ToString("dd.MM.yyyy HH:mm");
+            }
+            static long? ReadSize(Dictionary<string,object> row,string key) {
+                long bytes;
+                return long.TryParse(Detail(row,key),NumberStyles.None,CultureInfo.InvariantCulture,out bytes)
+                    ? (long?)bytes : null;
             }
             static bool Yes(Dictionary<string,object> row,string key) {
                 return String.Equals(Detail(row,key),"true",StringComparison.OrdinalIgnoreCase);
@@ -182,18 +188,31 @@ namespace OfficeChat {
             return new DataObject(DataFormats.FileDrop,new string[] {JournalFilePath(id,item)});
         }
 
-        // Keep the extension visible even when the filename stem is ellipsized.
         FrameworkElement JournalItemName(JournalItem item) {
-            var name=new DockPanel {LastChildFill=true};
-            string extension=item.Directory ? "" : Path.GetExtension(item.Name);
-            if(extension.Length>0) {
-                var suffix=new TextBlock {Text=extension};
-                DockPanel.SetDock(suffix,Dock.Right); name.Children.Add(suffix);
+            var panel=new DockPanel {Margin=new Thickness(4,3,4,3)};
+            // Offer a line break before each suffix without changing the name used by file actions.
+            string displayName=item.Directory ? item.Name : item.Name.Replace(".","\u200B.");
+            var name=JournalId(new TextBlock {Text=displayName,TextWrapping=TextWrapping.Wrap,
+                FontWeight=FontWeights.Medium},"AttachmentName");
+            AutomationProperties.SetName(name,item.Name);
+            var glyph=JournalId(new System.Windows.Shapes.Path {
+                Data=Geometry.Parse(item.Directory ? "M1,4 H7 L9,6 H17 V15 H1 Z" :
+                    "M3,1 H10 L15,6 V17 H3 Z M10,1 V6 H15"),
+                Width=17,Height=17,Stretch=Stretch.Uniform,StrokeThickness=1.3,
+                VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(0,2,7,0),IsHitTestVisible=false
+            },item.Directory ? "FolderGlyph" : "FileGlyph");
+            glyph.SetBinding(System.Windows.Shapes.Shape.StrokeProperty,new System.Windows.Data.Binding("Foreground"){Source=name});
+            DockPanel.SetDock(glyph,Dock.Left);
+            panel.Children.Add(glyph);
+            var labels=new StackPanel {VerticalAlignment=VerticalAlignment.Center};
+            labels.Children.Add(name);
+            if(item.Size.HasValue) {
+                var size=JournalId(new TextBlock {Text=FormatByteSize(item.Size.Value,"0.##"),FontSize=12},"AttachmentSize");
+                if(!SystemParameters.HighContrast) size.Foreground=Muted;
+                labels.Children.Add(size);
             }
-            name.Children.Add(new TextBlock {Text=(item.Directory ? "Папка · " : "")+
-                item.Name.Substring(0,item.Name.Length-extension.Length), TextTrimming=TextTrimming.CharacterEllipsis});
-            name.HorizontalAlignment=HorizontalAlignment.Left;
-            return name;
+            panel.Children.Add(labels);
+            return panel;
         }
 
         FrameworkElement JournalFile(string id,JournalItem item) {
@@ -208,8 +227,11 @@ namespace OfficeChat {
                 Process.Start(new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
                     "explorer.exe"),"/select,\""+path()+"\"") {UseShellExecute=false});
             });
-            JournalActionFace(reveal); reveal.Padding=new Thickness(6,2,6,2); reveal.ToolTip="Показати в папці";
-            reveal.Content="Показати в папці";
+            JournalActionFace(reveal);
+            reveal.Width=reveal.Height=32;
+            reveal.ToolTip="Показати в папці";
+            reveal.Content=JournalGlyph(reveal,"M 1,6 V3 H7 L9,5 H16 V7 M 1,7 H18 L15,16 H1 Z");
+            JournalId(reveal,"RevealAttachment");
             DockPanel.SetDock(copy,Dock.Right); row.Children.Add(copy);
             DockPanel.SetDock(reveal,Dock.Right); row.Children.Add(reveal);
             bool dragged = false;
@@ -221,6 +243,8 @@ namespace OfficeChat {
             open.HorizontalContentAlignment = HorizontalAlignment.Stretch;
             open.Padding=new Thickness(8,0,2,0);
             open.Content=caption;
+            JournalId(open,"OpenAttachment");
+            if(item.Size.HasValue) AutomationProperties.SetHelpText(open,FormatByteSize(item.Size.Value,"0.##"));
             Action availability = delegate {
                 try {
                     path();
@@ -273,8 +297,9 @@ namespace OfficeChat {
 
         FrameworkElement JournalFiles(JournalEntry msg,bool toast) {
             if(msg.Items.Length==1) return JournalFile(msg.Id,msg.Items[0]);
-            var list=new JournalItemsList {ItemsSource=msg.Items,MaxHeight=toast ? 112 : 210,
+            var list=new JournalItemsList {ItemsSource=msg.Items,MaxHeight=toast ? Math.Min(240,SystemParameters.WorkArea.Height/3) : 210,
                 Background=Surface,Foreground=Ink,BorderThickness=new Thickness(0),MakeRow=item=>JournalFile(msg.Id,item)};
+            VirtualizingPanel.SetScrollUnit(list,ScrollUnit.Pixel);
             ScrollViewer.SetHorizontalScrollBarVisibility(list,ScrollBarVisibility.Disabled);
             AutomationProperties.SetName(list,"Вкладення");
             return list;

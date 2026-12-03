@@ -50,7 +50,6 @@ $script.Runspace=$backend
             $global:sentDraft=$Arguments[0]
             return '{"ok":true,"data":{"id":"11111111-1111-4111-8111-111111111111"}}'
         }
-        if ($Action -eq 'composer-cancel') {$global:cancelArgs=$Arguments -join '/'}
         '{"ok":true,"data":{}}'
     }
 }).Invoke()
@@ -72,7 +71,8 @@ try {
     $board=@{id='board';name='Табло';enabled=$true}
     Invoke-Composer ApplyComposerRoster @((BridgeData @{ready=$true;seats=@($peer,$board)}))
     $peer2=@{id='00ABCDEF';name=$peer.name;status='Очікує мережу';fingerprint=('CD'*32);enabled=$true}
-    $roster=BridgeData @{ready=$true;seats=@($peer,$peer2,$board)}
+    $self=@{id='00000ABC';name='Влад';fingerprint=('FA'*32);status='Ви';enabled=$false}
+    $roster=BridgeData @{ready=$true;self_id=$self.id;seats=@($peer,$peer2,$board,$self);map_seats=@($self,$board)}
     Invoke-Composer ApplyComposerRoster @($roster)
     $seat=(Field composerSeats) | Where-Object Id -eq $peer.id
     Check ($seat.Title.Text -ceq $peer.name -and $seat.Color.Background -and $seat.Unread.Text -eq '3') 'Dynamic peer, color or unread missing'
@@ -80,9 +80,41 @@ try {
     Check ($seat.Initial.Text -ceq 'Т' -and $seat.Presence.Background -eq (Field Accent) -and
         $offline.Presence.Background -eq [Windows.Media.Brushes]::Transparent) 'Agent initial and online/offline indicators are indistinguishable'
     Check ($app.ConversationId -ceq '') 'Unexpected default conversation'
-    $known=BridgeData @{conversations=@(@{id='00FF0001';name='Архів';color='#325D85';unread=2;enabled=$true;fingerprint=('AA'*32)})}
+    $known=BridgeData @{conversations=@(
+        @{id='00FF0001';name='Архів';color='#325D85';unread=2;enabled=$true;fingerprint=('AA'*32);last_message=1770000000001},
+        @{id=$peer2.id;last_message=1770000000003},
+        @{id='all';last_message=1770000000002},@{id='board';last_message=1770000000004})}
     $enumerator=$type.GetMethod('DetailRows',[Reflection.BindingFlags]'Static,NonPublic').Invoke($null,@($known,'conversations'))
     Invoke-Composer ApplyComposerHistory @(,$enumerator)
+    $ordered=@((Field composerRoster).Children | ForEach-Object {[Windows.Automation.AutomationProperties]::GetAutomationId($_)})
+    Check (($ordered -join '/') -ceq "Seatboard/Seat$($peer2.id)/SeatAll/Seat00FF0001/Seat$($peer.id)") 'Rail ignored last_message for group, live peer or history-only peer'
+    $window=Field composerWindow
+    $shell=$window.Content
+    $width=$window.Width
+    $height=$window.Height
+    Invoke-Composer SetOfficeView @($true)
+    $own=(Field mapDesks) | Where-Object Name -ceq 'Влад'
+    Check ($own.Detail.Text -ceq 'Ваш стіл' -and $own.Button.BorderThickness.Left -ge 2 -and !$own.Button.IsEnabled) 'Local desk lost its marker or is selectable'
+    Check ($shell -eq $window.Content -and (Field composerRoster).Parent -and (Field officeMap).Visibility -eq 'Visible') 'Broadcast replaced the shell'
+    $seat.Button.IsChecked=$true
+    Check ($app.ConversationId -ceq $peer.id -and (Field officeMap).Visibility -eq 'Collapsed' -and
+        $window.Width -eq $width -and $window.Height -eq $height -and $window.Content -eq $shell) 'Selecting a rail peer failed to return to the thread at identical bounds'
+    Check ((Field headerInitial).Text -ceq 'Т' -and (Field headerStatus).Text -ceq 'У мережі') 'Header lost peer avatar or status'
+    Check ((Field composerClear).Content -ceq 'Очистити') 'Draft clear action has no visible label'
+    (Field composerBoard).IsChecked=$true
+    $pins=Invoke-Composer ComposerSnapshot
+    Invoke-Composer SetOfficeView @($true)
+    Check ((Invoke-Composer ComposerSnapshot) -ceq $pins) 'Opening broadcast erased recipient-only draft'
+    $mapped=$peer.Clone(); $mapped.name='Нестор'
+    Invoke-Composer ApplyComposerRoster @((BridgeData @{ready=$true;self_id=$self.id;seats=@($peer,$peer2,$board,$self);map_seats=@($mapped,$board,$self)}))
+    Invoke-Composer SelectMappedGroup @($true)
+    $mappedPins=Invoke-Composer ComposerSnapshot
+    (Field composerAll).IsChecked=$true
+    Check ((Invoke-Composer ComposerSnapshot) -ceq $mappedPins -and !(Field composerSelection).ContainsKey($peer2.id)) 'Opening group widened mapped recipients or dropped the supplemental board'
+    $boardChat=(Field composerSeats) | Where-Object Id -eq 'board'
+    Check ($boardChat.Button.Visibility -eq 'Visible') 'Published board receipt has no conversation row'
+    $boardChat.Button.IsChecked=$true
+    Check ($app.ConversationId -ceq 'board' -and (Field composerSelection).ContainsKey('board') -and !(Field composerAttach).IsEnabled) 'Board history row did not open a board-bound text thread'
     $archived=(Field composerSeats) | Where-Object Id -eq '00FF0001'
     Check ($archived.Button.IsEnabled -and !$archived.Eligible) 'History-only peer missing or trusted by history metadata'
     $archived.Button.IsChecked=$true
@@ -168,20 +200,17 @@ try {
     Invoke-Composer SetComposerDelivery @($id)
     $target=@{id='00000002';name='Влад';state='pending';file_phase='sending';file_bytes=2000;file_total=9000;bytes_per_second=1000;can_cancel=$true}
     Invoke-Composer ApplyComposerReceipts @((BridgeData @{id=$id;targets=@($target)}))
-    $row=(Field composerRows)[$target.id]
+    $formatter=$type.GetMethod('ComposerReceiptText',[Reflection.BindingFlags]'Static,NonPublic')
+    $label=$formatter.Invoke($null,@((BridgeData $target)))
     $expected=$type.GetMethod('FormatTransferProgress').Invoke($null,@([long]2000,[long]9000,[double]1000))
-    Check ($row.Label.Text.Contains("надсилання · $expected") -and $row.Cancel.IsVisible) 'Receipt omitted progress or cancel'
-    $window.Hide()
-    $row.Cancel.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Primitives.ButtonBase]::ClickEvent))
-    Pump {$row.Cancel.IsEnabled}
-    Check ($backend.SessionStateProxy.GetVariable('cancelArgs') -ceq "$id/$($target.id)") 'Wrong cancellation target'
-    $target.state='cancelled'
-    $target.can_cancel=$false
-    Invoke-Composer ApplyComposerReceipts @((BridgeData @{id=$id;targets=@($target)}))
-    Check ($row.Label.Text.Contains('скасовано') -and $row.Cancel.Visibility -eq 'Collapsed') 'Cancellation state missing'
+    Check ($label -ceq "✓ надсилання · $expected") 'Active transfer omitted progress or queued indicator'
+    $target.state='uncertain'
+    Check ($formatter.Invoke($null,@((BridgeData $target))) -ceq 'доставку не підтверджено') 'Stale transfer phase masked uncertain delivery'
     $target.state='delivered'
+    Check ($formatter.Invoke($null,@((BridgeData $target))) -ceq '✓✓ доставлено') 'Delivered message repeated completed byte counts'
+    $type.GetField('composerOrigin',$flags).SetValue($app,$id)
     Invoke-Composer ApplyComposerReceipts @((BridgeData @{id=$id;targets=@($target)}))
-    Check ((Field composerReceipts).Visibility -eq 'Collapsed' -and $row.Row.Visibility -eq 'Collapsed') 'Completed receipt duplicated the bubble'
+    Check (!(Field composerSelection).ContainsKey($target.id)) 'Recovered draft retained a delivered target'
     'WPF composer attachment tests passed.'
 } finally {
     if ($window) {$type.GetField('composerExit',$flags).SetValue($app,$true);$window.Close()}

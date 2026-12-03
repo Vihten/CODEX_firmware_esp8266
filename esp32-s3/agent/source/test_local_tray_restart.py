@@ -85,6 +85,13 @@ try {
             supervisor.wait()
             (root / "end").touch()
             wait(lambda: all(p.with_suffix(".done").exists() for p in root.glob("*.ready")))
+            # The fixture writes .done just before PowerShell releases its redirected logs.
+            for ready in root.glob("*.ready"):
+                worker_pid = int(ready.stem)
+                subprocess.run([str(PS), "-NoProfile", "-Command",
+                                f"Get-Process -Id {worker_pid} -ErrorAction SilentlyContinue | "
+                                "Wait-Process -Timeout 10 -ErrorAction Stop; exit 0"],
+                               **opts, check=True, timeout=15)
         print("PASS: hidden replacement, settings, single instance, repeated and stale tray clicks")
 
 

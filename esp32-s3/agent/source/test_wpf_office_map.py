@@ -11,10 +11,10 @@ import subprocess
 import tempfile
 import threading
 
-from test_peer_chat_processes import Board, HERE, Request, put, read, until
+from test_peer_chat_processes import Board, HERE, Request, put, queue, read, until
 
 
-def verify(package, screenshot):
+def verify(package, screenshot, narrow_screenshot=None):
     ps = ["powershell.exe", "-NoProfile", "-STA", "-ExecutionPolicy", "RemoteSigned"]
     env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
     options = dict(env=env, creationflags=subprocess.CREATE_NO_WINDOW)
@@ -85,16 +85,21 @@ def verify(package, screenshot):
             ("MapSubset", "Повідомлення для двох колег і табло.", {ids[1], ids[2], "board"}),
             ("MapGroup", "Повідомлення для групи.", set(ids[1:])),
             ("MapAll", "Повідомлення для всіх і табло.", {*ids[1:], "board"}),
+            ("MapBoard", "Повідомлення лише для табло.", {"board"}),
         ]
-        for action, text, expected in cases:
+        def act(action, text):
             args = ["-UiPid", ui, "-Action", action, "-PeerId", ids[1], "-SecondPeer", ids[2],
                     "-ExcludedPeer", ids[3], "-Text", text]
             if screenshot and action == "MapSubset":
                 args.extend(["-Screenshot", str(screenshot)])
+            if narrow_screenshot and action == "MapSubset":
+                args.extend(["-NarrowScreenshot", str(narrow_screenshot)])
             result = subprocess.run(ps + ["-File", str(HERE / "test_wpf_legacy_actions.ps1"), *args],
                                     capture_output=True, timeout=90, **options)
             if result.returncode:
                 raise AssertionError((result.stdout + result.stderr).decode("utf-8", "replace"))
+        for action, text, expected in cases:
+            act(action, text)
             def delivered():
                 matches = [row for file in (roots[0] / "deliveries").glob("*.json")
                            if (row := read(file)).get("text") == text]
@@ -109,7 +114,7 @@ def verify(package, screenshot):
                         assert t["pin"] == pins[t["id"]], t
                 return journal["id"] if all(t["state"] == "delivered" for t in targets) else False
             mid = until(action + " authenticated receipts", delivered, workers, seconds=45)
-            assert (mid.split("-")[2] == "8a11") == (action != "MapSubset"), (action, mid)
+            assert (mid.split("-")[2] == "8a11") == (action in ("MapGroup", "MapAll")), (action, mid)
             for ident, root in zip(ids[1:], roots[1:]):
                 message = read(root / "inbox" / (mid + ".json"))
                 if ident in expected:
@@ -117,12 +122,19 @@ def verify(package, screenshot):
                 else:
                     assert not message, message
             assert board.accepted.count((mid, text)) == int("board" in expected), board.accepted
+            if action == "MapBoard":
+                act("BoardReceipt", text)
             print(f"PASS {action}: {len(expected)} exact targets, receipts and mailbox contents")
+        recent_text="Оновлення від Саші."
+        queue(roots[3], [ids[0]], recent_text)
+        act("RecentThread", recent_text)
+        print("PASS incoming direct message moved its conversation to the top and opened from the broadcast rail")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
     parser.add_argument("--screenshot", type=Path)
+    parser.add_argument("--narrow-screenshot", type=Path)
     args = parser.parse_args()
-    verify(args.package.resolve(), args.screenshot)
+    verify(args.package.resolve(), args.screenshot, args.narrow_screenshot)

@@ -41,16 +41,35 @@ try {
     $record = Read-ChatObject "$MailboxRoot\deliveries\$sent.json"
     $record.targets[0].state='delivered'
     Write-ChatObject "$MailboxRoot\deliveries\$sent.json" $record
+    Check (($record.queued_ms -is [long]) -and ([DateTimeOffset]::FromUnixTimeMilliseconds($record.queued_ms).ToUnixTimeSeconds() -eq $record.queued)) 'New delivery lost millisecond queue time'
+    $record.queued=1700000000
+    $record.queued_ms=1700000000789L
+    Write-ChatObject "$MailboxRoot/deliveries/$sent.json" $record
     $incoming = @{id=$sent;sender_id=$peer.id;sender_name=$peer.name;text='broadcast'}
     Write-ChatObject "$MailboxRoot\inbox\$sent.json" $incoming
+    [IO.File]::SetLastWriteTimeUtc("$MailboxRoot/inbox/$sent.json",[DateTimeOffset]::FromUnixTimeMilliseconds(1699999999123L).UtcDateTime)
     Check ((Action InboxNext).message.conversation_id -ceq 'all') 'Toast misrouted broadcast'
     $null = Action InboxShown $sent
     $direct=[guid]::NewGuid().ToString()
     $incoming.id=$direct
-    Write-ChatObject "$MailboxRoot\inbox\$direct.json" $incoming
+    $incoming.attachments=@(@{name='empty.txt';directory=$false;size=0},@{name='folder';directory=$true;size=5000000000L},@{name='older.txt'})
+    Write-ChatObject "$MailboxRoot/inbox/$direct.json" $incoming
+    [IO.File]::SetLastWriteTimeUtc("$MailboxRoot/inbox/$direct.json",[DateTimeOffset]::FromUnixTimeMilliseconds(1700000000456L).UtcDateTime)
+    $toastItems=(Action InboxNext).message.items
+    Check (($toastItems[0].size -is [int] -or $toastItems[0].size -is [long]) -and $toastItems[0].size -eq 0 -and $toastItems[1].size -eq 5000000000L -and
+        $null -eq $toastItems[2].size) 'Received metadata lost zero, large or unknown byte counts'
     $snap = Action ConversationSnapshot
     $out = $snap.messages | Where-Object outgoing
     Check ($out.conversation_id -ceq 'all' -and $out.items.Count -eq 2 -and $out.targets[0].state -ceq 'delivered') 'Sent file history incomplete'
+    Check (($snap.conversations.id -join ',') -ceq "all,$($peer.id),$($other.id),board" -and
+        $snap.conversations[0].last_message -is [long] -and $snap.conversations[0].last_message -eq 1700000000789L -and
+        $snap.conversations[1].last_message -eq 1700000000456L -and $snap.conversations[2].last_message -eq 0) 'Mixed incoming and outgoing recency ordering incorrect'
+    Check (($snap.messages | Where-Object id -ceq $direct).items[1].size -eq 5000000000L) 'Snapshot lost received size'
+    Check ($out.items[0].size -eq 8 -and $null -eq $out.items[1].size) 'Outgoing file size or unprepared folder size incorrect'
+    $sources=$record.local_sources
+    Write-ChatSourceManifest $MailboxRoot @{id=$sent;sources=$sources} $record.digest
+    $manifest=Read-ChatObject "$MailboxRoot\attempts\$sent.manifest" 2MB
+    Check (($manifest.root_sizes -join ',') -ceq '8,0') 'Manifest lost known empty folder size'
     $snapshotJson = $snap | ConvertTo-Json -Depth 12 -Compress
     Check (!$snapshotJson.Contains($fixture.Replace('\','\\')) -and $snapshotJson -notmatch '"(?:local_sources|path)"\s*:') 'Snapshot leaked local source paths'
     Check ((Action ItemPath @("sent-$sent",'0')).path -ceq $file) 'Durable outgoing file action failed'
@@ -70,11 +89,30 @@ try {
     Write-ChatObject "$MailboxRoot\incoming-progress.json" @{transfers=@(@{id=$sent;sender_id=$peer.id})}
     Check ((Action IncomingProgress).transfers[0].conversation_id -ceq 'all') 'Incoming transfer lost its group'
     Check ((Get-WpfConversationId $directSent @('board',$peer.id)) -ceq $peer.id) 'Supplemental board changed direct thread'
-    $path="$MailboxRoot\deliveries\$sent.json"
+    $oldDelivery=Read-ChatObject "$MailboxRoot/deliveries/$directSent.json"
+    $oldDelivery.PSObject.Properties.Remove('queued_ms')
+    $oldDelivery.queued=1700000002
+    Write-ChatObject "$MailboxRoot/deliveries/$directSent.json" $oldDelivery
+    $legacyReceipt=[guid]::NewGuid().ToString()
+    $descriptor=@{name='old.bin';size=42;sha256=('a'*64)}
+    Write-ChatObject "$MailboxRoot/inbox/$legacyReceipt.json" @{id=$legacyReceipt;sender_id=$other.id;sender_name='Another';text='';attachment=$descriptor}
+    [IO.File]::SetLastWriteTimeUtc("$MailboxRoot/inbox/$legacyReceipt.json",[DateTimeOffset]::FromUnixTimeSeconds(1700000002).UtcDateTime)
+    $ordered=Action ConversationSnapshot
+    Check (($ordered.conversations.id -join ',') -ceq "$($other.id),$($peer.id),all,board" -and
+        $ordered.conversations[1].last_message -eq 1700000002000L) 'Legacy second-precision timestamp or ID tie ordering incorrect'
+    Check (((Action ConversationSnapshot).conversations.id -join ',') -ceq ($ordered.conversations.id -join ',')) 'Equal-time order changed between refreshes'
+    Check (($ordered.messages | Where-Object id -ceq $legacyReceipt).attachment_size -eq 42) 'Legacy received attachment lost its size'
+    $null=Action InboxShown $direct
+    Check ((Action InboxNext).message.attachment_size -eq 42) 'Toast lost legacy attachment size'
+    $null=Action InboxShown $legacyReceipt
+    $path="$MailboxRoot/deliveries/$sent.json"
     $record.PSObject.Properties.Remove('local_sources')
+    foreach ($item in $record.items) { $item.PSObject.Properties.Remove('size') }
+    foreach ($item in $record.items) { $item.PSObject.Properties.Remove('size') }
     Write-ChatObject $path $record
     $oldRow=(Action ConversationSnapshot).messages | Where-Object id -ceq "sent-$sent"
     Check (!$oldRow.items[0].key -and !(Invoke-WpfChatAction ItemPath @("sent-$sent",'0') | ConvertFrom-Json).ok) 'Legacy outgoing item gained a path'
+    Check ($null -eq $oldRow.items[0].size) 'Multi-item transfer total was attributed to one file'
     $privateFile=Get-Item -LiteralPath "$MailboxRoot\roster.json"
     $sources=@(@{Path=$privateFile.FullName;Name='test.txt';Kind='file';size=$privateFile.Length;mtime=$privateFile.LastWriteTimeUtc.Ticks})
     $record | Add-Member NoteProperty local_sources $sources
@@ -83,8 +121,9 @@ try {
     Write-ChatObject $path $record
     Check (!(Invoke-WpfChatAction ItemPath @("sent-$sent",'0') | ConvertFrom-Json).ok) 'Mailbox path accepted as an outgoing action'
     $legacy=[guid]::NewGuid().ToString()
-    Write-ChatObject "$MailboxRoot\failed\$legacy.json" @{id=$legacy;text='old';recipient_ids=@($peer.id)}
+    Write-ChatObject "$MailboxRoot\failed\$legacy.json" @{id=$legacy;text='old';recipient_ids=@($peer.id);attachment=$descriptor}
     Check (((Action ConversationSnapshot).messages | Where-Object id -ceq "sent-$legacy").can_recover) 'Missing legacy recovery action'
+    Check (((Action Journal).messages | Where-Object id -ceq "sent-$legacy").attachment_size -eq 42) 'Legacy outgoing envelope lost descriptor size'
     Check ((Action composer-recover-id $legacy).recovered_id -ceq $legacy) 'Recovered the wrong failed message'
     $null = Action composer-clear
     $board = @{id='board';fingerprint='';online=$true}
@@ -143,6 +182,11 @@ try {
         Check (!(Invoke-WpfChatAction composer-send @((ConvertTo-Json $bad -Depth 5 -Compress)) | ConvertFrom-Json).ok) 'Unsafe map send accepted'
     }
     Check (@(Get-ChildItem "$MailboxRoot/outbox/*.json").Count -eq $before) 'Rejected selection reached outbox'
+    $incoming.attachment=@{name='zero.txt';size=0;sha256=('a'*64)}
+    $legacyFileId=[guid]::NewGuid().ToString()
+    Write-ChatObject "$MailboxRoot\failed\$legacyFileId.json" @{id=$legacyFileId;text='old';recipient_ids=@($peer.id);attachment=$incoming.attachment}
+    $legacyRow=(Action ConversationSnapshot).messages | Where-Object id -ceq "sent-$legacyFileId"
+    Check ($null -ne $legacyRow.attachment_size -and $legacyRow.attachment_size -eq 0) 'Outgoing legacy empty file size lost'
     'PASS dynamic pinned roster, persistent direct/group history, unread, toast routing, local file actions and legacy recovery'
 } finally {
     if ([IO.Directory]::Exists($fixture) -and [IO.Path]::GetDirectoryName($fixture) -ieq [IO.Path]::GetTempPath().TrimEnd('\') -and

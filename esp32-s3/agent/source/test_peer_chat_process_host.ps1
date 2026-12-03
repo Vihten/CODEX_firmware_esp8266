@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][string]$Client,
     [Parameter(Mandatory)][string]$Name,
-    [Parameter(Mandatory)][ValidateSet('127.0.0.2','127.0.0.3')][string]$BindAddress,
+    [Parameter(Mandatory)][ValidateSet('127.0.0.2','127.0.0.3','127.0.0.4','127.0.0.5')][string]$BindAddress,
     [Parameter(Mandatory)][ValidateSet('127.0.0.2','127.0.0.3')][string]$DiscoveryAddress,
     [Parameter(Mandatory)][int]$DiscoveryPort,
     [Parameter(Mandatory)][string]$HeadlessDirectory,

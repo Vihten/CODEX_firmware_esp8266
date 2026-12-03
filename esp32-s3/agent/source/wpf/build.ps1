@@ -21,7 +21,7 @@ try {
     $refs += @('WindowsBase','PresentationCore','PresentationFramework') | ForEach-Object { "/reference:$fx/WPF/$_" + '.dll' }
     $psDll = Join-Path $env:SystemRoot 'Microsoft.NET/assembly/GAC_MSIL/System.Management.Automation/v4.0_3.0.0.0__31bf3856ad364e35/System.Management.Automation.dll'
     $refs += "/reference:$psDll"
-    $files = @('Program.cs','Common.cs','Composer.cs','Journal.cs','Conversation.cs') | ForEach-Object { (Get-Item -LiteralPath (Join-Path $PSScriptRoot $_)).FullName }
+    $files = @('Program.cs','Common.cs','Composer.cs','Journal.cs','Conversation.cs','OfficeMap.cs') | ForEach-Object { (Get-Item -LiteralPath (Join-Path $PSScriptRoot $_)).FullName }
     $bridge = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'Bridge.ps1'))
     $errors = $null
     [void][Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'Bridge.ps1'),[ref]$null,[ref]$errors)

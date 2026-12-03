@@ -1,8 +1,8 @@
 #requires -Version 5.1
 param([Parameter(Mandatory)][int]$UiPid,[Parameter(Mandatory)][string]$PeerId,
-    [ValidateSet('Send','Broadcast','Reply','Review')][string]$Action='Send',[Parameter(Mandatory)][string]$Text,[string]$FilePath,
+    [ValidateSet('Send','Broadcast','Reply','Review','MapSubset','MapGroup','MapAll')][string]$Action='Send',[Parameter(Mandatory)][string]$Text,[string]$FilePath,
     [string]$OutgoingText,[string]$Screenshot,[string]$NotificationText,[switch]$CaptureTransfer,
-    [string]$NarrowScreenshot,[string]$NarrowText)
+    [string]$NarrowScreenshot,[string]$NarrowText,[string]$SecondPeer,[string]$ExcludedPeer)
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
@@ -28,8 +28,9 @@ function Find-Widget([string]$automationId,$scope=$null) {
         $match=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,$automationId)
         foreach($window in $windows) {
             try {
-                $control=$window.FindFirst('Descendants',$match)
-                if($control -and $control.Current.IsEnabled -and !$control.Current.IsOffscreen){return $control}
+                foreach($control in $window.FindAll('Descendants',$match)){
+                    if($control.Current.IsEnabled -and !$control.Current.IsOffscreen){return $control}
+                }
             } catch [Windows.Automation.ElementNotAvailableException] { }
         }
         Start-Sleep -Milliseconds 150
@@ -73,6 +74,65 @@ function Save-FixtureWindow($window,[string]$path) {
         $bitmap.Save($path,[Drawing.Imaging.ImageFormat]::Png)
     } finally {$bitmap.Dispose()}
 }
+function Assert-MapSelection([string[]]$expected) {
+    foreach($id in @($PeerId,$SecondPeer,$ExcludedPeer,'board')){
+        $control=Find-Widget ("MapSeat"+$id)
+        $selected=$control.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -eq 'On'
+        if($selected -ne ($expected -contains $id)){throw "Unexpected map selection for $id"}
+    }
+}
+if($Action -in 'MapSubset','MapGroup','MapAll'){
+    $window=Get-ControlWindow (Find-Widget 'OpenChats')
+    if($Action -eq 'MapSubset'){
+        Assert-MapSelection @()
+        foreach($hidden in 'ConversationScroll','MessageText'){
+            $match=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,$hidden)
+            foreach($item in $window.FindAll('Descendants',$match)){
+                if(!$item.Current.IsOffscreen){throw "$hidden visible on compact initial map"}
+            }
+        }
+        $null=Find-Widget 'WriteMessage'
+        if($Screenshot){Save-FixtureWindow $window $Screenshot}
+        Press 'WriteMessage'
+        $null=Find-Widget 'MessageText'
+        Press ("MapSeat"+$PeerId)
+        Press ("MapSeat"+$SecondPeer)
+        Press 'MapSeatboard'
+        $expected=@($PeerId,$SecondPeer,'board')
+    } elseif($Action -eq 'MapGroup'){
+        Press 'MapAllPeers'
+        $expected=@($PeerId,$SecondPeer,$ExcludedPeer)
+    } else {
+        Press 'MapAllWithBoard'
+        $expected=@($PeerId,$SecondPeer,$ExcludedPeer,'board')
+    }
+    Assert-MapSelection $expected
+    (Find-Widget 'MessageText').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($Text)
+    if($Action -eq 'MapSubset'){
+        Press 'OpenChats'
+        Press ("Seat"+$ExcludedPeer)
+        $null=Find-Widget 'ConversationScroll'
+        $other=Find-Widget ("Seat"+$ExcludedPeer)
+        if($other.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne 'On'){
+            throw 'Excluded peer chat did not open'
+        }
+        $sendId=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'SendMessage')
+        foreach($button in (Get-ControlWindow $other).FindAll('Descendants',$sendId)){
+            if($button.Current.IsEnabled -and !$button.Current.IsOffscreen){throw 'Map draft can be sent from excluded peer chat'}
+        }
+        Press 'BackToMap'
+        Assert-MapSelection $expected
+        if((Find-Widget 'MessageText').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -cne $Text){
+            throw 'Map draft changed after visiting another chat'
+        }
+        if($Screenshot){
+            $selected=Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Screenshot))) (([IO.Path]::GetFileNameWithoutExtension($Screenshot))+'-selected.png')
+            Save-FixtureWindow (Get-ControlWindow (Find-Widget 'SendMessage')) $selected
+        }
+    }
+    Press 'SendMessage'
+    return
+}
 if($Action -eq 'Review'){
     $window=Get-ControlWindow (Find-Widget 'MessageText')
     $scroll=Find-Widget 'ConversationScroll' $window
@@ -115,10 +175,15 @@ do {
     Start-Sleep -Milliseconds 100
 } while($true)
 if($Action -in 'Send','Broadcast'){
-    Press 'ToastSender'
+    if($Action -eq 'Send'){
+        Press 'OpenChats'
+        Press "Seat$PeerId"
+    } else {
+        Press 'ToastSender'
+    }
     $seat=Find-Widget "Seat$PeerId"
     $selection=$seat.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
-    if($selection.Current.ToggleState -ne 'On'){throw 'Notification opened a different conversation'}
+    if($selection.Current.ToggleState -ne 'On'){throw 'Unexpected active conversation'}
     if($Action -eq 'Broadcast'){
         Press 'SeatAll'
         $group=Find-Widget 'SeatAll'

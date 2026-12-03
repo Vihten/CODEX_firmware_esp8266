@@ -88,7 +88,7 @@ def verify(current, previous, modern=False, screenshot=None, progress_screenshot
             # The parent holds its normal stop event until the disposable fixture closes.
             script = """$stop=[Threading.ManualResetEvent]::new($false)
 $ErrorActionPreference='Stop'
-& $env:LF_TEST_UI -MailboxRoot $env:LF_TEST_ROOT -ChatStopEvent $stop"""
+& $env:LF_TEST_UI -MailboxRoot $env:LF_TEST_ROOT -ChatStopEvent $stop -ShowComposer"""
             wrapper = subprocess.Popen(ps+["-Command",script], **options)
             def ui_pid():
                 result=subprocess.check_output(ps+["-Command",

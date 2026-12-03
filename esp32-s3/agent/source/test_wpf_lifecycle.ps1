@@ -78,8 +78,8 @@ function Find-Control($processId,$property,$value) {
         catch [Windows.Automation.ElementNotAvailableException] {}
     }
 }
-function Wait-Editor($child) {
-    Await-Value 'visible WPF composer editor' { Find-Control $child.Id ([Windows.Automation.AutomationElement]::AutomationIdProperty) 'MessageText' }
+function Wait-OfficeMap($child) {
+    Await-Value 'visible desk map and Chats navigation' { Find-Control $child.Id ([Windows.Automation.AutomationElement]::AutomationIdProperty) 'OpenChats' }
 }
 try {
     foreach($dir in $install,$publisher){[void][IO.Directory]::CreateDirectory($dir)}
@@ -114,7 +114,7 @@ try {Start-ChatTrayRole $env:OFFICECHAT_FIXTURE_INSTALL $env:OFFICECHAT_FIXTURE_
     $open=[Threading.EventWaitHandle]::OpenExisting((Get-ChatOpenEventName $mailbox))
     try {
         [void]$open.Set()
-        $editor=Wait-Editor $first
+        $editor=Wait-OfficeMap $first
         if([OfficeChatFixtureMenu]::Visible($driver.Id) -ne 0){throw 'PowerShell host displayed a window'}
         $dupInfo=[Diagnostics.ProcessStartInfo]::new($first.Path,('--install "'+$install+'" --root "'+$mailbox+'" --show-composer'))
         $dupInfo.UseShellExecute=$false
@@ -143,12 +143,12 @@ try {Start-ChatTrayRole $env:OFFICECHAT_FIXTURE_INSTALL $env:OFFICECHAT_FIXTURE_
         }
         [void]$open.Set()
         $second=Await-Value 'reopened standalone process' {Get-FixtureChild | Where-Object Id -ne $first.Id}
-        $null=Wait-Editor $second
+        $null=Wait-OfficeMap $second
         [void]$stop.Set()
         if(!$driver.WaitForExit(7000) -or $driver.ExitCode -ne 0 -or !$second.WaitForExit(1000)){throw 'Worker stop left the UI running'}
         if(Test-Path (Join-Path $mailbox 'office-chat-error.log')){throw ([IO.File]::ReadAllText((Join-Path $mailbox 'office-chat-error.log')))}
     } finally {$open.Dispose()}
-    'PASS signed ten-file clean install, PS 5.1 hidden host, visible WPF editor, duplicate activation, tray Exit, reopen and worker stop'
+    'PASS signed ten-file clean install, PS 5.1 hidden host, visible office desk map, duplicate activation, tray Exit, reopen and worker stop'
 } finally {
     if($stop){[void]$stop.Set();$stop.Dispose()}
     if($driver){if(!$driver.WaitForExit(6000)){$driver.Kill();$driver.WaitForExit()};$driver.Dispose()}

@@ -65,7 +65,22 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
         $row | Add-Member NoteProperty color (Get-WpfConversationColor $row.id)
         $row | Add-Member NoteProperty unread ([int]$counts[[string]$row.id])
     }
-    @{ready=[bool]($ready -or $boardReady);seats=$result;self_id=$roster.self_id}
+    # Alias counts must include every raw row, even malformed or duplicate IDs.
+    $mapSeats = @(foreach ($desk in $seats) {
+        $names = @($desk.Name) + $desk.Aliases
+        $matches = @($rows | Where-Object { $_.id -and $_.id -cne 'board' -and $names -contains ([string]$_.name).Trim() })
+        $row = $null
+        $status = 'Поза мережею'
+        if ($matches.Count -gt 1) { $status = "Неоднозначне ім’я" }
+        elseif ($matches.Count -eq 1) {
+            $row = $result | Where-Object id -ceq $matches[0].id
+            $status = if ($row) { $row.status } else { 'Не перевірено' }
+        } elseif (@($roster.candidates | Where-Object { $names -contains $_.name }).Count) { $status = 'Не перевірено' }
+        [pscustomobject]@{name=$desk.Name;id=[string]$row.id;fingerprint=[string]$row.fingerprint
+            enabled=[bool]$row.enabled;status=$status;color=$row.color;unread=[int]$row.unread}
+    })
+    $mapSeats += $result | Where-Object id -ceq 'board'
+    @{ready=[bool]($ready -or $boardReady);seats=$result;map_seats=$mapSeats;self_id=$roster.self_id}
 }
 
 function Test-WpfBoundPeer($peer) {
@@ -109,7 +124,14 @@ function ConvertTo-WpfDraft($value) {
         if ($r.id -isnot [string] -or $r.id -cnotmatch '\A([0-9A-F]{8}|board)\z' -or $seenIds[$r.id] -or
             ($r.id -cne 'board' -and !(Test-PeerFingerprint $r.fingerprint))) { throw 'Некоректний отримувач.' }
         $seenIds[$r.id] = $true
-        @{id=$r.id;fingerprint=[string]$r.fingerprint}
+        $recipient = @{id=$r.id;fingerprint=[string]$r.fingerprint}
+        if ($null -ne $r.seat) {
+            if ($r.id -ceq 'board' -or $r.seat -isnot [string] -or $seats.Name -cnotcontains $r.seat) {
+                throw 'Некоректне робоче місце.'
+            }
+            $recipient.seat = $r.seat
+        }
+        $recipient
     })
     if ($value.conversation_id) {
         if ($value.conversation_id -isnot [string] -or $value.conversation_id -cnotmatch '\A(?:all|board|[0-9A-F]{8})\z') {
@@ -369,7 +391,8 @@ function Send-WpfEnvelope($draft,$stage,$replyTo) {
         $map = Get-WpfSeatRoster
         $client = $map.self_id
         foreach ($r in $draft.recipients) {
-            $match = @($map.seats | Where-Object { $_.enabled -and $_.id -ceq $r.id -and $_.fingerprint -ceq $r.fingerprint })
+            $eligible = if ($r.seat) { $map.map_seats | Where-Object name -ceq $r.seat } else { $map.seats }
+            $match = @($eligible | Where-Object { $_.enabled -and $_.id -ceq $r.id -and $_.fingerprint -ceq $r.fingerprint })
             if ($match.Count -ne 1) { throw 'Перевірте вибір отримувачів.' }
             $bindings[$r.id] = $match[0]
         }

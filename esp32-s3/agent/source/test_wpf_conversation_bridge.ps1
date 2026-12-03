@@ -86,6 +86,63 @@ try {
     Write-ChatObject "$MailboxRoot\failed\$legacy.json" @{id=$legacy;text='old';recipient_ids=@($peer.id)}
     Check (((Action ConversationSnapshot).messages | Where-Object id -ceq "sent-$legacy").can_recover) 'Missing legacy recovery action'
     Check ((Action composer-recover-id $legacy).recovered_id -ceq $legacy) 'Recovered the wrong failed message'
+    $null = Action composer-clear
+    $board = @{id='board';fingerprint='';online=$true}
+    $extra = @{id='12345678';name='Sasha';fingerprint=('D'*64);online=$true;trusted=$true}
+    Write-ChatObject "$MailboxRoot/trusted/$($extra.id).json" $extra
+    $roster.agents=@($peer,$other,$extra,$board)
+    Write-ChatObject "$MailboxRoot/roster.json" $roster
+    $deskRoster = (Action composer-roster).map_seats
+    Check ($deskRoster.Count -eq 8 -and !($deskRoster | Where-Object name -ceq 'Олексій').enabled) 'Ambiguous desk enabled'
+    $other.name='Nestor'
+    Write-ChatObject "$MailboxRoot/trusted/$($other.id).json" $other
+    Write-ChatObject "$MailboxRoot/roster.json" $roster
+    $desks = (Action composer-roster).map_seats
+    foreach ($entry in @(@('Олексій',$peer),@('Нестор',$other))) {
+        $desk = $desks | Where-Object name -ceq $entry[0]
+        Check ($desk.enabled -and $desk.id -ceq $entry[1].id -and $desk.fingerprint -ceq $entry[1].fingerprint) 'Incorrect desk alias binding'
+    }
+    function Get-WpfControllerEndpoint { @{Device='AABBCC'} }
+    $alex = @{seat='Олексій';id=$peer.id;fingerprint=$peer.fingerprint}
+    $nestor = @{seat='Нестор';id=$other.id;fingerprint=$other.fingerprint}
+    foreach ($case in @(
+        @{conversation_id='';recipients=@($alex,$nestor)}
+        @{conversation_id='board';recipients=@($board)}
+        @{conversation_id='';recipients=@($alex,$board)}
+        @{conversation_id='all';recipients=@($alex,$nestor,$extra)}
+    )) {
+        $case.text='map selection'
+        $json=ConvertTo-Json $case -Depth 5 -Compress
+        $null=Action composer-save $json
+        $loaded=Action composer-load
+        Check (($loaded.recipients.id -join ',') -ceq ($case.recipients.id -join ',') -and
+            $loaded.recipients[0].seat -ceq $case.recipients[0].seat) 'Draft lost selected bindings'
+        $id=(Action composer-send $json).id
+        $msg=Read-ChatObject "$MailboxRoot/outbox/$id.json"
+        $delivery=Read-ChatObject "$MailboxRoot/deliveries/$id.json"
+        Check (($msg.recipient_ids -join ',') -ceq ($case.recipients.id -join ',') -and
+            ($delivery.targets.id -join ',') -ceq ($case.recipients.id -join ',')) 'Map send changed the recipient set'
+        Check (($id.Substring(14,4) -ceq '8a11') -eq ($case.conversation_id -ceq 'all')) 'Wrong map broadcast discriminator'
+        foreach ($target in $delivery.targets) {
+            if ($target.id -ceq 'board') { Check ($target.device -ceq 'AABBCC') 'Board missing pinned device' }
+            else { Check ($target.pin -ceq ($case.recipients | Where-Object id -ceq $target.id).fingerprint) 'Missing delivery pin' }
+        }
+    }
+    $legacyDraft=@{version=1;text='old map';recipients=@($peer,$other)}
+    Write-ChatObject "$MailboxRoot/composer-draft.json" $legacyDraft
+    $loaded=Action composer-load
+    Check (!$loaded.conversation_id -and ($loaded.recipients.id -join ',') -ceq ($legacyDraft.recipients.id -join ',')) 'Lost historical map draft'
+    $before=@(Get-ChildItem "$MailboxRoot/outbox/*.json").Count
+    $extra.name='Alex'
+    Write-ChatObject "$MailboxRoot/roster.json" $roster
+    foreach ($bad in @(
+        @{text='ambiguous after selection';recipients=@($alex)}
+        @{text='stale pin';recipients=@(@{id=$other.id;fingerprint=$peer.fingerprint})}
+        @{text='wrong direct draft';conversation_id=$peer.id;recipients=@($nestor)}
+    )) {
+        Check (!(Invoke-WpfChatAction composer-send @((ConvertTo-Json $bad -Depth 5 -Compress)) | ConvertFrom-Json).ok) 'Unsafe map send accepted'
+    }
+    Check (@(Get-ChildItem "$MailboxRoot/outbox/*.json").Count -eq $before) 'Rejected selection reached outbox'
     'PASS dynamic pinned roster, persistent direct/group history, unread, toast routing, local file actions and legacy recovery'
 } finally {
     if ([IO.Directory]::Exists($fixture) -and [IO.Path]::GetDirectoryName($fixture) -ieq [IO.Path]::GetTempPath().TrimEnd('\') -and

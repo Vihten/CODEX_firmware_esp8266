@@ -1426,6 +1426,7 @@ function Update-DeliveryView {
                     'local-source-io' { 'не вдалося прочитати файл із черги' }
                     'invalid-attachment' { 'некоректне вкладення' }
                     'invalid-receipt' { 'некоректна відповідь отримувача' }
+                    'peer-update-required' { 'оновіть агент на ПК отримувача й повторіть передачу' }
                     'peer-offline' { 'ПК отримувача поза мережею' }
                     'peer-untrusted' { "перевірте прив’язку ПК" }
                     'tls-rejected' { "не вдалося перевірити з’єднання" }
@@ -1725,7 +1726,6 @@ function Select-DraftAttachment([string]$path) {
         $file = [IO.FileInfo]::new($path)
         if (-not (Test-ComposerSourcePath $file.FullName)) { throw 'Оберіть інший файл.' }
         if (-not $file.Exists) { throw 'Файл недоступний. Оберіть інший.' }
-        if ($file.Length -gt 100MB) { throw 'Оберіть файл розміром до 100 МіБ.' }
         if ($file.Name.Length -gt 120) { throw 'Скоротіть назву файлу до 120 символів.' }
         if (-not (Test-ChatAttachmentName $file.Name)) { throw 'Перейменуйте файл і спробуйте ще раз.' }
         if ($board.Checked) { throw 'Для файлу оберіть отримувачів без табло.' }

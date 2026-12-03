@@ -47,11 +47,24 @@ try {
     $draftFileRow.Controls[1].PerformClick()
     Assert (-not $draftFileRow.Visible -and $board.Enabled) 'Remove did not restore recipients'
     [IO.File]::WriteAllText($path,'v2')
-    Select-DraftAttachment $path
     $resize = [IO.File]::OpenWrite($path)
     try { $resize.SetLength(100MB + 1) } finally { $resize.Dispose() }
+    Select-DraftAttachment $path
+    Assert ($pendingAttachment.Path -ceq $path -and $send.Enabled) 'Large file selection failed'
     Submit-Draft
-    Assert ($pendingAttachment -and $status.Text -ceq 'Оберіть файл розміром до 100 МіБ.') "Wrong size-limit reason ($($status.Text))"
+    $largeQueue = @(Get-ChildItem -LiteralPath (Join-Path $root outbox) -Filter '*.json')
+    Assert (!$pendingAttachment -and $largeQueue.Count -eq 1) 'Large file submission failed'
+    $large = Read-ChatJson $largeQueue[0].FullName
+    Assert ($large.attachment.size -eq 100MB + 1) 'Large file queue size changed'
+    $journal = Join-Path $root "deliveries/$($large.id).json"
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($journal))
+    Write-ChatObject $journal @{id=$large.id;targets=@(@{id=$peer.id;state='failed';file_error='peer-update-required'})}
+    Update-DeliveryView
+    Assert ($deliveryResults.Controls[$peer.id].Text.Contains('оновіть агент на ПК отримувача')) 'Missing peer update guidance'
+    [IO.File]::Delete($largeQueue[0].FullName)
+    [IO.File]::Delete((Get-ChatAttachmentPath $root $large.id $large.attachment))
+    $buttons['Дімасік'].Checked = $true
+    Select-DraftAttachment $path
     [IO.File]::WriteAllText($path,'v2')
     $locked = [IO.File]::Open($path,'Open','Write','None')
     try {

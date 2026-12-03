@@ -24,8 +24,25 @@ checks available disk space and verifies SHA-256 before publishing the received
 item(s) below Windows Downloads/Офісний чат. A receipt lists its local paths in
 `attachments` and exposes its first root as `attachment`.
 
-A FILE1-only peer can receive a single file of at most 100 MiB using its
-original protocol. That protocol requires a digest before transmission.
+FILE1 sends one file and its precomputed SHA-256 over the mutually authenticated
+connection. Updated peers stream a nonnegative 64-bit byte count in 64 KiB
+chunks. Both FILE1 and FILE2 accept files without a configured size cap. Before
+FILE1_READY the receiver checks free space in the destination and reserves the
+remaining bytes alongside active FILE2 receives. Insufficient space returns
+`remote-space`. A stalled FILE1 connection closes after 30 seconds without
+progress. A partial upload is removed and a retry streams it from the beginning.
+
+Older FILE1 receivers accept up to and including 100 MiB. For a larger valid
+single-file offer, their authenticated pre-READY `FILE1_ERROR` with reason
+`remote-rejected` maps to the sender status `peer-update-required`. The sender
+also recognizes the earliest receivers when an authenticated peer with no known
+capabilities closes both INFO2 and INFO1 probes without replying. Only for
+those peers does an empty reply to a large offer indicate an update is required.
+An unexpected EOF from a modern receiver remains retryable as `connection-lost`.
+The sender writes payload bytes only after READY. An updated receiver recovering a renamed
+file larger than 100 MiB may send `FILE1_VERIFYING` with the same peer IDs and
+UUID while checking the saved digest before its final receipt. Folders and
+multiple items still require FILE2 and report `legacy-unsupported` on fallback.
 
 Peer IDs are eight uppercase hexadecimal characters. Message IDs are lowercase
 hyphenated UUIDs. A worker rejects self-delivery and duplicate recipients.

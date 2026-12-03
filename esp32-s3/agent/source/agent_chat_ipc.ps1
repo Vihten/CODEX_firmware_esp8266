@@ -798,7 +798,7 @@ function Test-ChatAttachmentName($Name) {
 function Test-ChatAttachmentDescriptor($Attachment) {
     $null -ne $Attachment -and (Test-ChatAttachmentName $Attachment.name) -and
         ($Attachment.size -is [int] -or $Attachment.size -is [long]) -and
-        $Attachment.size -ge 0 -and $Attachment.size -le 100MB -and
+        $Attachment.size -ge 0 -and
         $Attachment.sha256 -is [string] -and $Attachment.sha256 -cmatch '\A[0-9a-f]{64}\z'
 }
 
@@ -928,7 +928,6 @@ function New-ChatAttachmentDraft([string]$Root,[string[]]$RecipientIds,[string]$
     }
     try {
         $size = $source.Length
-        if ($size -gt 100MB) { throw 'Оберіть файл розміром до 100 МіБ.' }
         $copy = [IO.File]::Open($staged,'CreateNew','ReadWrite','None')
         try {
             try {
@@ -1063,6 +1062,7 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now) 
                             if ($ex -is [System.Security.Authentication.AuthenticationException]) { $why = 'tls-rejected' }
                             if ($ex -is [Net.Sockets.SocketException]) { $why = 'connect-failed' }
                         }
+                        if ($why -ceq 'peer-update-required') { $Target.state = 'failed' }
                         $Target | Add-Member -NotePropertyName file_error -NotePropertyValue $why -Force
                         Write-ChatObject $Journal $Record
                     } elseif (-not $board) {

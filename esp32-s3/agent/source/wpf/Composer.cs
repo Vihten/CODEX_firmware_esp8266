@@ -1016,6 +1016,7 @@ namespace OfficeChat {
             string error=Detail(row,"file_error");
             if (state!="delivered" && error.Length>0) {
                 switch (error) {
+                    case "peer-update-required": error="оновіть агент на ПК отримувача й повторіть передачу"; break;
                     case "peer-offline": error="ПК поза мережею"; break;
                     case "peer-untrusted": error="перевірте прив’язку ПК"; break;
                     case "remote-save-io": error="на ПК не вдалося зберегти файл"; break;

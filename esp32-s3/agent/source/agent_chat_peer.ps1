@@ -533,9 +533,16 @@ public sealed class PeerWireV1 : IDisposable {
         }
         return data;
     }
+    sealed class EmptyFrame : EndOfStreamException { }
     static string[] ReadFrame(Stream stream) {
-        byte[] header = Exact(stream,2);
-        int n = header[0]*256 + header[1];
+        int first=stream.ReadByte();
+        if (first<0) throw new EmptyFrame();
+        return ReadFrameBody(stream,first);
+    }
+    static string[] ReadFrameBody(Stream stream,int first) {
+        int second=stream.ReadByte();
+        if (second<0) throw new EndOfStreamException();
+        int n=first*256+second;
         Require(n > 0 && n <= MaxFrame, "Invalid peer frame length");
         return Utf8.GetString(Exact(stream,n)).Split('|');
     }
@@ -750,8 +757,7 @@ public sealed class PeerWireV1 : IDisposable {
             return null;
         }
     }
-    const long MaxFileBytes = 100L * 1024 * 1024;
-    const int FileDeadlineMs = 180000;
+    const long LegacyFileLimit = 100L * 1024 * 1024;
     readonly HashSet<string> receivingFiles = new HashSet<string>();
     public sealed class FileOffer {
         public string name, sha256, path;
@@ -769,7 +775,7 @@ public sealed class PeerWireV1 : IDisposable {
         CheckUuid(uuid);
         if (caption!="") CheckMessage(uuid,caption);
         CheckLeaf(offer.name);
-        Require(offer.size>=0 && offer.size<=MaxFileBytes && offer.sha256!=null &&
+        Require(offer.size>=0 && offer.sha256!=null &&
             Regex.IsMatch(offer.sha256,@"\A[0-9a-f]{64}\z"),"Invalid attachment metadata");
     }
     static void CheckLeaf(string leaf) {
@@ -789,16 +795,21 @@ public sealed class PeerWireV1 : IDisposable {
     }
     static bool RemoteFileReason(string reason) {
         switch (reason) {
-            case "remote-save-io": case "remote-busy": case "remote-inbox-full":
+            case "remote-space": case "remote-save-io": case "remote-busy": case "remote-inbox-full":
             case "remote-integrity": case "remote-conflict": case "remote-rejected": return true;
             default: return false;
         }
     }
-    static string CopyFileBytes(Stream input,Stream output,long length,bool verify,Action<long> progress=null) {
+    static string SaveFailure(Exception ex) {
+        int code=ex.HResult & 0xffff;
+        return ex is IOException && (code==39 || code==112) ? "remote-space" : "remote-save-io";
+    }
+    static string CopyFileBytes(Stream input,Stream output,long length,bool verify,Action<long> progress=null,Timer idle=null) {
         var buffer = new byte[65536];
         long total=length;
         var clock=Stopwatch.StartNew();
-        bool receiving=input is SslStream, saveFailed=false;
+        bool receiving=input is SslStream;
+        string saveFailure=null;
         using (var hash = verify ? SHA256.Create() : null) {
             while (length>0) {
                 int read;
@@ -808,32 +819,45 @@ public sealed class PeerWireV1 : IDisposable {
                 }
                 if (read==0) throw new FileFailure(receiving ? "connection-lost" : verify ? "remote-save-io" : "local-source-io");
                 if (hash!=null) hash.TransformBlock(buffer,0,read,buffer,0);
-                if (!saveFailed) {
+                if (saveFailure==null) {
                     try { output.Write(buffer,0,read); }
-                    catch (IOException) {
+                    catch (IOException ex) {
                         if (!receiving) throw;
                         // Drain the bounded upload so the sender can read the rejection.
-                        saveFailed=true;
+                        saveFailure=SaveFailure(ex);
                     }
                 }
                 length-=read;
+                if (idle!=null) Idle(idle);
                 if (progress!=null && (length==0 || clock.ElapsedMilliseconds>=250 || total-length==read)) {
                     progress(total-length);
                     clock.Restart();
                 }
             }
-            if (saveFailed) throw new FileFailure("remote-save-io");
+            if (saveFailure!=null) throw new FileFailure(saveFailure);
             if (hash==null) return null;
             hash.TransformFinalBlock(buffer,0,0);
             return BitConverter.ToString(hash.Hash).Replace("-","").ToLowerInvariant();
         }
     }
-    bool FileReply(Stream tls,string peer,string uuid,bool allowReady) {
-        var ack = ReadFrame(tls);
+    bool FileReply(Stream tls,string peer,string uuid,bool allowReady,long size,Timer timer,bool preDiagnostics) {
+        string[] ack;
+        bool awaitingOffer=allowReady;
+        do {
+            int first=tls.ReadByte();
+            if (first<0 && awaitingOffer && size>LegacyFileLimit && preDiagnostics)
+                throw new FileFailure("peer-update-required");
+            if (first<0) throw new FileFailure("connection-lost");
+            awaitingOffer=false;
+            ack=ReadFrameBody(tls,first);
+            Idle(timer);
+        } while (allowReady && size>LegacyFileLimit && ack.Length==5 && ack[0]==Version &&
+                 ack[1]=="FILE1_VERIFYING" && ack[2]==peer && ack[3]==id && ack[4]==uuid);
         if (ack.Length<5 || ack[0]!=Version || ack[2]!=peer || ack[3]!=id || ack[4]!=uuid)
             throw new FileFailure("invalid-receipt");
         if (ack.Length==6 && ack[1]=="FILE1_ERROR" && RemoteFileReason(ack[5]))
-            throw new FileFailure(ack[5]);
+            throw new FileFailure(allowReady && size>LegacyFileLimit && ack[5]=="remote-rejected"
+                ? "peer-update-required" : ack[5]);
         if (ack.Length!=5 || (ack[1]!="FILE1_ACK" && (!allowReady || ack[1]!="FILE1_READY")))
             throw new FileFailure("invalid-receipt");
         return ack[1]=="FILE1_ACK";
@@ -852,7 +876,16 @@ public sealed class PeerWireV1 : IDisposable {
                 Require(source.Length==size && (File.GetAttributes(path)&FileAttributes.ReparsePoint)==0,"Invalid staged attachment");
                 phase="connection-lost";
                 if (progress!=null) progress("waiting",0);
-                string ack=ExchangeCore(recipient,uuid,caption,out target,"FILE1",null,null,DeadlineMs,source,offer,progress);
+                string selectedPin=null;
+                bool preDiagnostics=false;
+                if (size>LegacyFileLimit) {
+                    lock (gate) {
+                        Require(trust.ContainsKey(recipient),"Untrusted recipient");
+                        selectedPin=trust[recipient].Pin;
+                    }
+                    preDiagnostics=FileProtocol(recipient,uuid,selectedPin,null)==FileSupport.PreDiagnostics;
+                }
+                string ack=ExchangeCore(recipient,uuid,caption,out target,"FILE1",null,selectedPin,DeadlineMs,source,offer,progress,null,preDiagnostics);
                 Note(sendErrors,recipient,recipient,null,target,"ok",null,0);
                 return ack;
             }
@@ -928,7 +961,7 @@ public sealed class PeerWireV1 : IDisposable {
         }
         return false;
     }
-    bool RecoverFile(FileReceipt receipt,string downloads,ref string folder) {
+    bool RecoverFile(FileReceipt receipt,string downloads,ref string folder,Action<long> progress) {
         string journal=FileJournal(receipt.id);
         var pending = ReadFileRecord<PendingFile>(journal);
         FileInboxSpace();
@@ -950,7 +983,7 @@ public sealed class PeerWireV1 : IDisposable {
         // A user may replace or edit the destination before the peer retries.
         using (var saved=new FileStream(dest,FileMode.Open,FileAccess.Read,FileShare.Read)) {
             if (saved.Length!=receipt.attachment.size || (File.GetAttributes(dest)&FileAttributes.ReparsePoint)!=0 ||
-                CopyFileBytes(saved,Stream.Null,saved.Length,true)!=receipt.attachment.sha256)
+                CopyFileBytes(saved,Stream.Null,saved.Length,true,progress)!=receipt.attachment.sha256)
                 throw new FileFailure("remote-integrity");
             lock (gate) {
                 Require(AssertBinding(receipt.sender_id,receipt.sender_fingerprint)==receipt.sender_name,"Sender binding changed");
@@ -973,16 +1006,19 @@ public sealed class PeerWireV1 : IDisposable {
             Require(AssertBinding(receipt.sender_id,receipt.sender_fingerprint)==receipt.sender_name,"Sender name mismatch");
         }
         try {
-            CheckOffer(receipt.attachment,receipt.id,receipt.text);
+            try { CheckOffer(receipt.attachment,receipt.id,receipt.text); }
+            catch (InvalidDataException) { throw new FileFailure("remote-rejected"); }
             lock (gate) {
                 if (receivingFiles.Count>=2 || !receivingFiles.Add(receipt.id)) throw new FileFailure("remote-busy");
             }
             try { StoreFile(tls,receipt,deadline); }
-            finally { lock (gate) receivingFiles.Remove(receipt.id); }
+            finally {
+                lock (reserveGate) reservations.Remove(receipt);
+                lock (gate) receivingFiles.Remove(receipt.id);
+            }
         } catch (Exception ex) {
             var failure=ex as FileFailure;
-            string reason=failure!=null ? failure.Reason :
-                ex is InvalidDataException ? "remote-rejected" : "remote-save-io";
+            string reason=failure!=null ? failure.Reason : SaveFailure(ex);
             LastReceiveError=reason;
             if (RemoteFileReason(reason)) {
                 lock (gate) AssertBinding(receipt.sender_id,receipt.sender_fingerprint);
@@ -994,12 +1030,19 @@ public sealed class PeerWireV1 : IDisposable {
     }
     void StoreFile(SslStream tls,FileReceipt receipt,Timer deadline) {
         if (DeliveredFile(receipt)) return;
-        deadline.Change(FileDeadlineMs,Timeout.Infinite);
+        Idle(deadline);
         string downloads=DownloadsDirectory(downloadsOverride);
         string folder=OfficeFolder(downloads);
-        if (RecoverFile(receipt,downloads,ref folder)) return;
+        var heartbeat=Stopwatch.StartNew();
+        if (RecoverFile(receipt,downloads,ref folder,bytes=>{
+            Idle(deadline);
+            if (receipt.attachment.size>LegacyFileLimit && heartbeat.ElapsedMilliseconds>=IdleMs/3) {
+                Frame(tls,Version,"FILE1_VERIFYING",id,receipt.sender_id,receipt.id);
+                heartbeat.Restart();
+            }
+        })) return;
         EnsureFolder(folder);
-        tls.ReadTimeout=15000;
+        ReserveSpace(receipt,folder,receipt.attachment.size);
         string journal=FileJournal(receipt.id);
         string staging=Path.Combine(folder,".lf-"+Guid.NewGuid().ToString("N")+".partial");
         lock (gate) {
@@ -1012,7 +1055,9 @@ public sealed class PeerWireV1 : IDisposable {
                 opened=true;
                 try { Frame(tls,Version,"FILE1_READY",id,receipt.sender_id,receipt.id); }
                 catch (IOException) { throw new FileFailure("connection-lost"); }
-                if (CopyFileBytes(tls,f,receipt.attachment.size,true)!=receipt.attachment.sha256)
+                if (CopyFileBytes(tls,f,receipt.attachment.size,true,bytes=>{
+                    lock (reserveGate) reservations[receipt]=receipt.attachment.size-bytes;
+                },deadline)!=receipt.attachment.sha256)
                     throw new FileFailure("remote-integrity");
                 f.Flush(true);
             }
@@ -1125,7 +1170,7 @@ public sealed class PeerWireV1 : IDisposable {
         return ExchangeCore(recipient,uuid,body,out target,op,device,selectedPin,timeoutMs,null,null);
     }
     string ExchangeCore(string recipient,string uuid,string body,out IPAddress target,string op,string device,string selectedPin,
-                        int timeoutMs,FileStream source,FileOffer offer,Action<string,long> progress=null,BatchTransfer transfer=null) {
+                        int timeoutMs,FileStream source,FileOffer offer,Action<string,long> progress=null,BatchTransfer transfer=null,bool preDiagnostics=false) {
         target = null;
         if (op=="SEND") CheckMessage(uuid,body);
         Binding b;
@@ -1173,13 +1218,13 @@ public sealed class PeerWireV1 : IDisposable {
                             Require(pin==b.Pin,"Attachment recipient binding changed");
                             Frame(tls,Version,op,id,recipient,uuid,B64(name),B64(body),B64(offer.name),
                                   offer.size.ToString(CultureInfo.InvariantCulture),offer.sha256);
-                            deadline.Change(FileDeadlineMs,Timeout.Infinite);
-                            if (!FileReply(tls,recipient,uuid,true)) {
+                            Idle(deadline);
+                            if (!FileReply(tls,recipient,uuid,true,offer.size,deadline,preDiagnostics)) {
                                 lock (gate) AssertBinding(recipient,pin);
-                                CopyFileBytes(source,tls,offer.size,false,bytes=>{ if (progress!=null) progress("sending",bytes); });
+                                CopyFileBytes(source,tls,offer.size,false,bytes=>{ if (progress!=null) progress("sending",bytes); },deadline);
                                 tls.Flush();
                                 if (progress!=null) progress("saving",offer.size);
-                                FileReply(tls,recipient,uuid,false);
+                                FileReply(tls,recipient,uuid,false,offer.size,deadline,preDiagnostics);
                             }
                             if (progress!=null) progress("receipt",offer.size);
                             return uuid;
@@ -1302,6 +1347,34 @@ public sealed class PeerWireV1 : IDisposable {
         }
         return total;
     }
+    enum FileSupport { None, PreDiagnostics, File1, File2 }
+    FileSupport FileProtocol(string recipient,string uuid,string pin,BatchTransfer transfer) {
+        lock (gate) {
+            AssertBinding(recipient,pin);
+            var binding=trust[recipient];
+            if (binding.Files2.HasValue)
+                return binding.Files2.Value ? FileSupport.File2 : binding.Files==true ? FileSupport.File1 : FileSupport.None;
+        }
+        IPAddress target;
+        try {
+            ExchangeCore(recipient,uuid,null,out target,"INFO2",null,pin,DeadlineMs,null,null,null,transfer);
+            return FileSupport.File2;
+        } catch (IOException first) {
+            if (transfer!=null) transfer.Check();
+            try { ExchangeCore(recipient,uuid,null,out target,"INFO1",null,pin,DeadlineMs,null,null,null,transfer); }
+            catch (EmptyFrame) {
+                lock (gate) {
+                    AssertBinding(recipient,pin);
+                    if (first is EmptyFrame && !trust[recipient].Files.HasValue) return FileSupport.PreDiagnostics;
+                }
+                throw;
+            }
+        }
+        lock (gate) {
+            AssertBinding(recipient,pin);
+            return trust[recipient].Files==true ? FileSupport.File1 : FileSupport.None;
+        }
+    }
     public int File2SendLimit { get { return 12; } }
     public Task<string> StartFile2(string recipient,string uuid,string manifestJson,string caption) {
         CheckUuid(uuid);
@@ -1326,28 +1399,19 @@ public sealed class PeerWireV1 : IDisposable {
                 catch (InvalidDataException) { throw; }
                 catch (IOException) { throw new FileFailure("local-source-io"); }
                 catch (UnauthorizedAccessException) { throw new FileFailure("local-source-io"); }
-                bool? modern;
-                lock (gate) { AssertBinding(recipient,pin); modern=trust[recipient].Files2; }
-                if (!modern.HasValue) {
-                    try { ExchangeCore(recipient,uuid,null,out target,"INFO2",null,pin,DeadlineMs,null,null,null,x); modern=true; }
-                    catch (IOException) {
-                        x.Check();
-                        ExchangeCore(recipient,uuid,null,out target,"INFO1",null,pin,DeadlineMs,null,null,null,x);
-                        modern=false;
-                    }
-                }
+                var protocol=FileProtocol(recipient,uuid,pin,x);
                 x.Check();
-                if (modern==true) return ExchangeCore(recipient,uuid,caption,out target,"FILE2",null,pin,DeadlineMs,null,null,null,x);
-                lock (gate) { AssertBinding(recipient,pin); if (trust[recipient].Files!=true) throw new FileFailure("legacy-unsupported"); }
+                if (protocol==FileSupport.File2) return ExchangeCore(recipient,uuid,caption,out target,"FILE2",null,pin,DeadlineMs,null,null,null,x);
+                if (protocol==FileSupport.None) throw new FileFailure("legacy-unsupported");
                 var e=x.Entries[0];
-                if (x.Entries.Length!=1 || e.directory || e.name.Contains("/") || e.size>MaxFileBytes)
+                if (x.Entries.Length!=1 || e.directory || e.name.Contains("/"))
                     throw new FileFailure("legacy-unsupported");
                 using (var f=OpenSource(e)) {
                     x.Update("verifying",0);
                     string sha=CopyFileBytes(f,Stream.Null,e.size,true,bytes=>x.Check());
                     f.Position=0;
                     var offer=new FileOffer {name=e.name,size=e.size,sha256=sha};
-                    return ExchangeCore(recipient,uuid,caption,out target,"FILE1",null,pin,DeadlineMs,f,offer,x.Update,x);
+                    return ExchangeCore(recipient,uuid,caption,out target,"FILE1",null,pin,DeadlineMs,f,offer,x.Update,x,protocol==FileSupport.PreDiagnostics);
                 }
             } catch (Exception ex) {
                 string reason=x.Cancelled ? "cancelled" : ex is FileFailure ? ((FileFailure)ex).Reason :
@@ -1491,14 +1555,14 @@ public sealed class PeerWireV1 : IDisposable {
     static extern bool GetDiskFreeSpaceEx(string folder,out ulong available,out ulong total,out ulong free);
     readonly object stageGate=new object();
     readonly object reserveGate=new object();
-    readonly Dictionary<BatchTransfer,long> reservations=new Dictionary<BatchTransfer,long>();
-    void ReserveSpace(BatchTransfer x,string folder,long remaining) {
+    readonly Dictionary<object,long> reservations=new Dictionary<object,long>();
+    void ReserveSpace(object transfer,string folder,long remaining) {
         lock (reserveGate) {
             ulong available,capacity,free;
             if (!GetDiskFreeSpaceEx(folder,out available,out capacity,out free)) throw new IOException("Cannot check free space");
             foreach (long held in reservations.Values) available-=(ulong)Math.Min((decimal)available,(decimal)held);
             if ((ulong)remaining>available) throw new FileFailure("remote-space");
-            reservations.Add(x,remaining);
+            reservations.Add(transfer,remaining);
         }
     }
     static string EntryPath(string folder,string name) { return Path.Combine(folder,name.Replace('/','\\')); }

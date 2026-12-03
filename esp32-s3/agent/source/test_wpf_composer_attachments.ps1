@@ -206,6 +206,9 @@ try {
     Check ($label -ceq "✓ надсилання · $expected") 'Active transfer omitted progress or queued indicator'
     $target.state='uncertain'
     Check ($formatter.Invoke($null,@((BridgeData $target))) -ceq 'доставку не підтверджено') 'Stale transfer phase masked uncertain delivery'
+    $target.state='failed'
+    $target.file_error='peer-update-required'
+    Check ($formatter.Invoke($null,@((BridgeData $target))).Contains('оновіть агент на ПК отримувача')) 'Missing peer update guidance'
     $target.state='delivered'
     Check ($formatter.Invoke($null,@((BridgeData $target))) -ceq '✓✓ доставлено') 'Delivered message repeated completed byte counts'
     $type.GetField('composerOrigin',$flags).SetValue($app,$id)

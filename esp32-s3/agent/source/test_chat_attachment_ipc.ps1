@@ -26,6 +26,11 @@ function Send-ChatPeerAttachment($Runtime,$RecipientId,$Id,$Path,$FileName,$Size
         Check ($live.state -ceq 'pending' -and $live.file_phase -ceq $phase -and $live.file_bytes -eq $bytesSent -and
             $live.file_total -eq $Size) "Journal did not publish $phase before receipt"
     }
+    if ($requirePeerUpdate) {
+        $failure = [IO.IOException]::new('Incompatible peer')
+        $failure.Data['ChatFileReason'] = 'peer-update-required'
+        throw $failure
+    }
     if ($RecipientId -ceq $second -and $loseAck) { return 'wrong UUID' }
     & $Progress 'receipt' $Size
     return $Id
@@ -61,9 +66,14 @@ function Test-PackagedAttachmentDelivery {
         $context = @{Peer=$peers[0];Client=$ids[0];Bindings=@{};Online=@{}}
         $context.Bindings[$ids[1]] = @{fingerprint=$peers[1].Pin}
         $context.Online[$ids[1]] = $true
-        $payload = [byte[]]::new(160000)
-        [Random]::new(23).NextBytes($payload)
-        [IO.File]::WriteAllBytes($source,$payload)
+        $size = 100MB + 1
+        $payload = [IO.File]::Create($source)
+        try {
+            $payload.WriteByte(41)
+            $payload.Position = $size - 1
+            $payload.WriteByte(93)
+        } finally { $payload.Dispose() }
+        $expectedHash = (Get-FileHash -LiteralPath $source).Hash
         $id = New-ChatAttachmentDraft $peerRoots[0] @($ids[1]) 'from sender' $source
         [IO.File]::Delete($source)
         & {
@@ -73,16 +83,16 @@ function Test-PackagedAttachmentDelivery {
         }
         $record = Read-ChatObject (Join-Path $peerRoots[0] "deliveries/$id.json")
         Check ($record.targets[0].state -ceq 'delivered') "No transport receipt for staged attachment ($($record.targets[0].file_error), $($record.targets[0].file_phase))"
-        Check ($record.targets[0].file_phase -ceq 'receipt' -and $record.targets[0].file_bytes -eq $payload.Length -and
-            $record.targets[0].file_total -eq $payload.Length) 'Packaged progress hook lost receipt or bytes'
+        Check ($record.targets[0].file_phase -ceq 'receipt' -and $record.targets[0].file_bytes -eq $size -and
+            $record.targets[0].file_total -eq $size) 'Packaged progress hook lost receipt or bytes'
         $inbox = Join-Path $peerRoots[1] "inbox/$id.json"
         $seen = Join-Path $peerRoots[1] "seen/$id.json"
         [IO.File]::Move($inbox,$seen)
         $history = Read-ChatObject $seen
         $path = Join-Path (Join-Path $downloads 'Офісний чат') ([IO.Path]::GetFileName($source))
         Check ($history.id -ceq $id -and $history.sender_id -ceq $ids[0] -and $history.text -ceq 'from sender' -and
-            $history.attachment.path -ceq $path -and $history.attachment.size -eq $payload.Length -and
-            [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -ceq [Convert]::ToBase64String($payload)) 'Received file or history metadata differed'
+            $history.attachment.path -ceq $path -and $history.attachment.size -eq $size -and
+            (Get-FileHash -LiteralPath $path).Hash -ceq $expectedHash) 'Received file or history metadata differed'
     } finally {
         foreach ($peer in $peers) { Stop-ChatPeerRuntime $peer }
         foreach ($id in $ids) {
@@ -106,9 +116,21 @@ try {
     }
     $large = [IO.File]::Open((Join-Path $root 'large.bin'),'CreateNew','Write','None')
     try { $large.SetLength(100MB + 1) } finally { $large.Dispose() }
-    Reject { New-ChatAttachmentDraft $root @($first) '' (Join-Path $root 'large.bin') }
     Check (@([IO.Directory]::EnumerateFiles((Join-Path $root 'outgoing-attachments'))).Count -eq 0 -and
         @([IO.Directory]::EnumerateFiles((Join-Path $root 'outbox'))).Count -eq 0) 'Rejected draft left data behind'
+    $largeId = New-ChatAttachmentDraft $root @($first) '' (Join-Path $root 'large.bin')
+    $largeRecord = Join-Path $root "outbox/$largeId.json"
+    $descriptor = (Read-ChatObject $largeRecord).attachment
+    $staged = Get-ChatAttachmentPath $root $largeId $descriptor
+    Check ($staged -and $descriptor.size -eq 100MB + 1) 'Large staged attachment lost its extent'
+    $descriptor.size = [long]::MaxValue
+    Check (Test-ChatAttachmentDescriptor $descriptor) '64-bit attachment size rejected'
+    foreach ($invalid in -1,1.5,'100') {
+        $descriptor.size = $invalid
+        Check (!(Test-ChatAttachmentDescriptor $descriptor)) 'Invalid attachment size accepted'
+    }
+    [IO.File]::Delete($largeRecord)
+    [IO.File]::Delete($staged)
     # Deterministically represent an append after length capture, across two reads.
     $logBytes = [byte[]]::new(65539)
     $logBytes[65536] = 171
@@ -167,6 +189,17 @@ try {
     Check (-not (Read-ChatObject $journal).targets[1].file_error) 'Successful retry retained a stale file error'
     Check ($calls.Count -eq 1 -and $calls[$second].id -ceq $id -and -not [IO.File]::Exists($stage) -and
         -not [IO.File]::Exists($outbox)) 'Retry or successful queue cleanup failed'
+
+    [IO.File]::WriteAllBytes($source,$bytes)
+    $updateId = New-ChatAttachmentDraft $root @($first) '' $source
+    $requirePeerUpdate = $true
+    try { Send-ChatOutbox $root $ctx } finally { $requirePeerUpdate = $false }
+    $target = (Read-ChatObject (Join-Path $root "deliveries/$updateId.json")).targets[0]
+    Check ($target.state -ceq 'failed' -and $target.file_error -ceq 'peer-update-required' -and
+        [IO.File]::Exists((Join-Path $root "failed/$updateId.json"))) 'Incompatible peer did not produce a retryable failed draft'
+    Request-ChatRecipientRetry $root $updateId $first
+    Send-ChatOutbox $root $ctx
+    Check ((Read-ChatObject (Join-Path $root "deliveries/$updateId.json")).targets[0].state -ceq 'delivered') 'Retry after peer update failed'
 
     $id = [guid]::NewGuid().ToString()
     $outbox = Join-Path $root "outbox/$id.json"

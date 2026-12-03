@@ -1,4 +1,5 @@
 ﻿#requires -Version 5.1
+param([switch]$VerifyOver4GiB)
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'agent_chat_peer.ps1')
 function Check($ok,[string]$message) { if (!$ok) { throw $message } }
@@ -43,6 +44,23 @@ try {
     $b.Trust($aid,'Sender',$a.Pin)
     $clock=[Diagnostics.Stopwatch]::StartNew()
     while (!$a.Roster()[0].online) { Check ($clock.Elapsed.TotalSeconds -lt 15) 'Discovery timeout'; Start-Sleep -Milliseconds 50 }
+    if ($VerifyOver4GiB) {
+        $largePath=Join-Path $root 'src\large.bin'
+        $largeSize=4GB+17L
+        $stream=[IO.File]::Create($largePath)
+        try {
+            $stream.SetLength($largeSize)
+            $stream.Position=4GB
+            $stream.WriteByte(173)
+        } finally { $stream.Dispose() }
+        $largeId=[guid]::NewGuid().ToString()
+        $sent=Send-Batch $largeId @((Entry $largePath 'large.bin'))
+        Check ($sent.GetAwaiter().GetResult() -ceq $largeId) 'Over-4-GiB receipt missing'
+        $received=Join-Path $folder 'large.bin'
+        Check ((Get-Item -LiteralPath $received).Length -eq $largeSize) 'Over-4-GiB output truncated'
+        Check ((Get-FileHash -LiteralPath $received).Hash -ceq (Get-FileHash -LiteralPath $largePath).Hash) 'Over-4-GiB digest mismatch'
+        Write-Output "PASS FILE2 over 4 GiB: $largeSize bytes, SHA-256 matched"
+    }
     $source=Join-Path $root 'src\source.bin'
     $f=[IO.File]::Create($source)
     try { $f.SetLength(103MB+17); $f.Position=103MB; $f.WriteByte(237) } finally { $f.Dispose() }

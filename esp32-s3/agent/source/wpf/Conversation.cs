@@ -61,7 +61,7 @@ namespace OfficeChat {
             DockPanel.SetDock(threadError,Dock.Bottom); threadPane.Children.Add(threadError);
             threadHint=JournalLabel("",Muted); threadHint.Margin=new Thickness(12,10,12,10);
             DockPanel.SetDock(threadHint,Dock.Top); threadPane.Children.Add(threadHint);
-            threadFeed=new StackPanel {Margin=new Thickness(8,4,8,4)};
+            threadFeed=new StackPanel {Margin=new Thickness(12,6,12,6)};
             threadScroll=JournalId(new ScrollViewer {Content=threadFeed,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled},"ConversationScroll");
             threadPane.Children.Add(threadScroll);
@@ -245,7 +245,7 @@ namespace OfficeChat {
             bool group=message.Thread=="all";
             card.Sender.Text=group ? (message.Outgoing ? "Ви" : entry.Sender) : "";
             card.Sender.Visibility=group ? Visibility.Visible : Visibility.Collapsed;
-            card.BorderBrush=entry.Unread ? Accent : SystemParameters.HighContrast ? Ink : journalLine;
+            card.BorderBrush=entry.Unread ? Accent : SystemParameters.HighContrast ? Ink : System.Windows.Media.Brushes.Transparent;
             card.Stamp.Text=entry.Time==default(DateTimeOffset) ? "" : entry.Time.LocalDateTime.ToString("HH:mm",CultureInfo.InvariantCulture);
             card.Receipts.Children.Clear();
             if(message.Progress!=null) {
@@ -285,9 +285,10 @@ namespace OfficeChat {
             var card=JournalId(new ThreadCard {Child=stack,MaxWidth=580,
                 HorizontalAlignment=message.Outgoing ? HorizontalAlignment.Right : HorizontalAlignment.Left,
                 Margin=message.Outgoing ? new Thickness(22,3,0,3) : new Thickness(0,3,22,3),
-                CornerRadius=new CornerRadius(10),Padding=new Thickness(12,8,12,8),
-                Background=message.Outgoing ? Tone("#DFEFEB",SystemColors.WindowBrush) : Surface,
-                BorderThickness=new Thickness(1),BorderBrush=SystemParameters.HighContrast ? Ink : journalLine},entry.Id);
+                CornerRadius=message.Outgoing ? new CornerRadius(16,16,4,16) : new CornerRadius(16,16,16,4),
+                Padding=new Thickness(14,8,14,10),
+                Background=message.Outgoing ? journalOutgoing : Surface,
+                BorderThickness=new Thickness(1),BorderBrush=SystemParameters.HighContrast ? Ink : Outline},entry.Id);
             var header=new DockPanel();
             var stamp=card.Stamp=JournalId(JournalLabel("",Muted),"MessageTime"); stamp.FontSize=12; stamp.Margin=new Thickness(8,0,0,0);
             DockPanel.SetDock(stamp,Dock.Right); header.Children.Add(stamp);
@@ -318,7 +319,7 @@ namespace OfficeChat {
         }
 
         void AddThreadBar(StackPanel stack,Dictionary<string,object> row,string description) {
-            var bar=ThreadBar(row); bar.Foreground=Accent;
+            var bar=ThreadBar(row); bar.Foreground=Accent; bar.Background=Container;
             AutomationProperties.SetName(bar,description); stack.Children.Add(bar);
         }
 
@@ -348,6 +349,7 @@ namespace OfficeChat {
                 } catch(Exception ex) {threadError.Text=ex.GetBaseException().Message;}
                 finally {button.IsEnabled=true;}
             }),automationId);
+            JournalActionFace(button);
             AutomationProperties.SetName(button,caption+" · "+name);
             button.HorizontalAlignment=HorizontalAlignment.Left; stack.Children.Add(button);
         }

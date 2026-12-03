@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -158,43 +158,86 @@ namespace OfficeChat {
                 if(tray!=null) tray.ShowBalloonTip(4000,"Офісний чат",ex.Message,Forms.ToolTipIcon.Warning);
             }
         }
-        Forms.ToolStripMenuItem AddAction(Forms.ToolStripItemCollection items,string name,string label,Action action) {
-            var item=new Forms.ToolStripMenuItem(label) {Name=name,Padding=new Forms.Padding(10,8,16,8)};
+        static Forms.ToolStripMenuItem TrayItem(string name,string label,string geometry) {
+            // Reserve the native image slot so WinForms positions it for DPI and text direction.
+            var slot=new Bitmap(20,20);
+            var path=MaterialIcons.Outline(geometry).GetFlattenedPathGeometry();
+            var glyph=new GraphicsPath();
+            foreach(var figure in path.Figures) {
+                glyph.StartFigure();
+                var points=new List<PointF> {new PointF((float)figure.StartPoint.X,(float)figure.StartPoint.Y)};
+                foreach(var segment in figure.Segments) {
+                    var line=segment as System.Windows.Media.LineSegment;
+                    if(line!=null) points.Add(new PointF((float)line.Point.X,(float)line.Point.Y));
+                    else foreach(var point in ((System.Windows.Media.PolyLineSegment)segment).Points)
+                        points.Add(new PointF((float)point.X,(float)point.Y));
+                }
+                if(points.Count>1) glyph.AddLines(points.ToArray());
+                if(figure.IsClosed) glyph.CloseFigure();
+            }
+            var item=new Forms.ToolStripMenuItem(label) {
+                Name=name,Image=slot,Tag=glyph,Padding=new Forms.Padding(10,8,16,8)
+            };
+            item.Disposed+=delegate {glyph.Dispose();slot.Dispose();};
+            return item;
+        }
+        static void DrawTrayGlyph(object sender,Forms.ToolStripItemImageRenderEventArgs e) {
+            var path=e.Item.Tag as GraphicsPath;
+            if(path==null) return;
+            var bounds=e.ImageRectangle;
+            float scale=Math.Min(bounds.Width,bounds.Height)/24f;
+            if(scale<=0) return;
+            var color=!e.Item.Enabled ? System.Drawing.SystemColors.GrayText :
+                Forms.SystemInformation.HighContrast && e.Item.Selected ? System.Drawing.SystemColors.HighlightText : e.Item.ForeColor;
+            var state=e.Graphics.Save();
+            try {
+                e.Graphics.TranslateTransform(bounds.Left,bounds.Top);
+                e.Graphics.ScaleTransform(scale,scale);
+                e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+                using(var pen=new Pen(color,1.8f) {StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round})
+                    e.Graphics.DrawPath(pen,path);
+            } finally {e.Graphics.Restore(state);}
+        }
+        Forms.ToolStripMenuItem AddAction(Forms.ToolStripItemCollection items,string name,string label,string geometry,Action action) {
+            var item=TrayItem(name,label,geometry);
             item.Click+=delegate {Guard(action);};
             items.Add(item);
             return item;
         }
         void BuildTray() {
-            // The signed wrapper loads the original glyph renderer into this AppDomain.
+            // Reuse the wrapper's selection surface and native window corners.
             var renderer=(Forms.ToolStripRenderer)Execute(s=>s.AddScript(
-                "[OfficeChatTrayRenderer]::new($chatColors.Soft,$chatColors.Line,$chatColors.Accent)"));
+                "[OfficeChatMenuRenderer]::new($chatColors.Soft,$chatColors.Line)"));
             var applyCorners=(Action<IntPtr,bool>)Delegate.CreateDelegate(typeof(Action<IntPtr,bool>),
-                renderer.GetType().GetMethod("ApplyCorners"));
+                renderer.GetType().Assembly.GetType("OfficeChatTrayRenderer").GetMethod("ApplyCorners"));
+            var systemRenderer=new Forms.ToolStripSystemRenderer();
+            renderer.RenderItemImage+=DrawTrayGlyph;
+            systemRenderer.RenderItemImage+=DrawTrayGlyph;
             var canvas=(Color)Execute(s=>s.AddScript("$chatColors.Canvas"));
             var ink=(Color)Execute(s=>s.AddScript("$chatColors.Ink"));
             var menu=new Forms.ContextMenuStrip {
                 AccessibleName="Офісний чат",ShowImageMargin=true,Padding=new Forms.Padding(6,8,6,8),
                 Font=(Font)Execute(s=>s.AddScript("Get-ChatFont Body"))
             };
-            AddAction(menu.Items,"Compose","Відкрити чат",OpenComposer);
-            var more=new Forms.ToolStripMenuItem("Додатково") {Name="More",Padding=new Forms.Padding(10,8,16,8)};
+            AddAction(menu.Items,"Compose","Відкрити чат",MaterialIcons.Chat,OpenComposer);
+            var more=TrayItem("More","Додатково",MaterialIcons.More);
             menu.Items.Add(more);
             var extra=more.DropDown;
             extra.Padding=menu.Padding;
-            AddAction(extra.Items,"Connection","Мережа і діагностика",ShowPeers);
+            AddAction(extra.Items,"Connection","Мережа і діагностика",MaterialIcons.Network,ShowPeers);
             if(!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("LED_FORGE_TRAY_UPDATE")))
-                updateItem=AddAction(extra.Items,"UpdateCheck","Перевірити оновлення",delegate {CheckUpdate(true);});
+                updateItem=AddAction(extra.Items,"UpdateCheck","Перевірити оновлення",MaterialIcons.Update,delegate {CheckUpdate(true);});
             if(!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("LED_FORGE_TRAY_RESTART")))
-                restartItem=AddAction(extra.Items,"Restart","Перезапустити агента",delegate {
+                restartItem=AddAction(extra.Items,"Restart","Перезапустити агента",MaterialIcons.Restart,delegate {
                     if(Convert.ToBoolean(Call("restart")["requested"])) restartItem.Enabled=false;
                     else throw new InvalidOperationException("Не вдалося передати запит агенту.");
                 });
             extra.Items.Add(new Forms.ToolStripSeparator());
-            AddAction(extra.Items,"Exit","Вийти",ExitChat);
+            AddAction(extra.Items,"Exit","Вийти",MaterialIcons.Exit,ExitChat);
             Action<Forms.ToolStripDropDown> style=delegate(Forms.ToolStripDropDown popup) {
                 bool highContrast=Forms.SystemInformation.HighContrast;
                 if(highContrast) {
-                    popup.RenderMode=Forms.ToolStripRenderMode.System;
+                    popup.Renderer=systemRenderer;
                     popup.ResetBackColor();
                     popup.ResetForeColor();
                 } else {

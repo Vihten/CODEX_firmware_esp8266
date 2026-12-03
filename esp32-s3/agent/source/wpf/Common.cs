@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
@@ -22,6 +22,12 @@ namespace OfficeChat {
         readonly Brush Accent = Tone("#006B60", SystemColors.HighlightBrush);
         readonly Brush Surface = Tone("#FFFFFF", SystemColors.WindowBrush);
         readonly Brush Canvas = Tone("#F4FAF8", SystemColors.ControlBrush);
+
+        readonly Brush Outline = Tone("#72807D", SystemColors.WindowTextBrush);
+        readonly Brush OnAccent = Tone("#FFFFFF", SystemColors.HighlightTextBrush);
+        readonly Brush Container = Tone("#E8F2EF", SystemColors.ControlBrush);
+        static readonly FontFamily BodyFont = new FontFamily("Roboto, Segoe UI");
+        const double LabelSize = 14;
 
         static readonly string[] sizeUnits = { "Б","КБ","МБ","ГБ","ТБ","ПБ","ЕБ" };
         static readonly System.Globalization.CultureInfo transferCulture = System.Globalization.CultureInfo.GetCultureInfo("uk-UA");
@@ -60,8 +66,8 @@ namespace OfficeChat {
             var area = SystemParameters.WorkArea;
             var window = new Window {
                 Title=title, Width=Math.Min(w,area.Width), Height=Math.Min(h,area.Height),
-                Background=Canvas, Foreground=Ink, FontFamily=new FontFamily("Roboto, Segoe UI"),
-                FontSize=14, UseLayoutRounding=true, SnapsToDevicePixels=true,
+                Background=Canvas, Foreground=Ink, FontFamily=BodyFont,
+                FontSize=LabelSize, UseLayoutRounding=true, SnapsToDevicePixels=true,
                 WindowStartupLocation=WindowStartupLocation.CenterScreen
             };
             TextOptions.SetTextFormattingMode(window,TextFormattingMode.Display);
@@ -79,16 +85,19 @@ namespace OfficeChat {
             <ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
                  xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='{x:Type Button}'>
               <Grid>
-                <Border x:Name='Frame' CornerRadius='64' Background='{TemplateBinding Background}'
+                <Border x:Name='Frame' CornerRadius='20' Background='{TemplateBinding Background}'
                     BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}'/>
-                <Border x:Name='Layer' CornerRadius='64' Background='{TemplateBinding Foreground}' Opacity='0'/>
-                <ContentPresenter x:Name='Label' HorizontalAlignment='Center' VerticalAlignment='Center'
+                <Border x:Name='Layer' CornerRadius='20' Background='{TemplateBinding Foreground}' Opacity='0'/>
+                <Border x:Name='FocusRing' CornerRadius='20' Margin='2' BorderThickness='2'
+                    BorderBrush='{TemplateBinding Foreground}' Visibility='Collapsed' IsHitTestVisible='False'/>
+                <ContentPresenter x:Name='Label' HorizontalAlignment='{TemplateBinding HorizontalContentAlignment}'
+                    VerticalAlignment='{TemplateBinding VerticalContentAlignment}'
                     Margin='{TemplateBinding Padding}' RecognizesAccessKey='True'/>
               </Grid>
               <ControlTemplate.Triggers>
                 <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Layer' Property='Opacity' Value='.08'/></Trigger>
                 <Trigger Property='IsPressed' Value='True'><Setter TargetName='Layer' Property='Opacity' Value='.14'/></Trigger>
-                <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='Frame' Property='BorderThickness' Value='2'/></Trigger>
+                <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='FocusRing' Property='Visibility' Value='Visible'/></Trigger>
                 <Trigger Property='IsEnabled' Value='False'>
                   <Setter TargetName='Frame' Property='Background' Value='#DFE6E4'/>
                   <Setter TargetName='Frame' Property='BorderBrush' Value='#DFE6E4'/>
@@ -96,11 +105,22 @@ namespace OfficeChat {
                 </Trigger>
               </ControlTemplate.Triggers>
             </ControlTemplate>"));
+        static readonly Lazy<Style> actionStyle = new Lazy<Style>(() => {
+            var style=new Style(typeof(Button));
+            style.Setters.Add(new Setter(Control.HorizontalContentAlignmentProperty,HorizontalAlignment.Center));
+            style.Setters.Add(new Setter(Control.VerticalContentAlignmentProperty,VerticalAlignment.Center));
+            var autoSize=new Trigger {Property=FrameworkElement.HeightProperty,Value=Double.NaN};
+            autoSize.Setters.Add(new Setter(FrameworkElement.MinHeightProperty,40.0));
+            style.Triggers.Add(autoSize);
+            return style;
+        });
+
         Button ActionButton(string label, Action click) {
             var button = new Button {
-                Content=label, Padding=new Thickness(12,5,12,5), Margin=new Thickness(2),
-                MinHeight=30, Background=Surface, Foreground=Ink, FontWeight=FontWeights.Medium,
-                BorderBrush=Tone("#879491",SystemColors.WindowTextBrush)
+                Content=label, Padding=new Thickness(16,4,16,4), Margin=new Thickness(2),
+                Style=actionStyle.Value, Background=Surface, Foreground=SystemParameters.HighContrast ? Ink : Accent,
+                FontFamily=BodyFont, FontSize=LabelSize, FontWeight=FontWeights.Medium,
+                BorderThickness=new Thickness(1), BorderBrush=Outline
             };
             if(!SystemParameters.HighContrast) button.Template=capsule.Value;
             AutomationProperties.SetName(button,label);
@@ -110,6 +130,24 @@ namespace OfficeChat {
             };
             return button;
         }
+        Button IconActionButton(string label,string geometry,Action click) {
+            var button=ActionButton(label,click);
+            var path=new System.Windows.Shapes.Path {
+                Data=MaterialIcons.Outline(geometry), StrokeThickness=1.8,
+                StrokeStartLineCap=PenLineCap.Round, StrokeEndLineCap=PenLineCap.Round,
+                StrokeLineJoin=PenLineJoin.Round
+            };
+            path.SetBinding(System.Windows.Shapes.Shape.StrokeProperty,
+                new System.Windows.Data.Binding("Foreground") { Source=button });
+            var canvas=new Canvas {Width=24,Height=24};
+            canvas.Children.Add(path);
+            var row=new StackPanel {Orientation=Orientation.Horizontal};
+            row.Children.Add(new Viewbox {Width=18,Height=18,Child=canvas,Margin=new Thickness(0,0,8,0)});
+            row.Children.Add(new TextBlock {Text=label,VerticalAlignment=VerticalAlignment.Center});
+            button.Content=row;
+            return button;
+        }
+
         static string Detail(IDictionary<string,object> data,string key) {
             object value;
             return data != null && data.TryGetValue(key,out value) ? Convert.ToString(value) : "";
@@ -123,7 +161,7 @@ namespace OfficeChat {
         TextBox ReportBox() {
             return new TextBox { IsReadOnly=true, TextWrapping=TextWrapping.Wrap, AcceptsReturn=true,
                 VerticalScrollBarVisibility=ScrollBarVisibility.Auto, Padding=new Thickness(10),
-                Background=Surface, Foreground=Ink, BorderThickness=new Thickness(0) };
+                Background=Surface, Foreground=Ink, BorderBrush=Outline, BorderThickness=new Thickness(1) };
         }
         static void BringForward(Window window) {
             if(window.WindowState==WindowState.Minimized) window.WindowState=WindowState.Normal;
@@ -143,13 +181,19 @@ namespace OfficeChat {
         }
         FrameworkElement DiagnosticPanel(Window window,string id) {
             var root=new DockPanel {Margin=new Thickness(16)};
-            var title=new TextBlock { Text="Звіт про стан зв’язку",FontSize=18, FontWeight=FontWeights.Medium, Margin=new Thickness(0,0,0,10) };
+            var title=new TextBlock { Text="Звіт про стан зв’язку",FontSize=22, FontWeight=FontWeights.Medium, Margin=new Thickness(0,0,0,10) };
             DockPanel.SetDock(title,Dock.Top);root.Children.Add(title);
             var actions=new WrapPanel {Margin=new Thickness(0,8,0,0)};
             DockPanel.SetDock(actions,Dock.Bottom);
             root.Children.Add(actions);
             var report=ReportBox();
-            root.Children.Add(report);
+            if(SystemParameters.HighContrast) root.Children.Add(report);
+            else {
+                report.BorderThickness=new Thickness(0);
+                report.Background=Brushes.Transparent;
+                root.Children.Add(new Border {Background=Surface,CornerRadius=new CornerRadius(12),
+                    Padding=new Thickness(4),Child=report});
+            }
             string token="";
             Button test=null;
             Action refresh=delegate {
@@ -159,12 +203,12 @@ namespace OfficeChat {
                 if(test!=null) test.IsEnabled=String.Equals(Detail(result,"can_test"),"True",StringComparison.OrdinalIgnoreCase);
             };
             if(id.Length>0) {
-                test=ActionButton("Перевірити зв’язок",delegate {token=Detail(Call("probe",id),"token");refresh();});
+                test=IconActionButton("Перевірити зв’язок",MaterialIcons.Network,delegate {token=Detail(Call("probe",id),"token");refresh();});
                 actions.Children.Add(test);
             }
-            actions.Children.Add(ActionButton("Оновити",refresh));
-            actions.Children.Add(ActionButton("Скопіювати",delegate {if(report.Text.Length>0) Clipboard.SetText(report.Text);}));
-            actions.Children.Add(ActionButton("Зберегти…",delegate {
+            actions.Children.Add(IconActionButton("Оновити",MaterialIcons.Refresh,refresh));
+            actions.Children.Add(IconActionButton("Скопіювати",MaterialIcons.Copy,delegate {if(report.Text.Length>0) Clipboard.SetText(report.Text);}));
+            actions.Children.Add(IconActionButton("Зберегти…",MaterialIcons.Save,delegate {
                 var dialog=new SaveFileDialog {FileName="office-chat-report.txt",Filter="Текст (*.txt)|*.txt"};
                 if(dialog.ShowDialog(window)==true) File.WriteAllText(dialog.FileName,report.Text);
             }));
@@ -178,6 +222,44 @@ namespace OfficeChat {
             window.Closed+=delegate{timer.Stop();};
             return root;
         }
+        static readonly Lazy<ControlTemplate> networkTabTemplate = new Lazy<ControlTemplate>(() =>
+            (ControlTemplate)System.Windows.Markup.XamlReader.Parse(@"
+            <ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+                xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='{x:Type TabItem}'>
+              <Grid Background='Transparent' MinHeight='48'>
+                <Border x:Name='Hover' Background='{TemplateBinding Background}' CornerRadius='6' Opacity='0'/>
+                <Border x:Name='Focus' Margin='2,3' BorderThickness='2' CornerRadius='5'
+                    BorderBrush='{TemplateBinding BorderBrush}' Visibility='Collapsed'/>
+                <Grid Margin='{TemplateBinding Padding}'>
+                  <ContentPresenter x:Name='Label' ContentSource='Header' RecognizesAccessKey='True'
+                      HorizontalAlignment='Center' VerticalAlignment='Center'/>
+                  <Border x:Name='Indicator' Height='3' VerticalAlignment='Bottom' CornerRadius='2,2,0,0'
+                      Background='{TemplateBinding BorderBrush}' Visibility='Collapsed'/>
+                </Grid>
+              </Grid>
+              <ControlTemplate.Triggers>
+                <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Hover' Property='Opacity' Value='1'/></Trigger>
+                <Trigger Property='IsSelected' Value='True'>
+                  <Setter TargetName='Indicator' Property='Visibility' Value='Visible'/>
+                  <Setter TargetName='Label' Property='TextElement.Foreground'
+                      Value='{Binding BorderBrush,RelativeSource={RelativeSource TemplatedParent}}'/>
+                </Trigger>
+                <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='Focus' Property='Visibility' Value='Visible'/></Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>"));
+
+        TabItem NetworkTab(string header,FrameworkElement content) {
+            var tab=new TabItem {Header=header,Content=content,Padding=new Thickness(16,0,16,0)};
+            if(!SystemParameters.HighContrast) {
+                tab.Template=networkTabTemplate.Value;
+                tab.FocusVisualStyle=null;
+                tab.Background=Container;
+                tab.BorderBrush=Accent;
+                tab.Foreground=Muted;
+                tab.FontWeight=FontWeights.Medium;
+            }
+            return tab;
+        }
         Window networkWindow;
         TabControl networkTabs;
         void ShowPeers() {ShowNetwork(false);}
@@ -188,9 +270,14 @@ namespace OfficeChat {
                 return;
             }
             var window=MakeWindow("Мережа і діагностика",700,490);
-            var tabs=new TabControl {Margin=new Thickness(12),Background=Canvas,Foreground=Ink};
-            tabs.Items.Add(new TabItem {Header="Комп’ютери мережі",Content=PeersPanel()});
-            tabs.Items.Add(new TabItem {Header="Стан зв’язку",Content=DiagnosticPanel(window,"")});
+            var tabs=new TabControl {Margin=new Thickness(12)};
+            if(!SystemParameters.HighContrast) {
+                tabs.Background=Canvas;
+                tabs.BorderThickness=new Thickness(0);
+                tabs.Padding=new Thickness(0);
+            }
+            tabs.Items.Add(NetworkTab("Комп’ютери мережі",PeersPanel()));
+            tabs.Items.Add(NetworkTab("Стан зв’язку",DiagnosticPanel(window,"")));
             tabs.SelectedIndex=report ? 1 : 0;
             window.Content=tabs;
             networkWindow=window;
@@ -202,16 +289,17 @@ namespace OfficeChat {
             var layout=new StackPanel {Margin=new Thickness(18)};
             var scroll=new ScrollViewer {Content=layout,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
             var local=new TextBlock {FontWeight=FontWeights.Medium,Margin=new Thickness(0,0,0,6)};
-            var identityRow=new DockPanel();
+            var identityRow=new WrapPanel();
             layout.Children.Add(identityRow);
             Dictionary<string,object> snapshot=null;
-            var copyIdentity=ActionButton("Скопіювати ID та відбиток",delegate {
+            var copyIdentity=IconActionButton("Скопіювати ID та відбиток",MaterialIcons.Copy,delegate {
                 if(snapshot!=null) Clipboard.SetText("ID "+Detail(snapshot,"self_id")+"   "+Detail(snapshot,"self_fingerprint"));
             });
-            DockPanel.SetDock(copyIdentity,Dock.Right);
-            identityRow.Children.Add(copyIdentity);
+            local.Margin=new Thickness(0,0,12,0);
+            local.TextWrapping=TextWrapping.Wrap;
             local.VerticalAlignment=VerticalAlignment.Center;
             identityRow.Children.Add(local);
+            identityRow.Children.Add(copyIdentity);
             var ownFingerprint=ReportBox();
             layout.Children.Add(ownFingerprint);
             var footer=new StackPanel();
@@ -251,19 +339,19 @@ namespace OfficeChat {
             };
             list.SelectionChanged+=delegate {confirmed.IsChecked=false;selection();};
             confirmed.Click+=delegate {selection();};
-            actions.Children.Add(ActionButton("Оновити список",refresh));
-            actions.Children.Add(ActionButton("Скопіювати відбиток",delegate {
+            actions.Children.Add(IconActionButton("Оновити список",MaterialIcons.Refresh,refresh));
+            actions.Children.Add(IconActionButton("Скопіювати відбиток",MaterialIcons.Copy,delegate {
                 var value=Detail(selected() ?? snapshot,selected()==null?"self_fingerprint":"fingerprint");
                 if(value.Length>0) Clipboard.SetText(value);
             }));
-            approve=ActionButton("Підтвердити ПК",delegate {
+            approve=IconActionButton("Підтвердити ПК",MaterialIcons.Check,delegate {
                 var row=selected(); if(row==null || confirmed.IsChecked!=true) return;
                 Call("approve",Detail(row,"id"),Detail(row,"name"),Detail(row,"fingerprint"),Detail(snapshot,"self_id"),Detail(snapshot,"self_fingerprint"));
                 refresh();
             });
             approve.Background=Accent;
             approve.BorderBrush=Accent;
-            approve.Foreground=SystemParameters.HighContrast?SystemColors.HighlightTextBrush:Brushes.White;
+            approve.Foreground=OnAccent;
             actions.Children.Add(approve);
             layout.IsVisibleChanged+=delegate {
                 if(layout.IsVisible) {

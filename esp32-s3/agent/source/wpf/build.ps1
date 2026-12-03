@@ -1,0 +1,44 @@
+﻿#requires -Version 5.1
+[CmdletBinding()]
+param([Parameter(Mandatory)][string]$OutputDirectory)
+$ErrorActionPreference = 'Stop'
+$source = Split-Path $PSScriptRoot -Parent
+. (Join-Path $source 'agent_update.ps1')
+$out = [IO.Path]::GetFullPath($OutputDirectory).TrimEnd('\')
+if ($out -ieq [IO.Path]::GetFullPath($source).TrimEnd('\')) { throw 'Choose a staging directory outside the runtime source directory' }
+Assert-AgentPlainPath $out
+[void][IO.Directory]::CreateDirectory($out)
+$temp = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('office-chat-build-' + [guid]::NewGuid()))).FullName
+try {
+    $fx = [Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()
+    $csc = Join-Path $fx 'csc.exe'
+    if (-not [IO.File]::Exists($csc)) { $fx = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319'; $csc = Join-Path $fx 'csc.exe' }
+    $exe = Join-Path $temp 'OfficeChat.exe'
+    $ico = Join-Path $temp 'office-chat.ico'
+    [IO.File]::WriteAllBytes($ico,(Get-AgentChatIconBytes))
+    $refs = @('System','System.Core','System.Drawing','System.Windows.Forms','System.Web.Extensions','System.Xaml','System.Xml') |
+        ForEach-Object { "/reference:$fx/$_" + '.dll' }
+    $refs += @('WindowsBase','PresentationCore','PresentationFramework') | ForEach-Object { "/reference:$fx/WPF/$_" + '.dll' }
+    $psDll = Join-Path $env:SystemRoot 'Microsoft.NET/assembly/GAC_MSIL/System.Management.Automation/v4.0_3.0.0.0__31bf3856ad364e35/System.Management.Automation.dll'
+    $refs += "/reference:$psDll"
+    $files = @('Program.cs','Common.cs','Composer.cs','Journal.cs') | ForEach-Object { (Get-Item -LiteralPath (Join-Path $PSScriptRoot $_)).FullName }
+    $bridge = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'Bridge.ps1'))
+    $errors = $null
+    [void][Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'Bridge.ps1'),[ref]$null,[ref]$errors)
+    if (-not $bridge.Length -or $errors.Count) { throw "Invalid WPF bridge: $errors" }
+    & $csc /nologo /langversion:5 /target:winexe /platform:anycpu /optimize+ /codepage:65001 "/out:$exe" "/win32icon:$ico" @refs @files
+    if ($LASTEXITCODE -ne 0) { throw "WPF compilation failed ($LASTEXITCODE)" }
+    $wrapper = [IO.File]::ReadAllText((Join-Path $source 'agent_chat_ui.ps1'))
+    foreach ($entry in @{OFFICE_CHAT_EXE=[IO.File]::ReadAllBytes($exe);OFFICE_CHAT_BRIDGE=$bridge}.GetEnumerator()) {
+        $marker = '@@' + $entry.Key + '@@'
+        if ([regex]::Matches($wrapper,[regex]::Escape($marker)).Count -ne 1) { throw "Expected one $marker in UI wrapper" }
+        $wrapper = $wrapper.Replace($marker,[Convert]::ToBase64String($entry.Value))
+    }
+    [void][Management.Automation.Language.Parser]::ParseInput($wrapper,[ref]$null,[ref]$errors)
+    if ($errors.Count) { throw "Invalid packed UI: $errors" }
+    $utf8 = [Text.UTF8Encoding]::new($true)
+    Write-AgentDurable (Join-Path $out 'agent_chat_ui.ps1') ([byte[]]($utf8.GetPreamble() + $utf8.GetBytes($wrapper)))
+} finally {
+    foreach ($name in 'office-chat.ico','OfficeChat.exe','OfficeChat.pdb') { [IO.File]::Delete((Join-Path $temp $name)) }
+    [IO.Directory]::Delete($temp)
+}

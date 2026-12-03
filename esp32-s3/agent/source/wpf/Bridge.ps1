@@ -1,0 +1,519 @@
+﻿# Embedded at script scope in agent_chat_ui.ps1. All paths except a user-selected
+# source file are derived from the private mailbox and validated identifiers.
+function Assert-WpfUuid($id) {
+    if ($id -isnot [string] -or $id -cnotmatch $chatUuid) { throw 'Некоректний ID повідомлення.' }
+}
+
+function Get-WpfControllerEndpoint {
+    $ui = (Get-Command Get-TrustRoster -CommandType Function).ScriptBlock.File
+    Get-ChatEndpoint (Join-Path ([IO.Path]::GetDirectoryName($ui)) 'controller-endpoint.json')
+}
+
+function Get-WpfSeatRoster {
+    Assert-AgentPlainPath (Join-Path $MailboxRoot 'roster.json')
+    $roster = Get-TrustRoster
+    $ready = $roster.self_id -cmatch '\A[0-9A-F]{8}\z' -and (Test-PeerFingerprint $roster.self_fingerprint)
+    $rows = @($roster.agents)
+    if ($roster.self_id -and $roster.self_name -and $rows.id -cnotcontains $roster.self_id) {
+        $rows += @{id=$roster.self_id;name=$roster.self_name}
+    }
+    $result = @(foreach ($seat in $seats) {
+        $names = @($seat.Name) + $seat.Aliases
+        $matches = @($rows | Where-Object { $_.id -and $_.id -cne 'board' -and $names -contains ([string]$_.name).Trim() })
+        $peer = $null
+        $enabled = $false
+        $status = 'Поза мережею'
+        if ($matches.Count -gt 1) { $status = "Неоднозначне ім’я" }
+        elseif ($matches.Count -eq 1) {
+            $peer = $matches[0]
+            if ($peer.id -ceq $roster.self_id) { $status = 'Ви' }
+            elseif (Test-CandidateConflict $roster $peer) { $status = 'Ключ змінено' }
+            elseif ($peer.trusted -is [bool] -and $peer.trusted -and $peer.online -is [bool] -and
+                @($rows | Where-Object id -ceq $peer.id).Count -eq 1 -and
+                $peer.fingerprint -cne $roster.self_fingerprint -and (Test-WpfBoundPeer $peer)) {
+                $enabled = $ready
+                $status = if ($peer.online) { 'У мережі' } else { 'Очікує мережу' }
+            } else { $status = 'Не перевірено' }
+        } elseif (@($roster.candidates | Where-Object { $names -contains $_.name }).Count) { $status = 'Не перевірено' }
+        [pscustomobject]@{name=$seat.Name;id=[string]$peer.id;fingerprint=[string]$peer.fingerprint;enabled=$enabled;status=$status}
+    })
+    $boardRows = @($rows | Where-Object id -ceq 'board')
+    $boardReady = [bool]($roster.self_id -cmatch '\A[0-9A-F]{8}\z' -and $boardRows.Count -eq 1 -and
+        $boardRows[0].online -is [bool] -and $boardRows[0].online)
+    $result += [pscustomobject]@{id='board';name='Табло';fingerprint='';enabled=$boardReady;status=$(if ($boardReady) {'У мережі'} else {'Поза мережею'})}
+    @{ready=[bool]($ready -or $boardReady);seats=$result;self_id=$roster.self_id}
+}
+
+function Test-WpfBoundPeer($peer) {
+    if (!(Test-PeerIdentity $peer)) { return $false }
+    try { Assert-AgentPlainPath (Get-TrustBindingPath $peer.id) } catch { return $false }
+    Test-BindingMatches $peer
+}
+
+function Test-WpfReplySender($message) {
+    if ($message.sender_id -cnotmatch '\A[0-9A-F]{8}\z') { return $false }
+    try {
+        Assert-AgentPlainPath (Join-Path $MailboxRoot 'roster.json')
+        Assert-AgentPlainPath (Get-TrustBindingPath $message.sender_id)
+    } catch { return $false }
+    Test-ToastReplySender $message
+}
+
+function Get-WpfIncoming($id) {
+    Assert-WpfUuid $id
+    foreach ($folder in 'seen','inbox') {
+        $path = Join-Path $MailboxRoot "$folder/$id.json"
+        if ([IO.File]::Exists($path)) {
+            $m = Read-ChatObject $path
+            if ($m.id -ceq $id -and $m.sender_name -is [string] -and $m.text -is [string]) { return $m }
+        }
+    }
+    throw 'Повідомлення недоступне.'
+}
+
+function New-WpfDraft {
+    @{version=1;text='';recipients=@();attachment=$null;recovered_id=$null;delivery_id=$null;sending_id=$null}
+}
+
+function ConvertTo-WpfDraft($value) {
+    if ($value.text -isnot [string] -or $value.text.Length -gt 262144 -or $value.recipients -isnot [array] -or
+        $value.recipients.Count -gt 13) { throw 'Некоректна чернетка.' }
+    $draft = New-WpfDraft
+    $draft.text = $value.text
+    $seenIds = @{}
+    $draft.recipients = @(foreach ($r in $value.recipients) {
+        if ($r.id -isnot [string] -or $r.id -cnotmatch '\A([0-9A-F]{8}|board)\z' -or $seenIds[$r.id] -or
+            ($r.id -cne 'board' -and !(Test-PeerFingerprint $r.fingerprint))) { throw 'Некоректний отримувач.' }
+        $seenIds[$r.id] = $true
+        @{id=$r.id;fingerprint=[string]$r.fingerprint}
+    })
+    if ($null -ne $value.attachment) {
+        $f = $value.attachment
+        if (!(Test-ChatAttachmentName $f.Name) -or $f.Path -isnot [string] -or
+            ($f.Path -and !(Test-ComposerSourcePath $f.Path))) { throw 'Некоректне вкладення.' }
+        $draft.attachment = @{Path=$f.Path;Name=$f.Name}
+    }
+    foreach ($key in 'recovered_id','delivery_id') {
+        if ($value.$key) { Assert-WpfUuid $value.$key; $draft[$key]=$value.$key }
+    }
+    $draft
+}
+
+function Get-WpfDelivery($id) {
+    Assert-WpfUuid $id
+    $path = Join-Path $MailboxRoot "deliveries/$id.json"
+    if (![IO.File]::Exists($path)) {
+        foreach ($folder in 'outbox','failed','recovered') {
+            $path = Join-Path $MailboxRoot "$folder/$id.json"
+            if (![IO.File]::Exists($path)) { continue }
+            $envelope = Read-ChatObject $path
+            if ($envelope.id -cne $id) { break }
+            $state = if ($folder -eq 'outbox') { 'pending' } else { 'uncertain' }
+            return @{id=$id;targets=@(foreach ($r in $envelope.recipient_ids) {
+                @{id=$r;name=$r;state=$state;file_total=$envelope.attachment.size;file_bytes=0;can_retry=$false}
+            })}
+        }
+        throw 'Невідома доставка.'
+    }
+    $record = Read-ChatObject $path
+    if ($record.id -cne $id) { throw 'Невідома доставка.' }
+    @{id=$id;targets=@(foreach ($t in $record.targets) {
+        @{id=$t.id;name=$(if ($t.name) {$t.name} else {$t.id});state=$t.state;file_bytes=[long]$t.file_bytes
+          file_total=$t.file_total;file_error=$t.file_error;file_phase=$t.file_phase;can_retry=[bool]($record.digest -and (Test-ChatRetryState $t))}
+    })}
+}
+
+function Read-WpfDraft {
+    $path = Join-Path $MailboxRoot 'composer-draft.json'
+    Assert-AgentPlainPath $path
+    if (![IO.File]::Exists($path)) { return (New-WpfDraft) }
+    if ([IO.FileInfo]::new($path).Length -gt 2MB) { throw 'Некоректна чернетка.' }
+    $raw = Read-ChatJson $path
+    if ($raw.version -ne 1) { throw 'Невідома версія чернетки.' }
+    $draft = ConvertTo-WpfDraft $raw
+    if ($raw.sending_id) {
+        Assert-WpfUuid $raw.sending_id
+        foreach ($folder in 'outbox','deliveries','failed') {
+            if ([IO.File]::Exists((Join-Path $MailboxRoot "$folder/$($raw.sending_id).json"))) {
+                if ($draft.recovered_id) { Complete-LegacyDraftRecovery $draft.recovered_id }
+                [IO.File]::Delete($path)
+                $draft = New-WpfDraft
+                $draft.delivery_id = $raw.sending_id
+                return $draft
+            }
+        }
+    }
+    if ($draft.recovered_id) {
+        $origin = $draft.recovered_id
+        $journal = Join-Path $MailboxRoot "deliveries/$origin.json"
+        if ([IO.File]::Exists($journal)) {
+            $record = Read-ChatObject $journal
+            if ($record.id -ceq $origin -and $record.digest) {
+                $draft.delivery_id = $origin
+                $draft.recovered_id = $null
+                $draft.recipients = @()
+                $original = $record
+                if ($record.text -isnot [string]) {
+                    foreach ($folder in 'failed','outbox') {
+                        $source = Join-Path $MailboxRoot "$folder/$origin.json"
+                        if ([IO.File]::Exists($source)) { $original = Read-ChatObject $source; break }
+                    }
+                }
+                $name = if ($original.attachment_name) { $original.attachment_name } else { $original.attachment.name }
+                $sameFile = !$draft.attachment -and !$name
+                if ($name -and $draft.attachment) {
+                    $sameFile = $name -ceq $draft.attachment.Name -and
+                        $draft.attachment.Path -ieq (Join-Path $MailboxRoot "outgoing-attachments/$origin.bin")
+                }
+                if ($sameFile -and $original.text -is [string] -and $draft.text.Replace([Environment]::NewLine,[string][char]10) -ceq $original.text) {
+                    $draft.text=''; $draft.attachment=$null
+                }
+            }
+        }
+        if ($draft.recovered_id -and ![IO.File]::Exists((Join-Path $MailboxRoot "failed/$origin.json"))) {
+            $draft.recovered_id=$null; $draft.recipients=@()
+        }
+    }
+    $draft
+}
+
+function Get-WpfRecovery {
+    $draft = Read-WpfDraft
+    if ($draft.text -or $draft.attachment) { throw 'Спершу завершіть поточну чернетку.' }
+    foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $MailboxRoot failed) -Filter '*.json' -File | Sort-Object LastWriteTimeUtc)) {
+        if ($file.BaseName -cnotmatch $chatUuid) { continue }
+        $msg = Read-ChatObject $file.FullName
+        if ($msg.id -cne $file.BaseName -or $msg.text -isnot [string]) { continue }
+        $draft = New-WpfDraft
+        $draft.delivery_id = $msg.id
+        $journal = Join-Path $MailboxRoot "deliveries/$($msg.id).json"
+        if ([IO.File]::Exists($journal) -and (Read-ChatObject $journal).digest) { return $draft }
+        $draft.recovered_id = $msg.id
+        $draft.text = $msg.text
+        if ($msg.attachment) {
+            $draft.attachment = @{Name=$msg.attachment.name;Path=[string](Get-ChatAttachmentPath $MailboxRoot $msg.id $msg.attachment)}
+        }
+        Write-ChatObject (Join-Path $MailboxRoot 'composer-draft.json') $draft
+        return $draft
+    }
+    return $draft
+}
+
+# Stage with the existing envelope writers. The worker sees the outbox rename
+# only after the selected peer pins and the exact payload are durable.
+function Complete-WpfPublication($stage,$id) {
+    Assert-WpfUuid $id
+    $ready = Join-Path $stage "$id.ready"
+    $envelope = Join-Path $stage "outbox/$id.json"
+    $journal = Join-Path $MailboxRoot "deliveries/$id.json"
+    $outbox = Join-Path $MailboxRoot "outbox/$id.json"
+    $bytes = Join-Path $stage "outgoing-attachments/$id.bin"
+    $dest = Join-Path $MailboxRoot "outgoing-attachments/$id.bin"
+    foreach ($p in $ready,$envelope,$journal,$outbox,$bytes,$dest) { Assert-AgentPlainPath $p }
+    if ([IO.File]::Exists($envelope)) {
+        $msg = Read-ChatObject $envelope
+        $record = Read-ChatObject $ready
+        if ($msg.id -cne $id -or $record.id -cne $id -or $record.digest -cne (Get-ChatDraftDigest $msg) -or
+            ($record.targets.id -join ',') -cne ($msg.recipient_ids -join ',')) { throw 'Пошкоджено запис доставки.' }
+        if ($msg.attachment) {
+            if ([IO.File]::Exists($bytes)) { [IO.File]::Move($bytes,$dest) }
+            if (!(Get-ChatAttachmentPath $MailboxRoot $id $msg.attachment)) { throw 'Файл у черзі недоступний.' }
+        }
+        if (![IO.File]::Exists($journal)) { Write-ChatObject $journal $record }
+        [IO.File]::Move($envelope,$outbox)
+    }
+    [IO.File]::Delete($ready)
+}
+
+function Sync-WpfPublications($stage) {
+    # Caller holds the per-mailbox writer lock. A ready record is the commit
+    # point. Leftovers before it are private copies and can be discarded.
+    foreach ($file in [IO.Directory]::EnumerateFiles($stage,'*.ready')) {
+        Complete-WpfPublication $stage ([IO.Path]::GetFileNameWithoutExtension($file))
+    }
+    foreach ($folder in 'outbox','outgoing-attachments') {
+        $dir = Join-Path $stage $folder
+        Assert-AgentPlainPath $dir
+        if (![IO.Directory]::Exists($dir)) { continue }
+        foreach ($file in [IO.Directory]::EnumerateFiles($dir)) {
+            if ([IO.Path]::GetFileNameWithoutExtension($file) -cmatch $chatUuid) {
+                Assert-AgentPlainPath $file
+                [IO.File]::Delete($file)
+            }
+        }
+    }
+}
+
+function Send-WpfEnvelope($draft,$stage,$replyTo) {
+    $id = [guid]::NewGuid().ToString()
+    $ids = [string[]]@($draft.recipients | ForEach-Object { $_.id })
+    if (!$ids.Count) { throw 'Оберіть отримувача.' }
+    foreach ($folder in 'outbox','deliveries','outgoing-attachments') {
+        $dir = Join-Path $MailboxRoot $folder
+        Assert-AgentPlainPath $dir
+        [void][IO.Directory]::CreateDirectory($dir)
+    }
+    if (@([IO.Directory]::EnumerateFiles((Join-Path $MailboxRoot 'outbox'),'*.json') | Select-Object -First 32).Count -ge 32) {
+        throw 'Чергу заповнено. Спробуйте пізніше.'
+    }
+    if ($draft.recovered_id) {
+        $origin = $draft.recovered_id
+        $message = Read-ChatObject (Join-Path $MailboxRoot "failed/$origin.json")
+        if ($message.id -cne $origin) { throw 'Невідоме джерело чернетки.' }
+        $path = Join-Path $MailboxRoot "deliveries/$origin.json"
+        if ([IO.File]::Exists($path)) {
+            $rec = Read-ChatObject $path
+            if ($rec.digest -or @($rec.targets | Where-Object { $_.state -ceq 'delivered' -and $ids -ccontains $_.id }).Count) {
+                throw 'Скористайтеся повтором для окремого отримувача.'
+            }
+        }
+    }
+    $prep = Join-Path $stage outbox
+    Assert-AgentPlainPath $prep
+    [void][IO.Directory]::CreateDirectory($prep)
+    $snapshot = Join-Path $MailboxRoot 'composer-draft.json'
+    if (!$replyTo) {
+        $draft.sending_id = $id
+        Write-ChatObject $snapshot $draft
+    }
+    if ($draft.attachment) {
+        if (!$draft.attachment.Path) { throw 'Оберіть файл знову.' }
+        $body = if ([string]::IsNullOrWhiteSpace($draft.text)) { '' } else { $draft.text }
+        $null = New-ChatAttachmentDraft $stage $ids $body $draft.attachment.Path $draft.attachment.Name $id
+    } else {
+        & { param($MailboxRoot) $null = Write-ChatOutgoingEnvelope $ids $draft.text $id } $stage
+    }
+    # Resolve again after a potentially slow attachment copy. Pin the journal
+    # so later enrollment changes cannot redirect an already queued message.
+    $bindings = @{}
+    if ($replyTo) {
+        $source = Get-WpfIncoming $replyTo
+        if (!(Test-WpfReplySender $source) -or $source.sender_id -cne $ids[0] -or
+            $source.sender_fingerprint -cne $draft.recipients[0].fingerprint) { throw "Прив’язка відправника змінилася." }
+        $bindings[$ids[0]] = @{fingerprint=$source.sender_fingerprint;name=$source.sender_name}
+        $client = (Get-TrustRoster).self_id
+    } else {
+        $map = Get-WpfSeatRoster
+        $client = $map.self_id
+        foreach ($r in $draft.recipients) {
+            $match = @($map.seats | Where-Object { $_.enabled -and $_.id -ceq $r.id -and $_.fingerprint -ceq $r.fingerprint })
+            if ($match.Count -ne 1) { throw 'Перевірте вибір отримувачів.' }
+            $bindings[$r.id] = $match[0]
+        }
+    }
+    $msg = Read-ChatObject (Join-Path $prep "$id.json")
+    $endpoint = if ($ids -ccontains 'board') { Get-WpfControllerEndpoint }
+    $record = New-ChatDelivery @{Client=$client;Bindings=$bindings;Endpoint=$endpoint} $msg $false
+    foreach ($target in $record.targets) {
+        if ($msg.attachment) { $target | Add-Member NoteProperty file_total ([long]$msg.attachment.size) }
+    }
+    Write-ChatObject (Join-Path $stage "$id.ready") $record
+    Complete-WpfPublication $stage $id
+    # Once committed, cleanup failures must not invite a second send. Load
+    # recognizes sending_id and finishes legacy recovery after a restart.
+    if (!$replyTo) {
+        try {
+            if ($draft.recovered_id) { Complete-LegacyDraftRecovery $draft.recovered_id }
+            [IO.File]::Delete($snapshot)
+        } catch {}
+    }
+    @{id=$id}
+}
+
+function Get-WpfPeers {
+    Assert-AgentPlainPath (Join-Path $MailboxRoot 'roster.json')
+    $roster = Get-TrustRoster
+    $listed = @{}
+    $list = @(foreach ($peer in (@($roster.candidates) + @($roster.agents))) {
+        if (!(Test-PeerIdentity $peer) -or $peer.id -ceq $roster.self_id) { continue }
+        $key = "$($peer.id)/$($peer.fingerprint)"
+        if ($listed.ContainsKey($key)) { continue }
+        $listed[$key] = $true
+        $approve = Test-CanApprovePeer $roster $peer
+        $trusted = (Test-WpfBoundPeer $peer) -and !(Test-CandidateConflict $roster $peer)
+        $code = if ($approve -or $trusted) { Get-PeerComparisonCode $roster.self_fingerprint $peer.fingerprint }
+        @{id=$peer.id;name=$peer.name;fingerprint=$peer.fingerprint;code=[string]$code;can_approve=$approve;trusted=$trusted}
+    })
+    @{self_id=$roster.self_id;self_fingerprint=$roster.self_fingerprint;candidates=$list}
+}
+
+function Get-WpfJournal {
+    $unread = Get-UnreadJournalIds
+    $files = @(Get-JournalFiles | Where-Object { $_.BaseName -cmatch $chatUuid -and $_.Length -le 16384 -and
+        !(($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) })
+    @{messages=@(foreach ($m in (Get-JournalMessages $files $null)) {
+        $outgoing = $m.id.StartsWith('sent-')
+        $file = !$outgoing -and (Test-ChatAttachmentDescriptor $m.attachment)
+        @{id=$m.id;sender_name=$m.sender_name;text=$m.text;received=$m.received.ToString('o')
+          peers=@($m.peers);targetNames=@($m.targetNames);status=@($m.status | Where-Object {$_})
+          missingText=[bool]$m.missingText;unread=$unread.ContainsKey($m.id);has_file=$file
+          attachment_name=$(if ($outgoing) {$m.attachment_name} elseif ($file) {$m.attachment.name})}
+    })}
+}
+
+function Get-WpfNextInbox {
+    foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $MailboxRoot inbox) -Filter '*.json' -File | Sort-Object LastWriteTimeUtc,Name)) {
+        $id = $file.BaseName
+        if ($id -cnotmatch $chatUuid -or [IO.File]::Exists((Join-Path $MailboxRoot "seen/$id.json"))) { continue }
+        try { $m = Get-WpfIncoming $id } catch { continue }
+        $hasFile = Test-ChatAttachmentDescriptor $m.attachment
+        return @{message=@{id=$id;sender_name=$m.sender_name;text=$m.text;has_file=$hasFile
+            attachment_name=$(if ($hasFile) {$m.attachment.name});can_reply=(Test-WpfReplySender $m)}}
+    }
+    @{message=$null}
+}
+
+function Get-WpfDiagnostic($id,$token,[bool]$probe) {
+    $marker = Join-Path $MailboxRoot 'diagnostics-active'
+    Assert-AgentPlainPath $marker
+    if (![IO.File]::Exists($marker) -or [datetime]::UtcNow.Subtract([IO.File]::GetLastWriteTimeUtc($marker)).TotalSeconds -ge 20) {
+        [IO.File]::WriteAllText($marker,'')
+    }
+    $report = Read-ChatDiagnosticFile (Get-ConnectionDiagnosticsPath)
+    if (!$id -and !$probe) { return @{text=(Format-ConnectionDiagnostics $report);can_test=$false} }
+    $rows = @((Get-WpfSeatRoster).seats | Where-Object { $_.id -ceq $id -or $_.name -ceq $id })
+    if ($rows.Count -ne 1) { throw 'Невідомий ПК.' }
+    $row = $rows[0]
+    $canTest = $row.enabled -and $row.id -cne 'board' -and (Test-PeerFingerprint $row.fingerprint)
+    if ($probe) {
+        if (!$canTest) { throw 'Перевірка недоступна.' }
+        $value = [guid]::NewGuid().ToString()
+        Write-ChatObject (Join-Path $MailboxRoot 'peer-test.json') @{id=$row.id;pin=$row.fingerprint;token=$value}
+        $script:wpfProbe = @{token=$value;clock=[Diagnostics.Stopwatch]::StartNew()}
+        return @{token=$value}
+    }
+    $target = @{id=$row.id;name=$row.name;state=$row.status;pin=$row.fingerprint}
+    if ($token -and $script:wpfProbe.token -ceq $token) { $target.token=$token; $target.clock=$script:wpfProbe.clock }
+    $result = Read-ChatDiagnosticFile (Join-Path $MailboxRoot 'peer-test-result.json')
+    @{text=(Format-SeatDiagnostics $target $report $result);can_test=$canTest}
+}
+
+function Invoke-WpfChatAction {
+    param([string]$Action,[object[]]$Arguments=@())
+    $ErrorActionPreference = 'Stop'
+    $lock = $null
+    try {
+        $arity = @{'composer-roster'=0;'composer-load'=0;'composer-clear'=0;'composer-save'=1;'composer-send'=1
+            'composer-delivery'=1;'composer-recover'=0;'composer-retry'=2;Journal=0;InboxNext=0;InboxShown=1
+            MarkRead=1;UnreadCount=0;Reply=2;FilePath=1;peers=0;approve=5;diagnostic=2;probe=1
+            'update-status'=0;'update-check'=0;restart=0;'board-pair'=0}
+        if (!$arity.ContainsKey($Action) -or $Arguments.Count -ne $arity[$Action]) { throw 'Некоректна команда або аргументи.' }
+        $first = $null; $second = $null
+        if ($Arguments.Count -ge 1) { $first = $Arguments[0] }
+        if ($Arguments.Count -ge 2) { $second = $Arguments[1] }
+        foreach ($arg in $Arguments) {
+            if ($null -ne $arg -and $arg -isnot [string]) { throw 'Некоректний тип аргументу.' }
+        }
+        $data = @{}
+        $stage = Join-Path $MailboxRoot 'wpf-pending'
+        if ($Action -in 'composer-save','composer-clear','composer-send','composer-load','composer-recover','Reply') {
+            Assert-AgentPlainPath $stage
+            [void][IO.Directory]::CreateDirectory($stage)
+            $lockPath = Join-Path $stage 'writer.lock'
+            Assert-AgentPlainPath $lockPath
+            $lock = [IO.File]::Open($lockPath,'OpenOrCreate','ReadWrite','None')
+            Sync-WpfPublications $stage
+        }
+        switch ($Action) {
+            'composer-roster' { $data = Get-WpfSeatRoster }
+            'composer-load' { $data = Read-WpfDraft }
+            'composer-recover' { $data = Get-WpfRecovery }
+            'composer-clear' {
+                $path = Join-Path $MailboxRoot 'composer-draft.json'
+                Assert-AgentPlainPath $path
+                [IO.File]::Delete($path)
+            }
+            { $_ -in 'composer-save','composer-send' } {
+                if ($first.Length -gt 1MB) { throw 'Чернетка завелика.' }
+                $draft = ConvertTo-WpfDraft (ConvertFrom-Json -InputObject $first)
+                if ($Action -eq 'composer-save') { Write-ChatObject (Join-Path $MailboxRoot 'composer-draft.json') $draft }
+                else { $data = Send-WpfEnvelope $draft $stage $null }
+            }
+            'composer-delivery' { $data = Get-WpfDelivery $first }
+            'composer-retry' { Request-ChatRecipientRetry $MailboxRoot $first $second }
+            'Journal' { $data = Get-WpfJournal }
+            'UnreadCount' { $data = @{count=(Get-UnreadJournalIds).Count} }
+            'InboxNext' { $data = Get-WpfNextInbox }
+            'InboxShown' {
+                $null = Get-WpfIncoming $first
+                $inbox = Join-Path $MailboxRoot "inbox/$first.json"
+                $seen = Join-Path $MailboxRoot "seen/$first.json"
+                Assert-AgentPlainPath $seen
+                if (![IO.File]::Exists($seen)) {
+                    if (![IO.File]::Exists((Join-Path $MailboxRoot "read/$first.json"))) {
+                        $ticket = Join-Path $MailboxRoot "unread/$first.json"
+                        Assert-AgentPlainPath $ticket
+                        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($ticket))
+                        [IO.File]::WriteAllText($ticket,'')
+                    }
+                    [IO.File]::Move($inbox,$seen)
+                }
+            }
+            'MarkRead' {
+                $null = Get-WpfIncoming $first
+                $mark = Join-Path $MailboxRoot "read/$first.json"
+                $ticket = Join-Path $MailboxRoot "unread/$first.json"
+                Assert-AgentPlainPath $mark
+                Assert-AgentPlainPath $ticket
+                [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($mark))
+                [IO.File]::WriteAllText($mark,'')
+                if ([IO.File]::Exists($ticket)) { [IO.File]::Delete($ticket) }
+            }
+            'Reply' {
+                $m = Get-WpfIncoming $first
+                if (!(Test-WpfReplySender $m)) { throw "Перевірте прив’язку відправника." }
+                $draft = New-WpfDraft
+                $draft.text = $second
+                $draft.recipients = @(@{id=$m.sender_id;fingerprint=$m.sender_fingerprint})
+                $data = Send-WpfEnvelope $draft $stage $first
+            }
+            'FilePath' {
+                $m = Get-WpfIncoming $first
+                $path = Get-ChatAttachmentPath $MailboxRoot $first $m.attachment -Received
+                if (!$path) { throw 'Файл недоступний.' }
+                # The receiver appends " (1)" through " (999)" for collisions.
+                $leaf = [IO.Path]::GetFileName($path)
+                $original = $m.attachment.name
+                $stem = [regex]::Escape([IO.Path]::GetFileNameWithoutExtension($original))
+                $extension = [regex]::Escape([IO.Path]::GetExtension($original))
+                if ($leaf -ine $original -and $leaf -notmatch "\A$stem \([1-9][0-9]{0,2}\)$extension\z") {
+                    throw 'Назва збереженого файлу не збігається із вкладенням.'
+                }
+                $data = @{path=$path}
+            }
+            'peers' { $data = Get-WpfPeers }
+            'approve' {
+                $peer = @{id=$first;name=$second;fingerprint=$Arguments[2]}
+                Assert-AgentPlainPath (Join-Path $MailboxRoot 'roster.json')
+                Assert-AgentPlainPath (Get-TrustBindingPath $first)
+                Save-VerifiedPeer $peer @{self_id=$Arguments[3];self_fingerprint=$Arguments[4]}
+            }
+            'diagnostic' { $data = Get-WpfDiagnostic $first $second $false }
+            'probe' { $data = Get-WpfDiagnostic $first $null $true }
+            'board-pair' {
+                $endpoint = Get-WpfControllerEndpoint
+                $sha = [Security.Cryptography.SHA256]::Create()
+                $key = $null
+                try {
+                    $hash = $sha.ComputeHash($chatUtf8.GetBytes("$env:COMPUTERNAME-$env:USERNAME"))
+                    $client = [BitConverter]::ToString($hash,0,4).Replace('-','')
+                    $key = Get-ChatSecret $MailboxRoot $endpoint.Device $client -Create
+                    $data = @{client=$client;device=$endpoint.Device;address=$endpoint.Base
+                        fingerprint=[BitConverter]::ToString($sha.ComputeHash($key),0,8)
+                        key=[BitConverter]::ToString($key).Replace('-','').ToLowerInvariant()}
+                } finally {
+                    if ($key) { [Array]::Clear($key,0,$key.Length) }
+                    $sha.Dispose()
+                }
+            }
+            'update-status' { $data = @{code=(Get-LocalAgentUpdateStatus)} }
+            'update-check' { $data = @{code=(Get-LocalAgentUpdateStatus -Request)} }
+            'restart' { $data = @{requested=(Request-LocalAgentRestart)} }
+        }
+        ConvertTo-Json -InputObject @{ok=$true;data=$data} -Depth 10 -Compress
+    } catch {
+        ConvertTo-Json -InputObject @{ok=$false;error=$_.Exception.GetBaseException().Message} -Compress
+    } finally {
+        if ($lock) { $lock.Dispose() }
+    }
+}

@@ -43,6 +43,19 @@ try {
     [void][IO.Directory]::CreateDirectory($OutputDirectory)
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    # Keep the signed entry list readable by agents from before the WPF migration.
+    $chatSource = Join-Path $source 'agent_chat_ui.ps1'
+    $uiBytes = [IO.File]::ReadAllBytes($chatSource)
+    if ([IO.File]::ReadAllText($chatSource).Contains('@@OFFICE_CHAT_EXE@@')) {
+        $wpfStage = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('chat-release-' + [guid]::NewGuid()))).FullName
+        try {
+            & (Join-Path $source 'wpf/build.ps1') -OutputDirectory $wpfStage
+            $uiBytes = [IO.File]::ReadAllBytes((Join-Path $wpfStage 'agent_chat_ui.ps1'))
+        } finally {
+            [IO.File]::Delete((Join-Path $wpfStage 'agent_chat_ui.ps1'))
+            [IO.Directory]::Delete($wpfStage)
+        }
+    }
     $zipPath = Join-Path $OutputDirectory 'package.zip'
     $temp = "$zipPath.new"
     Assert-AgentPlainPath $temp
@@ -58,7 +71,7 @@ try {
                 [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$parseErrors)
                 if ($parseErrors.Count) { throw "Invalid release script: $name" }
             }
-            $bytes = if ($name -eq 'agent-version.txt') { [Text.Encoding]::ASCII.GetBytes("$Version`n") } elseif ($name -eq 'agent_chat_ipc.ps1') { Get-AgentChatIpcInstallBytes $source } else { [IO.File]::ReadAllBytes($path) }
+            $bytes = if ($name -eq 'agent-version.txt') { [Text.Encoding]::ASCII.GetBytes("$Version`n") } elseif ($name -eq 'agent_chat_ui.ps1') { $uiBytes } elseif ($name -eq 'agent_chat_ipc.ps1') { Get-AgentChatIpcInstallBytes $source } else { [IO.File]::ReadAllBytes($path) }
             if ($bytes.Length -eq 0 -or [Array]::IndexOf($bytes, [byte]0) -ge 0) { throw "Empty or NUL-containing release source: $name" }
             $total += $bytes.Length
             if ($total -gt 2097152) { throw 'Expanded package exceeds 2MB' }

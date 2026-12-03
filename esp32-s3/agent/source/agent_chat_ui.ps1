@@ -5,6 +5,68 @@ param([string]$MailboxRoot = (Join-Path $env:LOCALAPPDATA 'CodexLanAgent\chat'),
 
 . (Join-Path $PSScriptRoot 'agent_update.ps1')
 . (Join-Path $PSScriptRoot 'agent_chat_ipc.ps1')
+# wpf/build.ps1 replaces these two markers in the release staging copy only.
+function Start-PackedOfficeChat([string]$exe64,[string]$bridge64) {
+    $root = [IO.Path]::GetFullPath($MailboxRoot).TrimEnd('\')
+    Initialize-ChatMailbox $root
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $payload = [ordered]@{'OfficeChat.exe'=[Convert]::FromBase64String($exe64);'Bridge.ps1'=[Convert]::FromBase64String($bridge64)}
+        $hashes = @{}
+        foreach ($name in $payload.Keys) { $hashes[$name] = [BitConverter]::ToString($sha.ComputeHash($payload[$name])).Replace('-','') }
+        $cache = Join-Path $root ("wpf\" + $hashes['OfficeChat.exe'].Substring(0,20) + '-' + $hashes['Bridge.ps1'].Substring(0,20))
+        Assert-AgentPlainPath $cache
+        [void][IO.Directory]::CreateDirectory($cache)
+        $lock = [Threading.Mutex]::new($false,((Get-ChatOpenEventName $root) + '-extract'))
+        $held = $false
+        try {
+            try { $held = $lock.WaitOne(15000) } catch [Threading.AbandonedMutexException] { $held = $true }
+            if (-not $held) { throw 'Office Chat extraction timed out' }
+            foreach ($name in $payload.Keys) {
+                $path = Join-Path $cache $name
+                Assert-AgentPlainPath $path
+                if (-not [IO.File]::Exists($path) -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -cne $hashes[$name]) {
+                    Write-AgentDurable $path $payload[$name]
+                }
+            }
+        } finally { if ($held) { $lock.ReleaseMutex() }; $lock.Dispose() }
+    } finally { $sha.Dispose() }
+    $stopName = 'Local\OfficeChatStop-' + [guid]::NewGuid().ToString('N')
+    $signal = [Threading.EventWaitHandle]::new($false,'ManualReset',$stopName)
+    $app = $null
+    try {
+        $info = [Diagnostics.ProcessStartInfo]::new()
+        $info.FileName = Join-Path $cache 'OfficeChat.exe'
+        $info.WorkingDirectory = $PSScriptRoot
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.Arguments = '--install "' + $PSScriptRoot.TrimEnd('\') + '" --root "' + $root + '" --stop-event ' + $stopName + ' --parent ' + $PID
+        if ($ShowComposer) { $info.Arguments += ' --show-composer' }
+        $app = [Diagnostics.Process]::Start($info)
+        while (-not $app.WaitForExit(100)) {
+            if ($ChatStopEvent -and $ChatStopEvent.WaitOne(0)) {
+                [void]$signal.Set()
+                if (-not $app.WaitForExit(4500)) { $app.Kill(); $app.WaitForExit() }
+                return
+            }
+        }
+        if ($app.ExitCode -ne 0) { throw "Office Chat failed ($($app.ExitCode)). See $root\office-chat-error.log" }
+    } finally {
+        [void]$signal.Set()
+        if ($app) { $app.Dispose() }
+        $signal.Dispose()
+    }
+}
+
+if ($MyInvocation.InvocationName -ne '.') {
+    $packedExe = '@@OFFICE_CHAT_EXE@@'
+    if (-not $packedExe.StartsWith('@@')) {
+        $ErrorActionPreference = 'Stop'
+        Start-PackedOfficeChat $packedExe '@@OFFICE_CHAT_BRIDGE@@'
+        return
+    }
+}
+
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 if (-not ('OfficeChatToast' -as [type])) {
     Add-Type -WarningAction SilentlyContinue -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition @"

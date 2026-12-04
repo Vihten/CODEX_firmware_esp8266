@@ -21,12 +21,12 @@ try {
     $refs += @('WindowsBase','PresentationCore','PresentationFramework') | ForEach-Object { "/reference:$fx/WPF/$_" + '.dll' }
     $psDll = Join-Path $env:SystemRoot 'Microsoft.NET/assembly/GAC_MSIL/System.Management.Automation/v4.0_3.0.0.0__31bf3856ad364e35/System.Management.Automation.dll'
     $refs += "/reference:$psDll"
-    $files = @('Program.cs','MaterialIcons.cs','Common.cs','Composer.cs','Journal.cs','Conversation.cs','OfficeMap.cs') | ForEach-Object { (Get-Item -LiteralPath (Join-Path $PSScriptRoot $_)).FullName }
+    $files = @('Program.cs','MaterialIcons.cs','Motion.cs','AeroTheme.cs','Common.cs','Composer.cs','Journal.cs','Conversation.cs','OfficeMap.cs') | ForEach-Object { (Get-Item -LiteralPath (Join-Path $PSScriptRoot $_)).FullName }
     $bridge = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'Bridge.ps1'))
     $errors = $null
     [void][Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'Bridge.ps1'),[ref]$null,[ref]$errors)
     if (-not $bridge.Length -or $errors.Count) { throw "Invalid WPF bridge: $errors" }
-    & $csc /nologo /langversion:5 /target:winexe /platform:anycpu /optimize+ /codepage:65001 "/out:$exe" "/win32icon:$ico" @refs @files
+    & $csc /nologo /langversion:5 /target:winexe /platform:anycpu /optimize+ /codepage:65001 "/out:$exe" "/win32icon:$ico" "/resource:$PSScriptRoot/neo-aero.jpg,OfficeChat.NeoAero.jpg" @refs @files
     if ($LASTEXITCODE -ne 0) { throw "WPF compilation failed ($LASTEXITCODE)" }
     $wrapper = [IO.File]::ReadAllText((Join-Path $source 'agent_chat_ui.ps1'))
     foreach ($entry in @{OFFICE_CHAT_EXE=[IO.File]::ReadAllBytes($exe);OFFICE_CHAT_BRIDGE=$bridge}.GetEnumerator()) {

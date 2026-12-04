@@ -96,15 +96,34 @@ namespace OfficeChat {
             return label;
         }
 
+        static readonly FontFamily ReadingFace=new FontFamily("Segoe UI Variable Text, Segoe UI");
+        static readonly Brush JournalOpal=JournalWash("#FFFFFE","#EEF3FA",SystemColors.WindowBrush);
+        static readonly Brush JournalCobalt=JournalWash("#264EA3","#20356F",SystemColors.HighlightBrush);
+        static readonly Brush JournalEdge=JournalWash("#88C8CA","#B9A9D7",SystemColors.WindowTextBrush);
+        static readonly Brush JournalFileTint=Tone("#E4EFF7",SystemColors.WindowBrush);
+        static readonly Brush JournalTransferTint=Tone("#E3F1ED",SystemColors.WindowBrush);
+        static readonly Brush JournalTrack=Tone("#BBCFCC",SystemColors.ControlBrush);
+
+        static Brush JournalWash(string start,string end,Brush accessible) {
+            if(SystemParameters.HighContrast) return accessible;
+            var wash=new LinearGradientBrush((Color)ColorConverter.ConvertFromString(start),
+                (Color)ColorConverter.ConvertFromString(end),35);
+            wash.Freeze();
+            return wash;
+        }
+
         TextBox JournalBody(string text) {
-            return new TextBox {Text=text,IsReadOnly=true,AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,
+            return new TextBox {Text=text,FontFamily=ReadingFace,FontSize=15,IsReadOnly=true,AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,
                 Background=Brushes.Transparent,Foreground=Ink,BorderThickness=new Thickness(0),Padding=new Thickness(0),
                 IsReadOnlyCaretVisible=false,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
         }
 
 
 
-        readonly Brush journalOutgoing=Tone("#C5EFE6",SystemColors.WindowBrush);
+        Border ToastFrame(Panel content) {
+            return new Border {Child=content,Background=JournalOpal,
+                CornerRadius=new CornerRadius(18),BorderBrush=JournalEdge,BorderThickness=new Thickness(1)};
+        }
 
         // Keep the shared button's native input, automation and high-contrast template.
         void JournalActionFace(Button button) {
@@ -182,11 +201,13 @@ namespace OfficeChat {
             var glyph=JournalId(new System.Windows.Shapes.Path {
                 Data=MaterialIcons.Outline(item.Directory ? MaterialIcons.Folder : MaterialIcons.File),
                 Width=17,Height=17,Stretch=Stretch.Uniform,StrokeThickness=1.3,
-                VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(0,2,7,0),IsHitTestVisible=false
+                VerticalAlignment=VerticalAlignment.Center,IsHitTestVisible=false
             },item.Directory ? "FolderGlyph" : "FileGlyph");
             glyph.SetBinding(System.Windows.Shapes.Shape.StrokeProperty,new System.Windows.Data.Binding("Foreground"){Source=name});
-            DockPanel.SetDock(glyph,Dock.Left);
-            panel.Children.Add(glyph);
+            var iconPlate=new Border {Child=glyph,Width=26,Height=26,CornerRadius=new CornerRadius(8),
+                Background=JournalOpal,VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(0,1,6,0)};
+            DockPanel.SetDock(iconPlate,Dock.Left);
+            panel.Children.Add(iconPlate);
             var labels=new StackPanel {VerticalAlignment=VerticalAlignment.Center};
             labels.Children.Add(name);
             if(item.Size.HasValue) {
@@ -198,10 +219,21 @@ namespace OfficeChat {
             return panel;
         }
 
+        sealed class JournalFileRow : DockPanel {
+            protected override void OnRender(DrawingContext drawing) {
+                drawing.DrawRoundedRectangle(JournalFileTint,null,new Rect(RenderSize),9,9);
+            }
+        }
+
         FrameworkElement JournalFile(string id,JournalItem item) {
             var caption=JournalItemName(item);
-            if(!item.Actionable) {caption.ToolTip=item.Name; return caption;}
-            var row = new DockPanel { Margin=new Thickness(0,4,0,0), Background=Container };
+            if(!item.Actionable) {
+                caption.ToolTip=item.Name;
+                caption.SetValue(TextBlock.ForegroundProperty,Ink);
+                caption.SetValue(Panel.BackgroundProperty,JournalFileTint);
+                return caption;
+            }
+            var row = new JournalFileRow {Margin=new Thickness(0,3,0,1)};
             Func<string> path=delegate { return JournalFilePath(id,item); };
             var copy = JournalClipboardButton(item.Directory ? "Копіювати папку" : "Копіювати файл",delegate {
                 Clipboard.SetFileDropList(new StringCollection {path()});
@@ -280,7 +312,7 @@ namespace OfficeChat {
         FrameworkElement JournalFiles(JournalEntry msg,bool toast) {
             if(msg.Items.Length==1) return JournalFile(msg.Id,msg.Items[0]);
             var list=new JournalItemsList {ItemsSource=msg.Items,MaxHeight=toast ? Math.Min(240,SystemParameters.WorkArea.Height/3) : 210,
-                Background=Surface,Foreground=Ink,BorderThickness=new Thickness(0),MakeRow=item=>JournalFile(msg.Id,item)};
+                Background=Brushes.Transparent,Foreground=Ink,BorderThickness=new Thickness(0),MakeRow=item=>JournalFile(msg.Id,item)};
             VirtualizingPanel.SetScrollUnit(list,ScrollUnit.Pixel);
             ScrollViewer.SetHorizontalScrollBarVisibility(list,ScrollBarVisibility.Disabled);
             AutomationProperties.SetName(list,"Вкладення");
@@ -433,17 +465,16 @@ namespace OfficeChat {
             var window=MakeWindow(msg.Sender,320,100);
             window.WindowStyle=WindowStyle.None; window.ResizeMode=ResizeMode.NoResize;
             window.Topmost=true; window.ShowInTaskbar=false; window.ShowActivated=false;
-            window.SizeToContent=SizeToContent.Height;window.FontFamily=BodyFont;
+            window.SizeToContent=SizeToContent.Height;window.FontFamily=ReadingFace;
             window.AllowsTransparency=true;window.Background=Brushes.Transparent;
             window.WindowStartupLocation=WindowStartupLocation.Manual;
             JournalId(window,"IncomingToast");
-            var content=new StackPanel{Margin=new Thickness(12,8,12,8)};
-            window.Content=new Border{Child=content,Background=Surface,BorderBrush=Outline,
-                CornerRadius=new CornerRadius(16),BorderThickness=new Thickness(1)};
+            var content=new StackPanel{Margin=new Thickness(14,10,14,12)};
+            window.Content=ToastFrame(content);
             var body=JournalId(JournalBody(msg.Text),"ToastText");
             body.MaxHeight=Math.Min(150,SystemParameters.WorkArea.Height/3);
             body.VerticalScrollBarVisibility=ScrollBarVisibility.Auto;
-            body.Margin=new Thickness(1,1,1,3);
+            body.Margin=new Thickness(0,4,0,7);
             AutomationProperties.SetName(body,"Текст повідомлення");
             var header=new DockPanel();
             var close=ActionButton("×",window.Close);
@@ -495,7 +526,9 @@ namespace OfficeChat {
                     finally {sending=false;}
                 };
                 var send=JournalId(ActionButton("Надіслати",submit),"SendReply");
-                JournalActionFace(send);send.Width=32;send.Content=JournalGlyph(send,MaterialIcons.Send);
+                JournalActionFace(send);send.Width=36;send.Margin=new Thickness(4,0,0,0);
+                if(!SystemParameters.HighContrast) {send.Background=JournalCobalt; send.Foreground=OnAccent;}
+                send.Content=JournalGlyph(send,MaterialIcons.Send);
                 send.ToolTip="Надіслати";
                 send.IsEnabled=false; DockPanel.SetDock(send,Dock.Right);
                 var input=new Grid();
@@ -503,8 +536,12 @@ namespace OfficeChat {
                 hint.IsHitTestVisible=false;hint.VerticalAlignment=VerticalAlignment.Center;
                 input.Children.Add(hint);input.Children.Add(field);
                 editor.Children.Add(send);
-                editor.Children.Add(new Border {Child=input,Background=Container,BorderBrush=Outline,
-                    BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(12),Padding=new Thickness(10,2,8,2)});
+                var fieldFrame=new Border {Child=input,Background=JournalOpal,BorderBrush=Outline,
+                    BorderThickness=new Thickness(2),CornerRadius=new CornerRadius(9),Padding=new Thickness(9,1,7,1)};
+                field.IsKeyboardFocusedChanged+=delegate {
+                    fieldFrame.BorderBrush=field.IsKeyboardFocused ? SystemColors.HighlightBrush : Outline;
+                };
+                editor.Children.Add(fieldFrame);
                 field.TextChanged+=delegate {
                     send.IsEnabled=!String.IsNullOrWhiteSpace(field.Text);error.Text="";
                     hint.Visibility=field.Text.Length==0 ? Visibility.Visible : Visibility.Collapsed;
@@ -517,6 +554,7 @@ namespace OfficeChat {
                     window.Activate();field.Focus();Keyboard.Focus(field);
                 }),"ToastReply");
                 JournalActionFace(reply);reply.Padding=new Thickness(12,4,12,4);
+                if(!SystemParameters.HighContrast) reply.Background=JournalFileTint;
                 reply.HorizontalAlignment=HorizontalAlignment.Right;content.Children.Add(reply);
                 content.Children.Add(editor);content.Children.Add(error);
             }
@@ -527,10 +565,10 @@ namespace OfficeChat {
             var window=MakeWindow("Отримання вкладень",320,100);
             window.WindowStyle=WindowStyle.None; window.ResizeMode=ResizeMode.NoResize;
             window.Topmost=true; window.ShowInTaskbar=false; window.ShowActivated=false;
-            window.SizeToContent=SizeToContent.Height;window.FontFamily=BodyFont;
+            window.SizeToContent=SizeToContent.Height;window.FontFamily=ReadingFace;
             window.WindowStartupLocation=WindowStartupLocation.Manual;
             window.AllowsTransparency=true;window.Background=Brushes.Transparent;
-            var content=new DockPanel {Margin=new Thickness(12,8,12,8)};
+            var content=new DockPanel {Margin=new Thickness(14,10,14,12)};
             var close=ActionButton("Закрити",delegate {dismissedTransfers.Add(transfer.Id);window.Close();});
             JournalActionFace(close); close.Content=JournalGlyph(close,MaterialIcons.Close); close.Width=32; close.VerticalAlignment=VerticalAlignment.Top; close.ToolTip="Закрити";
             DockPanel.SetDock(close,Dock.Right); content.Children.Add(close);
@@ -538,12 +576,16 @@ namespace OfficeChat {
             var sender=JournalLabel(transfer.Sender,Ink); sender.FontWeight=FontWeights.SemiBold;
             labels.Children.Add(sender);
             toastProgress=JournalId(JournalLabel(transfer.Description,Muted),"ToastTransferProgress");
-            labels.Children.Add(toastProgress);
+            var progress=new StackPanel(); progress.Children.Add(toastProgress);
             toastTransferBar=new ProgressBar {Minimum=0,Maximum=100,Value=transfer.Percentage,IsIndeterminate=transfer.Indeterminate,
-                Height=4,Margin=new Thickness(0,6,0,2),Foreground=Accent,Background=Container};
+                Height=6,Margin=new Thickness(0,6,0,2),BorderThickness=new Thickness(0),
+                Foreground=JournalCobalt,Background=JournalTrack};
             AutomationProperties.SetName(toastTransferBar,"Отримано");
-            labels.Children.Add(toastTransferBar); content.Children.Add(labels);
-            window.Content=new Border {Child=content,CornerRadius=new CornerRadius(16),Background=Surface,BorderBrush=Outline,BorderThickness=new Thickness(1)};
+            progress.Children.Add(toastTransferBar);
+            labels.Children.Add(new Border {Child=progress,Background=JournalTransferTint,CornerRadius=new CornerRadius(9),
+                Padding=new Thickness(10,7,10,7),Margin=new Thickness(0,6,0,0)});
+            content.Children.Add(labels);
+            window.Content=ToastFrame(content);
             JournalId(window,"IncomingTransferToast");
             progressToastId=transfer.Id;
             window.Closed+=delegate {
@@ -571,6 +613,7 @@ namespace OfficeChat {
                 window.Close();
             };
             toastComposing=false;toastExpires=DateTime.UtcNow.AddSeconds(8);
+            Motion.Appear(window.Content as FrameworkElement,1,0,0,new Point(1,1),Motion.Quick,false,true);
             window.Show();inboxToast=window;
             AnchorToast(window,monitor);
         }

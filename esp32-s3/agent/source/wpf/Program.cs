@@ -204,19 +204,45 @@ namespace OfficeChat {
             items.Add(item);
             return item;
         }
+        sealed class TrayColors : Forms.ProfessionalColorTable {
+            public override Color ToolStripDropDownBackground {get{return Color.FromArgb(248,249,253);}}
+            public override Color MenuItemSelected {get{return Color.FromArgb(218,226,255);}}
+            public override Color MenuItemBorder {get{return MenuItemSelected;}}
+            public override Color MenuBorder {get{return Color.FromArgb(184,197,207);}}
+            public override Color SeparatorDark {get{return MenuBorder;}}
+            public override Color SeparatorLight {get{return ToolStripDropDownBackground;}}
+        }
+        sealed class TrayRenderer : Forms.ToolStripProfessionalRenderer {
+            public TrayRenderer(TrayColors colors) : base(colors) {RoundedEdges=false;}
+
+            protected override void OnRenderToolStripBackground(Forms.ToolStripRenderEventArgs e) {
+                var bounds=e.ToolStrip.ClientRectangle;
+                if(bounds.Width<=0 || bounds.Height<=0) return;
+                using(var light=new LinearGradientBrush(bounds,Color.White,Color.White,26f)) {
+                    light.InterpolationColors=new ColorBlend {
+                        Colors=new[] {Color.FromArgb(232,246,243),Color.White,Color.FromArgb(244,240,246)},
+                        Positions=new[] {0f,0.55f,1f}
+                    };
+                    e.Graphics.FillRectangle(light,bounds);
+                }
+            }
+            protected override void OnRenderImageMargin(Forms.ToolStripRenderEventArgs e) {
+                // The icon column shares the same continuous light as the menu labels.
+            }
+        }
         void BuildTray() {
-            // Reuse the wrapper's selection surface and native window corners.
-            var renderer=(Forms.ToolStripRenderer)Execute(s=>s.AddScript(
-                "[OfficeChatMenuRenderer]::new($chatColors.Soft,$chatColors.Line)"));
+            var colors=new TrayColors();
+            var renderer=new TrayRenderer(colors);
+            var corners=(Type)Execute(s=>s.AddScript("[OfficeChatTrayRenderer]"));
             var applyCorners=(Action<IntPtr,bool>)Delegate.CreateDelegate(typeof(Action<IntPtr,bool>),
-                renderer.GetType().Assembly.GetType("OfficeChatTrayRenderer").GetMethod("ApplyCorners"));
+                corners.GetMethod("ApplyCorners"));
             var systemRenderer=new Forms.ToolStripSystemRenderer();
             renderer.RenderItemImage+=DrawTrayGlyph;
             systemRenderer.RenderItemImage+=DrawTrayGlyph;
-            var canvas=(Color)Execute(s=>s.AddScript("$chatColors.Canvas"));
-            var ink=(Color)Execute(s=>s.AddScript("$chatColors.Ink"));
+            var canvas=colors.ToolStripDropDownBackground;
+            var ink=Color.FromArgb(32,40,61);
             var menu=new Forms.ContextMenuStrip {
-                AccessibleName="Офісний чат",ShowImageMargin=true,Padding=new Forms.Padding(6,8,6,8),
+                AccessibleName="Офісний чат",ShowImageMargin=true,Padding=new Forms.Padding(8,10,8,10),
                 Font=(Font)Execute(s=>s.AddScript("Get-ChatFont Body"))
             };
             AddAction(menu.Items,"Compose","Відкрити чат",MaterialIcons.Chat,OpenComposer);
@@ -250,8 +276,8 @@ namespace OfficeChat {
             menu.Opening+=delegate {style(menu);};
             extra.Opening+=delegate {style(extra);};
             appIcon=Icon.ExtractAssociatedIcon(System.Reflection.Assembly.GetExecutingAssembly().Location);
-            badgeFill=(Color)Execute(s=>s.AddScript("$chatColors.Accent"));
-            badgeInk=(Color)Execute(s=>s.AddScript("$chatColors.Surface"));
+            badgeFill=Color.FromArgb(169,66,64);
+            badgeInk=Color.White;
             tray=new Forms.NotifyIcon {Icon=appIcon,Text="Офісний чат",ContextMenuStrip=menu};
             tray.MouseClick+=delegate(object sender,Forms.MouseEventArgs e) {
                 if(e.Button==Forms.MouseButtons.Left) Guard(OpenComposer);

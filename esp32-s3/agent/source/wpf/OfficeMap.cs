@@ -25,13 +25,14 @@ namespace OfficeChat {
 
         void AddMapDesk(Grid grid,string name,int col,int row,int width,int height) {
             bool board=name=="Табло";
-            var button=new ToggleButton {Margin=new Thickness(4),Background=Surface,
-                BorderBrush=Outline,BorderThickness=new Thickness(1),
-                Padding=new Thickness(3),Template=ComposerTemplate(typeof(ToggleButton),board ? 18 : 12,true,false)};
-            if (board) {button.Width=118; button.Height=36;}
-            var face=new StackPanel {HorizontalAlignment=HorizontalAlignment.Center};
-            var title=new StackPanel {Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center};
-            var mark=ComposerIcon(MaterialIcons.Check,14);
+            var button=new ToggleButton {Margin=new Thickness(4),Background=AeroTheme.Pearl,
+                BorderBrush=opticalEdge,BorderThickness=new Thickness(0,1,0,0),
+                Padding=new Thickness(9,4,3,4),Template=ComposerTemplate(typeof(ToggleButton),board ? 10 : 16,true,false)};
+            if (board) {button.MaxWidth=150; button.Height=38;}
+            var alignment=board ? HorizontalAlignment.Center : HorizontalAlignment.Left;
+            var face=new StackPanel {HorizontalAlignment=alignment};
+            var title=new StackPanel {Orientation=Orientation.Horizontal,HorizontalAlignment=alignment};
+            var mark=ComposerIcon(MaterialIcons.Check,11);
             mark.Stroke=Ink;
             mark.Margin=new Thickness(0,0,4,0);
             mark.VerticalAlignment=VerticalAlignment.Center;
@@ -39,12 +40,12 @@ namespace OfficeChat {
                 Source=button,Converter=new BooleanToVisibilityConverter()});
             title.Children.Add(mark);
             var label=ComposerLabel(name,Ink);
-            label.FontWeight=FontWeights.Medium;
+            label.FontWeight=FontWeights.SemiBold;
             title.Children.Add(label);
             face.Children.Add(title);
             var detail=ComposerLabel("Поза мережею",Muted);
-            detail.FontSize=13;
-            detail.TextAlignment=TextAlignment.Center;
+            detail.FontSize=12;
+            detail.TextAlignment=TextAlignment.Left;
             detail.Margin=new Thickness(0,2,0,0);
             if (!board) face.Children.Add(detail);
             button.Content=face;
@@ -64,14 +65,14 @@ namespace OfficeChat {
         }
 
         void BuildOfficeMap(DockPanel footer) {
-            var mapPage=new StackPanel {Margin=new Thickness(8)};
+            var mapPage=new StackPanel {Margin=new Thickness(8,10,8,8)};
             officeMap=new ScrollViewer {Content=mapPage,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
             ComposerId(officeMap,"OfficeMap");
-            var header=new DockPanel {Height=40,Margin=new Thickness(6,0,0,0)};
+            var header=new DockPanel {MinHeight=46,Margin=new Thickness(3,0,0,4)};
             mapPage.Children.Add(header);
             var heading=ComposerLabel("Оберіть отримувачів",Ink);
-            heading.FontSize=17;
+            heading.FontSize=22;
             heading.FontWeight=FontWeights.SemiBold;
             header.Children.Add(heading);
             var grid=new Grid();
@@ -89,8 +90,8 @@ namespace OfficeChat {
             AddMapDesk(grid,"Олег",6,0,1,2);
             var mapScroll=new ScrollViewer {HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,
                 VerticalScrollBarVisibility=ScrollBarVisibility.Disabled};
-            var deskFrame=new Border {Child=grid,Padding=new Thickness(6),Height=156,MinWidth=540,
-                CornerRadius=new CornerRadius(14),Background=Canvas};
+            var deskFrame=new Border {Child=grid,Padding=new Thickness(4),Height=166,MinWidth=540,
+                CornerRadius=new CornerRadius(20),Background=Brushes.Transparent,BorderBrush=opticalEdge,BorderThickness=new Thickness(0,1,0,0)};
             deskFrame.SetBinding(FrameworkElement.WidthProperty,new System.Windows.Data.Binding("ActualWidth") {Source=mapScroll});
             mapScroll.Content=deskFrame;
             mapPage.Children.Add(mapScroll);
@@ -102,20 +103,21 @@ namespace OfficeChat {
             ComposerId(mapPeers,"MapAllPeers");
             ComposerId(mapEveryone,"MapAllWithBoard");
             foreach (var chip in new[] {mapPeers,mapEveryone}) {
-                chip.Template=ComposerTemplate(typeof(Button),17.5,false,false);
+                chip.Template=ComposerTemplate(typeof(Button),10,false,false);
                 chip.Width=chip==mapPeers ? 76 : 134;
                 chip.Height=36;
                 chip.Padding=new Thickness(6,3,6,3);
                 chip.Foreground=SystemParameters.HighContrast ? Ink : Accent;
-                chip.Background=Surface;
-                chip.BorderThickness=new Thickness(1);
+                chip.Background=AeroTheme.Pearl;
+                chip.BorderBrush=opticalEdge;
+                chip.BorderThickness=new Thickness(0,1,0,0);
                 chip.Margin=new Thickness(2,0,6,0);
                 mapGroups.Children.Add(chip);
             }
             mapWrite=ActionButton("Написати",delegate {ExpandMapEditor();});
-            mapWrite.Template=ComposerTemplate(typeof(Button),24,false,true);
+            mapWrite.Template=ComposerTemplate(typeof(Button),13,false,true);
             mapWrite.ContentTemplate=ComposerActionFace(MaterialIcons.Chat);
-            mapWrite.Background=Accent;
+            mapWrite.Background=AeroTheme.Lagoon;
             mapWrite.Foreground=OnAccent;
             mapWrite.Width=132; mapWrite.Height=46;
             mapWrite.BorderThickness=new Thickness(0);
@@ -139,8 +141,9 @@ namespace OfficeChat {
                 bool self=id.Length>0 && id==Detail(roster,"self_id");
                 if (self) desk.Binding.Eligible=false;
                 desk.Detail.Text=self ? "Ваш стіл" : status.Length>0 ? status : "Поза мережею";
-                desk.Button.BorderBrush=self ? Accent : Outline;
-                desk.Button.BorderThickness=new Thickness(self ? 2 : 1);
+                desk.Button.Tag=self ? "OwnDesk" : null;
+                desk.Button.BorderBrush=self ? Accent : opticalEdge;
+                desk.Button.BorderThickness=self ? new Thickness(2,0,0,0) : new Thickness(0,1,0,0);
                 AutomationProperties.SetName(desk.Button,desk.Name+" · "+desk.Detail.Text);
                 ComposerId(desk.Button,id.Length>0 ? "MapSeat"+id : "MapDesk"+desk.Name);
             }
@@ -228,10 +231,10 @@ namespace OfficeChat {
         }
 
         void UpdateBroadcastNavigation() {
-            broadcast.Template=ComposerTemplate(typeof(Button),18,false,showingMap);
-            broadcast.Background=showingMap ? Accent : Surface;
+            broadcast.Template=ComposerTemplate(typeof(Button),12,false,showingMap);
+            broadcast.Background=showingMap ? AeroTheme.Lagoon : AeroTheme.Pearl;
             broadcast.Foreground=showingMap ? OnAccent : SystemParameters.HighContrast ? Ink : Accent;
-            broadcast.BorderThickness=new Thickness(showingMap ? 0 : 1);
+            broadcast.BorderThickness=new Thickness(0);
             AutomationProperties.SetItemStatus(broadcast,showingMap ? "Відкрито" : "");
         }
 
@@ -241,6 +244,7 @@ namespace OfficeChat {
             UpdateBroadcastNavigation();
             officeMap.Visibility=map ? Visibility.Visible : Visibility.Collapsed;
             conversationSurface.Visibility=map ? Visibility.Collapsed : Visibility.Visible;
+            if (composerWindow.IsVisible) Motion.Reveal(map ? (FrameworkElement)officeMap : conversationSurface);
             if (map) {
                 ConversationId=draftConversation;
                 mapExpanded=HasComposerDraft() || composerSelection.Count>0;

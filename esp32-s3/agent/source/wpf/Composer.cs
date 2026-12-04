@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -88,16 +88,58 @@ namespace OfficeChat {
                 VerticalAlignment=VerticalAlignment.Center};
         }
 
-        // One border renders each interaction state, keeping desk labels fixed while the outline changes.
+        readonly Brush opticalEdge=Tone("#BCFFFFFF",SystemColors.WindowTextBrush);
+
+
+        static Brush PrismAccent() {
+            if (SystemParameters.HighContrast) return SystemColors.HighlightBrush;
+            var prism=new LinearGradientBrush {StartPoint=new Point(0,0),EndPoint=new Point(0,1)};
+            prism.GradientStops.Add(new GradientStop(Color.FromRgb(84,206,218),0));
+            prism.GradientStops.Add(new GradientStop(Color.FromRgb(79,88,209),0.52));
+            prism.GradientStops.Add(new GradientStop(Color.FromRgb(166,117,213),1));
+            prism.Freeze();
+            return prism;
+        }
+        static readonly Brush selectionPrism=PrismAccent();
+
         ControlTemplate ComposerTemplate(Type type, double radius, bool desk, bool primary) {
             var template=new ControlTemplate(type);
+            var panel=new FrameworkElementFactory(typeof(Grid),"Root");
+            panel.SetValue(UIElement.RenderTransformOriginProperty,new Point(0.5,0.5));
+            panel.SetValue(UIElement.RenderTransformProperty,new ScaleTransform(1,1));
             var frame=new FrameworkElementFactory(typeof(Border),"Frame");
             frame.SetValue(Border.CornerRadiusProperty,new CornerRadius(radius));
             frame.SetValue(Border.BackgroundProperty,new TemplateBindingExtension(Control.BackgroundProperty));
             frame.SetValue(Border.BorderBrushProperty,new TemplateBindingExtension(Control.BorderBrushProperty));
             frame.SetValue(Border.BorderThicknessProperty,new TemplateBindingExtension(Control.BorderThicknessProperty));
-            var panel=new FrameworkElementFactory(typeof(Grid));
             panel.AppendChild(frame);
+            // State layers cross-fade over the resting frame, so hover, press and selection never snap.
+            if (desk) {
+                var pick=new FrameworkElementFactory(typeof(Border),"Pick");
+                pick.SetValue(Border.CornerRadiusProperty,new CornerRadius(radius));
+                pick.SetValue(Border.BackgroundProperty,AeroTheme.Ice);
+                var glint=new FrameworkElementFactory(typeof(Border));
+                glint.SetValue(Border.BackgroundProperty,selectionPrism);
+                glint.SetValue(Border.CornerRadiusProperty,new CornerRadius(2));
+                glint.SetValue(FrameworkElement.HorizontalAlignmentProperty,HorizontalAlignment.Left);
+                glint.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);
+                glint.SetValue(FrameworkElement.WidthProperty,3.0);
+                glint.SetValue(FrameworkElement.HeightProperty,18.0);
+                glint.SetValue(FrameworkElement.MarginProperty,new Thickness(2,0,0,0));
+                pick.AppendChild(glint);
+                pick.SetValue(UIElement.OpacityProperty,0.0);
+                pick.SetValue(UIElement.IsHitTestVisibleProperty,false);
+                panel.AppendChild(pick);
+            }
+            var tint=primary ? Tone("#000000",SystemColors.HighlightBrush) : Tone("#343E86",SystemColors.WindowBrush);
+            foreach (string layer in new[] {"HoverLayer","PressLayer"}) {
+                var wash=new FrameworkElementFactory(typeof(Border),layer);
+                wash.SetValue(Border.CornerRadiusProperty,new CornerRadius(radius));
+                wash.SetValue(Border.BackgroundProperty,tint);
+                wash.SetValue(UIElement.OpacityProperty,0.0);
+                wash.SetValue(UIElement.IsHitTestVisibleProperty,false);
+                panel.AppendChild(wash);
+            }
             var face=new FrameworkElementFactory(typeof(ContentPresenter),"Face");
             face.SetValue(ContentPresenter.RecognizesAccessKeyProperty,true);
             face.SetValue(FrameworkElement.MarginProperty,new TemplateBindingExtension(Control.PaddingProperty));
@@ -109,41 +151,37 @@ namespace OfficeChat {
             ring.SetValue(Border.CornerRadiusProperty,new CornerRadius(radius));
             ring.SetValue(Border.BorderThicknessProperty,new Thickness(2));
             ring.SetValue(Border.BorderBrushProperty,primary
-                ? Tone("#FFFFFF",SystemColors.HighlightTextBrush) : Tone("#005149",SystemColors.WindowTextBrush));
+                ? Tone("#FFFFFF",SystemColors.HighlightTextBrush) : Tone("#35439B",SystemColors.WindowTextBrush));
             ring.SetValue(FrameworkElement.MarginProperty,new Thickness(2));
             ring.SetValue(UIElement.IsHitTestVisibleProperty,false);
             ring.SetValue(UIElement.VisibilityProperty,Visibility.Hidden);
             panel.AppendChild(ring);
             template.VisualTree=panel;
             var hover=new Trigger {Property=UIElement.IsMouseOverProperty,Value=true};
-            hover.Setters.Add(new Setter(Border.BackgroundProperty,
-                Tone(primary ? "#005A51" : "#E5F2EF",primary ? SystemColors.HighlightBrush : SystemColors.WindowBrush),"Frame"));
+            Motion.Fade(hover,"HoverLayer",primary ? 0.14 : 0.08,Motion.Quick,Motion.Standard);
             template.Triggers.Add(hover);
             if (desk) {
                 var selected=new Trigger {Property=ToggleButton.IsCheckedProperty,Value=true};
-                selected.Setters.Add(new Setter(Border.BackgroundProperty,Tone("#CCE8E2",SystemColors.WindowBrush),"Frame"));
-                selected.Setters.Add(new Setter(Border.BorderBrushProperty,Accent,"Frame"));
-                selected.Setters.Add(new Setter(Border.BorderThicknessProperty,new Thickness(2),"Frame"));
+                Motion.Fade(selected,"Pick",1,150,Motion.Standard);
                 template.Triggers.Add(selected);
-                var selectedHover=new MultiTrigger();
-                selectedHover.Conditions.Add(new Condition(ToggleButton.IsCheckedProperty,true));
-                selectedHover.Conditions.Add(new Condition(UIElement.IsMouseOverProperty,true));
-                selectedHover.Setters.Add(new Setter(Border.BackgroundProperty,Tone("#BFDCD6",SystemColors.WindowBrush),"Frame"));
-                template.Triggers.Add(selectedHover);
             }
             var pressed=new Trigger {Property=ButtonBase.IsPressedProperty,Value=true};
-            pressed.Setters.Add(new Setter(Border.BackgroundProperty,Tone(primary ? "#004C44" : "#C8DFDA",
-                primary ? SystemColors.HighlightBrush : SystemColors.WindowBrush),"Frame"));
-            pressed.Setters.Add(new Setter(Border.BorderBrushProperty,Accent,"Frame"));
+            Motion.Fade(pressed,"PressLayer",primary ? 0.16 : 0.1,60,260);
+            Motion.Dip(pressed,"Root",radius>=12 ? 0.97 : 0.94);
             template.Triggers.Add(pressed);
             var focus=new Trigger {Property=UIElement.IsKeyboardFocusedProperty,Value=true};
             focus.Setters.Add(new Setter(UIElement.VisibilityProperty,Visibility.Visible,"FocusRing"));
             template.Triggers.Add(focus);
             var disabled=new Trigger {Property=UIElement.IsEnabledProperty,Value=false};
-            disabled.Setters.Add(new Setter(Border.BackgroundProperty,desk ? Canvas :
-                radius<=4 ? Brushes.Transparent : Tone("#DFE5E4",SystemColors.ControlBrush),"Frame"));
-            if (!desk) disabled.Setters.Add(new Setter(TextBlock.ForegroundProperty,Tone("#54615E",SystemColors.GrayTextBrush),"Face"));
+            disabled.Setters.Add(new Setter(Border.BackgroundProperty,desk ? Tone("#E4EDF0F7",SystemColors.ControlBrush) :
+                radius<=4 ? Brushes.Transparent : Tone("#90E3E6F1",SystemColors.ControlBrush),"Frame"));
+            if (!desk) disabled.Setters.Add(new Setter(TextBlock.ForegroundProperty,Tone("#506078",SystemColors.GrayTextBrush),"Face"));
             template.Triggers.Add(disabled);
+            if (desk) {
+                var ownDesk=new Trigger {Property=FrameworkElement.TagProperty,Value="OwnDesk"};
+                ownDesk.Setters.Add(new Setter(Border.BackgroundProperty,AeroTheme.Pearl,"Frame"));
+                template.Triggers.Add(ownDesk);
+            }
             return template;
         }
 
@@ -166,7 +204,9 @@ namespace OfficeChat {
             button.Margin=new Thickness(1,0,1,0);
             button.VerticalAlignment=VerticalAlignment.Top;
             button.ToolTip=label;
-            var icon=ComposerIcon(geometry,18);
+            button.Foreground=Ink;
+            button.Template=ComposerTemplate(typeof(Button),10,false,false);
+            var icon=ComposerIcon(geometry,16);
             icon.SetBinding(System.Windows.Shapes.Shape.StrokeProperty,new System.Windows.Data.Binding {
                 Source=icon,Path=new PropertyPath(TextBlock.ForegroundProperty)});
             button.Content=icon;
@@ -177,6 +217,22 @@ namespace OfficeChat {
             return new System.Windows.Shapes.Path {Data=MaterialIcons.Outline(geometry),Width=size,Height=size,
                 Stretch=Stretch.Uniform,StrokeThickness=1.7,StrokeStartLineCap=PenLineCap.Round,
                 StrokeEndLineCap=PenLineCap.Round,StrokeLineJoin=PenLineJoin.Round,IsHitTestVisible=false};
+        }
+
+        // The round send control carries the glyph alone. Its accessible name stays on the button.
+        static DataTemplate ComposerGlyphFace(string geometry) {
+            var icon=new FrameworkElementFactory(typeof(System.Windows.Shapes.Path));
+            icon.SetValue(System.Windows.Shapes.Path.DataProperty,MaterialIcons.Outline(geometry));
+            icon.SetValue(System.Windows.Shapes.Shape.StretchProperty,Stretch.Uniform);
+            icon.SetValue(System.Windows.Shapes.Shape.StrokeThicknessProperty,2.2);
+            icon.SetValue(System.Windows.Shapes.Shape.StrokeLineJoinProperty,PenLineJoin.Round);
+            icon.SetValue(System.Windows.Shapes.Shape.StrokeStartLineCapProperty,PenLineCap.Round);
+            icon.SetValue(System.Windows.Shapes.Shape.StrokeEndLineCapProperty,PenLineCap.Round);
+            icon.SetBinding(System.Windows.Shapes.Shape.StrokeProperty,new System.Windows.Data.Binding {
+                RelativeSource=System.Windows.Data.RelativeSource.Self,Path=new PropertyPath(TextBlock.ForegroundProperty)});
+            icon.SetValue(FrameworkElement.WidthProperty,16.0);
+            icon.SetValue(FrameworkElement.HeightProperty,16.0);
+            return new DataTemplate {VisualTree=icon};
         }
 
         static DataTemplate ComposerActionFace(string geometry,bool selectionMark=false) {
@@ -214,8 +270,8 @@ namespace OfficeChat {
         }
 
         ToggleButton ComposerRosterButton(string id) {
-            var button=new ToggleButton {Margin=new Thickness(0,2,0,2), Background=Surface, Foreground=Ink,
-                BorderBrush=Canvas, BorderThickness=new Thickness(1), MinHeight=40,
+            var button=new ToggleButton {Margin=new Thickness(0,2,0,2), Background=Brushes.Transparent, Foreground=Ink,
+                BorderBrush=Brushes.Transparent, BorderThickness=new Thickness(1), MinHeight=40,
                 Padding=new Thickness(1),Template=ComposerTemplate(typeof(ToggleButton),18,true,false)};
             ComposerId(button,id=="all" ? "SeatAll" : "Seat"+id);
             RoutedEventHandler choose=delegate {
@@ -229,18 +285,35 @@ namespace OfficeChat {
             return button;
         }
 
+        // A soft top light gives the flat agent color some depth without changing the color itself.
+        static FrameworkElement AvatarFace(TextBlock initial) {
+            if (SystemParameters.HighContrast) return initial;
+            var light=new LinearGradientBrush(Color.FromArgb(70,255,255,255),Color.FromArgb(0,255,255,255),90);
+            light.Freeze();
+            var face=new Grid();
+            face.Children.Add(new Border {Background=light,CornerRadius=new CornerRadius(16),IsHitTestVisible=false});
+            face.Children.Add(initial);
+            return face;
+        }
+
         ComposerSeat AddComposerSeat(string id) {
             var seat=new ComposerSeat {Id=id,Button=ComposerRosterButton(id),Title=ComposerLabel("",Ink),
                 Caption=ComposerLabel("",Muted),Unread=ComposerLabel("",Accent)};
-            var row=new DockPanel {Margin=new Thickness(8,5,8,5)};
+            var row=new DockPanel {Margin=new Thickness(9,7,6,7)};
             seat.Initial=ComposerLabel("",OnAccent);
             seat.Initial.FontWeight=FontWeights.SemiBold;
             seat.Initial.HorizontalAlignment=HorizontalAlignment.Center;
-            seat.Color=new Border {Width=26, Height=26, CornerRadius=new CornerRadius(13),Child=seat.Initial,
-                Margin=new Thickness(0,0,8,0), VerticalAlignment=VerticalAlignment.Center};
+            seat.Color=new Border {Width=32, Height=32, CornerRadius=new CornerRadius(16),Child=AvatarFace(seat.Initial),
+                Margin=new Thickness(0,0,9,0), VerticalAlignment=VerticalAlignment.Center};
             row.Children.Add(seat.Color);
-            DockPanel.SetDock(seat.Unread,Dock.Right);
-            row.Children.Add(seat.Unread);
+            seat.Unread.Foreground=Ink;
+            seat.Unread.FontSize=11;
+            seat.Unread.FontWeight=FontWeights.SemiBold;
+            seat.Unread.HorizontalAlignment=HorizontalAlignment.Center;
+            var badge=new Border {Child=seat.Unread,Background=AeroTheme.Meadow,CornerRadius=new CornerRadius(9),MinWidth=18,Height=18,
+                Padding=new Thickness(5,0,5,0),VerticalAlignment=VerticalAlignment.Center,Visibility=Visibility.Collapsed};
+            DockPanel.SetDock(badge,Dock.Right);
+            row.Children.Add(badge);
             var labels=new StackPanel();
             seat.Title.FontWeight=FontWeights.SemiBold;
             seat.Caption.FontSize=12;
@@ -268,20 +341,22 @@ namespace OfficeChat {
             root.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(3,GridUnitType.Star)});
             var rail=new DockPanel();
             AutomationProperties.SetName(rail,"Навігація розмовами");
-            root.Children.Add(new Border {Background=Surface,CornerRadius=new CornerRadius(16),Child=rail,
-                Padding=new Thickness(2,4,2,4),Margin=new Thickness(0,0,6,0)});
+            root.Children.Add(new Border {Background=AeroTheme.Glass,CornerRadius=new CornerRadius(22),Child=rail,
+                BorderBrush=opticalEdge,BorderThickness=new Thickness(1,1,0,0),
+                Padding=new Thickness(2,6,2,6),Margin=new Thickness(0,0,8,0)});
             var rosterHeader=ComposerLabel("Розмови",Ink);
-            rosterHeader.Margin=new Thickness(10,8,8,4);
+            rosterHeader.FontSize=19;
+            rosterHeader.Margin=new Thickness(12,6,8,10);
             rosterHeader.FontWeight=FontWeights.SemiBold;
             DockPanel.SetDock(rosterHeader,Dock.Top);
             rail.Children.Add(rosterHeader);
             broadcast=ActionButton("Нова розсилка",OpenOfficeMap);
             ComposerId(broadcast,"NewBroadcast");
             broadcast.Padding=new Thickness(3);
-            broadcast.ContentTemplate=ComposerActionFace(MaterialIcons.Network);
+            broadcast.ContentTemplate=ComposerActionFace(MaterialIcons.Compose);
             UpdateBroadcastNavigation();
             broadcast.MinHeight=36;
-            broadcast.Margin=new Thickness(6,2,6,8);
+            broadcast.Margin=new Thickness(5,0,5,10);
             DockPanel.SetDock(broadcast,Dock.Top);
             rail.Children.Add(broadcast);
             composerRoster=new StackPanel {Margin=new Thickness(4)};
@@ -289,8 +364,8 @@ namespace OfficeChat {
                 HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled});
             composerAll=ComposerRosterButton("all");
             composerGroupTitle=ComposerLabel("Усі",Ink);
-            var groupRow=new DockPanel {Margin=new Thickness(8,5,8,5)};
-            groupRow.Children.Add(new Border {Width=26,Height=26,CornerRadius=new CornerRadius(13),Background=Canvas,
+            var groupRow=new DockPanel {Margin=new Thickness(9,7,6,7)};
+            groupRow.Children.Add(new Border {Width=32,Height=32,CornerRadius=new CornerRadius(13),Background=AeroTheme.Ice,
                 Margin=new Thickness(0,0,8,0),Child=GroupIcon(Accent)});
             groupRow.Children.Add(composerGroupTitle);
             composerAll.Content=groupRow;
@@ -299,7 +374,7 @@ namespace OfficeChat {
             Grid.SetColumn(right,1);
             root.Children.Add(right);
             composerHeading=ComposerLabel("",Ink);
-            composerHeading.FontSize=18;
+            composerHeading.FontSize=22;
             composerHeading.FontWeight=FontWeights.SemiBold;
             var chatHeader=new DockPanel {Margin=new Thickness(10,6,8,8)};
             ComposerId(chatHeader,"ConversationHeader");
@@ -322,22 +397,27 @@ namespace OfficeChat {
             conversationSurface=new DockPanel();
             DockPanel.SetDock(chatHeader,Dock.Top);
             conversationSurface.Children.Add(chatHeader);
-            var page=new StackPanel {Background=Surface};
+            var page=new StackPanel();
             var bottom=new ScrollViewer {Content=page,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
             composerWindow.SizeChanged+=delegate {bottom.MaxHeight=Math.Max(130,composerWindow.ActualHeight*0.48);};
-            DockPanel.SetDock(bottom,Dock.Bottom);
-            right.Children.Add(bottom);
+            var shelf=new Border {Child=bottom,Background=AeroTheme.Glass,BorderBrush=opticalEdge,
+                BorderThickness=new Thickness(1,1,0,0),CornerRadius=new CornerRadius(22),
+                Padding=new Thickness(4,4,4,2),Margin=new Thickness(2,8,2,2)};
+            DockPanel.SetDock(shelf,Dock.Bottom);
+            right.Children.Add(shelf);
             conversationSurface.Children.Add(BuildConversationPane());
+            // The window supplies one continuous wallpaper behind the header, thread and composer.
+            threadPane.Background=Brushes.Transparent;
             var views=new Grid();
             views.Children.Add(conversationSurface);
             right.Children.Add(views);
-            composerEditor=new StackPanel {Background=Surface,Margin=new Thickness(3)};
+            composerEditor=new StackPanel {Margin=new Thickness(3)};
             page.Children.Add(composerEditor);
             var field=new DockPanel();
-            var fieldFrame=new Border {Child=field,CornerRadius=new CornerRadius(8),Background=Surface,
-                Padding=new Thickness(6,3,3,3),Margin=new Thickness(8,4,6,3),
-                BorderBrush=Outline,BorderThickness=new Thickness(1)};
+            var fieldFrame=new Border {Child=field,CornerRadius=new CornerRadius(10),Background=Brushes.Transparent,
+                Padding=new Thickness(10,3,5,3),Margin=new Thickness(8,4,6,3),
+                BorderBrush=opticalEdge,BorderThickness=new Thickness(0,0,0,1)};
             composerEditor.Children.Add(fieldFrame);
             var glyphs=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Top};
             DockPanel.SetDock(glyphs,Dock.Right);
@@ -346,7 +426,7 @@ namespace OfficeChat {
             field.Children.Add(input);
             composerText=new TextBox {AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,MinLines=1,MaxLines=5,
                 MaxLength=262144,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Padding=new Thickness(3,3,3,2),
-                Margin=new Thickness(0),BorderThickness=new Thickness(0),Background=Surface,Foreground=Ink,
+                Margin=new Thickness(0),BorderThickness=new Thickness(0),Background=Brushes.Transparent,Foreground=Ink,
                 VerticalAlignment=VerticalAlignment.Center,FontSize=14};
             ComposerId(composerText,"MessageText");
             AutomationProperties.SetName(composerText,"Повідомлення");
@@ -379,12 +459,12 @@ namespace OfficeChat {
                     if (paths!=null) ChooseComposerSources(paths);
                 }
             };
-            composerFiles=new StackPanel {Background=Container};
+            composerFiles=new StackPanel();
             composerEditor.Children.Add(new ScrollViewer {Content=composerFiles,MaxHeight=110,
                 HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
 
-            composerText.GotKeyboardFocus+=delegate {fieldFrame.BorderBrush=Accent;fieldFrame.BorderThickness=new Thickness(2);fieldFrame.Padding=new Thickness(5,2,2,2);};
-            composerText.LostKeyboardFocus+=delegate {fieldFrame.BorderBrush=Outline;fieldFrame.BorderThickness=new Thickness(1);fieldFrame.Padding=new Thickness(6,3,3,3);};
+            composerText.GotKeyboardFocus+=delegate {fieldFrame.BorderBrush=Accent;};
+            composerText.LostKeyboardFocus+=delegate {fieldFrame.BorderBrush=opticalEdge;};
             composerAttach=ComposerGlyph("Додати файли…",MaterialIcons.Attach,delegate {
                 var picker=new OpenFileDialog {Multiselect=true,CheckFileExists=true};
                 if (picker.ShowDialog(composerWindow)==true) ChooseComposerSources(picker.FileNames);
@@ -420,7 +500,7 @@ namespace OfficeChat {
             var footer=new DockPanel {MinHeight=52,Margin=new Thickness(3,3,3,0)};
             page.Children.Add(footer);
             composerBoard=new CheckBox {Content="На табло",Foreground=Ink,VerticalAlignment=VerticalAlignment.Center,
-                Background=Surface,BorderBrush=Outline,BorderThickness=new Thickness(1),MinHeight=32,
+                Background=AeroTheme.Pearl,BorderBrush=opticalEdge,BorderThickness=new Thickness(0,1,0,0),MinHeight=32,
                 ContentTemplate=ComposerActionFace(MaterialIcons.Check,true),Padding=new Thickness(8,3,8,3),
                 Template=ComposerTemplate(typeof(CheckBox),8,true,false),
                 Margin=new Thickness(6,0,8,0)};
@@ -436,14 +516,19 @@ namespace OfficeChat {
             footer.Children.Add(composerBoard);
             composerSend=ActionButton("Надіслати",SendComposer);
             ComposerId(composerSend,"SendMessage");
-            composerSend.ToolTip="Ctrl+Enter";
             AutomationProperties.SetAcceleratorKey(composerSend,"Ctrl+Enter");
-            composerSend.Template=ComposerTemplate(typeof(Button),20,false,true);
-            composerSend.ContentTemplate=ComposerActionFace(MaterialIcons.Send);
-            composerSend.Padding=new Thickness(4,2,4,2);
-            composerSend.Width=100;
-            composerSend.Height=36;
-            composerSend.Background=Accent;
+            composerSend.Template=ComposerTemplate(typeof(Button),13,false,true);
+            composerSend.ContentTemplate=ComposerGlyphFace(MaterialIcons.ArrowUp);
+            composerSend.Padding=new Thickness(0);
+            composerSend.Width=38;
+            composerSend.Height=38;
+            composerSend.Margin=new Thickness(2,2,8,2);
+            composerSend.ToolTip="Надіслати · Ctrl+Enter";
+            composerSend.IsEnabledChanged+=delegate {
+                if (composerSend.IsEnabled && composerSend.IsVisible)
+                    Motion.Appear(composerSend,0.8,0,0,new Point(0.5,0.5),Motion.Emphasis,true,false);
+            };
+            composerSend.Background=AeroTheme.Lagoon;
             composerSend.Foreground=OnAccent;
             composerSend.BorderThickness=new Thickness(0);
             DockPanel.SetDock(composerSend,Dock.Right);
@@ -508,6 +593,7 @@ namespace OfficeChat {
         }
 
         void ShowComposerWindow() {
+            if (!composerWindow.IsVisible) Motion.Reveal(composerWindow.Content as FrameworkElement);
             composerWindow.Show();
             BringForward(composerWindow);
             if (!composerLoaded) LoadComposer(false);
@@ -684,7 +770,7 @@ namespace OfficeChat {
             bool group=ConversationId=="all";
             bool showAvatar=group || current!=null;
             headerAvatar.Visibility=showAvatar ? Visibility.Visible : Visibility.Collapsed;
-            headerAvatar.Background=group ? Canvas : current!=null && current.Color!=null ? current.Color.Background : Accent;
+            headerAvatar.Background=group ? AeroTheme.Ice : current!=null && current.Color!=null ? current.Color.Background : Accent;
             headerAvatar.Child=group ? headerGroupIcon : headerInitial;
             headerInitial.Text=current!=null && current.Initial!=null ? current.Initial.Text : "";
             headerStatus.Text=group ? "Групова розмова" : current!=null ? current.Status : "";
@@ -1002,7 +1088,13 @@ namespace OfficeChat {
                 } else {seat.Color.Background=Accent; seat.Color.Tag=null;}
                 int unread;
                 if (!Int32.TryParse(Detail(row,"unread"),out unread)) unread=ConversationUnreadCount(id);
-                seat.Unread.Text=unread>0 ? unread.ToString() : "";
+                string count=unread>0 ? unread.ToString() : "";
+                var badge=seat.Unread.Parent as Border;
+                if (badge!=null && seat.Unread.Text!=count) {
+                    badge.Visibility=unread>0 ? Visibility.Visible : Visibility.Collapsed;
+                    if (unread>0) Motion.Appear(badge,0.4,0,0,new Point(0.5,0.5),Motion.Emphasis,true,true);
+                }
+                seat.Unread.Text=count;
                 AutomationProperties.SetName(seat.Button,seat.Name+" · "+seat.Status+
                     (unread>0 ? " · Непрочитані: "+unread : ""));
             }

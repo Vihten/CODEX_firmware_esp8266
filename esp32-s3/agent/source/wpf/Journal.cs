@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Collections.Specialized;
@@ -9,19 +9,26 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation;
+using System.Text;
+
 using System.Windows.Controls;
+
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Threading;
 
 namespace OfficeChat {
     partial class ChatApp {
         Window inboxToast;
+        bool replacingToast;
         TextBlock toastProgress;
         long progressRevision=Int64.MinValue;
         string progressToastId;
         ProgressBar toastTransferBar;
+        TransferIndicator toastTransferIndicator;
         List<IncomingTransfer> transfers=new List<IncomingTransfer>();
         readonly HashSet<string> dismissedTransfers=new HashSet<string>();
         string shownPending;
@@ -96,13 +103,16 @@ namespace OfficeChat {
             return label;
         }
 
-        static readonly FontFamily ReadingFace=new FontFamily("Segoe UI Variable Text, Segoe UI");
-        static readonly Brush JournalOpal=JournalWash("#FFFFFE","#EEF3FA",SystemColors.WindowBrush);
-        static readonly Brush JournalCobalt=JournalWash("#264EA3","#20356F",SystemColors.HighlightBrush);
-        static readonly Brush JournalEdge=JournalWash("#88C8CA","#B9A9D7",SystemColors.WindowTextBrush);
-        static readonly Brush JournalFileTint=Tone("#E4EFF7",SystemColors.WindowBrush);
-        static readonly Brush JournalTransferTint=Tone("#E3F1ED",SystemColors.WindowBrush);
-        static readonly Brush JournalTrack=Tone("#BBCFCC",SystemColors.ControlBrush);
+        static readonly FontFamily ReadingFace=new FontFamily("Segoe UI Variable Text, Segoe UI, Segoe UI Emoji, Segoe UI Symbol");
+        // Keep notification surfaces on the same light sky / marine material system as the shell.
+        // These are shared brushes rather than a second lavender palette so toast, files and
+        // transfer progress retain the same contrast and depth as the conversation window.
+        static readonly Brush JournalOpal=AeroTheme.Glass;
+        static readonly Brush JournalCobalt=AeroTheme.LagoonGlass;
+        static readonly Brush JournalEdge=Tone("#79AEBB",SystemColors.WindowTextBrush);
+        static readonly Brush JournalFileTint=AeroTheme.Ice;
+        static readonly Brush JournalTransferTint=AeroTheme.Meadow;
+        static readonly Brush JournalTrack=Tone("#9EC8D0",SystemColors.ControlBrush);
 
         static Brush JournalWash(string start,string end,Brush accessible) {
             if(SystemParameters.HighContrast) return accessible;
@@ -112,7 +122,71 @@ namespace OfficeChat {
             return wash;
         }
 
-        TextBox JournalBody(string text) {
+        // Text with emoji is laid out with the colour emoji art, since WPF draws font emoji as grey outlines.
+        System.Windows.Controls.Primitives.TextBoxBase JournalBody(string text) {
+            var art=EmojiBody(text);
+            if (art!=null) return art;
+            return PlainBody(text);
+        }
+
+        static ImageSource EmojiArtFor(string element) {
+            bool candidate=false;
+            foreach (char c in element) if (Char.IsSurrogate(c) || (c>=0x2190 && c<=0x2BFF) || c==0x00A9 || c==0x00AE || c==0x203C || c==0x2049 || c==0x2122 || c==0x2139) {candidate=true; break;}
+            if (!candidate) return null;
+            var image=CachedEmojiArt(element);
+            if (image==null && element.IndexOf((char)0xFE0F)>=0) image=CachedEmojiArt(element.Replace(((char)0xFE0F).ToString(),""));
+            return image;
+        }
+
+        RichTextBox EmojiBody(string text) {
+            var parts=new List<object>();
+            var run=new StringBuilder();
+            bool any=false;
+            var walker=System.Globalization.StringInfo.GetTextElementEnumerator(text);
+            while (walker.MoveNext()) {
+                string element=walker.GetTextElement();
+                var image=EmojiArtFor(element);
+                if (image==null) {run.Append(element); continue;}
+                any=true;
+                if (run.Length>0) {parts.Add(run.ToString()); run.Clear();}
+                parts.Add(image);
+            }
+            if (!any) return null;
+            if (run.Length>0) parts.Add(run.ToString());
+            // A message of only a few emoji shows them large, like a sticker.
+            bool solo=parts.All(x=>!(x is string) || String.IsNullOrWhiteSpace((string)x)) && parts.Count(x=>!(x is string))<=3;
+            double size=solo ? 40 : 20;
+            var paragraph=new Paragraph {Margin=new Thickness(0)};
+            var plain=new StringBuilder();
+            int pictures=0;
+            foreach (var part in parts) {
+                var piece=part as string;
+                if (piece!=null) {paragraph.Inlines.Add(new Run(piece)); plain.Append(piece); continue;}
+                var picture=new Image {Source=(ImageSource)part,Width=size,Height=size,Margin=new Thickness(1,1,1,1)};
+                RenderOptions.SetBitmapScalingMode(picture,BitmapScalingMode.HighQuality);
+                paragraph.Inlines.Add(new InlineUIContainer(picture) {BaselineAlignment=BaselineAlignment.Center});
+                pictures++;
+            }
+            var document=new FlowDocument(paragraph) {PagePadding=new Thickness(0),FontFamily=ReadingFace,FontSize=15};
+            // Size to the text like the plain body does, so short messages keep compact bubbles.
+            double widest=0;
+            foreach (var line in plain.ToString().Split((char)10)) {
+                var measure=new FormattedText(line,System.Globalization.CultureInfo.CurrentCulture,FlowDirection.LeftToRight,
+                    new Typeface(ReadingFace,FontStyles.Normal,FontWeights.Normal,FontStretches.Normal),15,Brushes.Black);
+                widest=Math.Max(widest,measure.WidthIncludingTrailingWhitespace);
+            }
+            double width=widest+pictures*(size+3)+8;
+            width+=12;
+            if (width<480) document.PageWidth=width;
+            var box=new RichTextBox {Document=document,IsReadOnly=true,Background=Brushes.Transparent,Foreground=Ink,
+                BorderThickness=new Thickness(0),Padding=new Thickness(0),IsReadOnlyCaretVisible=false,
+                HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,FocusVisualStyle=null};
+            if (width<480) box.Width=width+8;
+            box.Tag=text; // the original text, emoji included, for copying
+            return box;
+        }
+
+        TextBox PlainBody(string text) {
             return new TextBox {Text=text,FontFamily=ReadingFace,FontSize=15,IsReadOnly=true,AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,
                 Background=Brushes.Transparent,Foreground=Ink,BorderThickness=new Thickness(0),Padding=new Thickness(0),
                 IsReadOnlyCaretVisible=false,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
@@ -121,8 +195,29 @@ namespace OfficeChat {
 
 
         Border ToastFrame(Panel content) {
-            return new Border {Child=content,Background=JournalOpal,
-                CornerRadius=new CornerRadius(18),BorderBrush=JournalEdge,BorderThickness=new Thickness(1)};
+            // Dense frosted glass: readable over any window behind it, still with the Aero sheen.
+            Brush frost=JournalOpal;
+            if (!SystemParameters.HighContrast) {
+                var g=new LinearGradientBrush {StartPoint=new Point(0,0),EndPoint=new Point(0,1)};
+                g.GradientStops.Add(new GradientStop(Color.FromArgb(222,0xF2,0xFA,0xFF),0));
+                g.GradientStops.Add(new GradientStop(Color.FromArgb(208,0xC8,0xE9,0xFB),0.5));
+                g.GradientStops.Add(new GradientStop(Color.FromArgb(214,0x9C,0xD6,0xF6),1));
+                g.Freeze(); frost=g;
+            }
+            if (!SystemParameters.HighContrast) {
+                var shell=new Grid();
+                var gloss=new LinearGradientBrush(Color.FromArgb(170,255,255,255),Color.FromArgb(0,255,255,255),90); gloss.Freeze();
+                shell.Children.Add(new Border {Background=gloss,CornerRadius=new CornerRadius(17,17,40,40),Height=34,
+                    VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(1),IsHitTestVisible=false});
+                var parent=content.Parent as Panel; if (parent!=null) parent.Children.Remove(content);
+                shell.Children.Add(content);
+                return new Border {Child=shell,Background=frost,CornerRadius=new CornerRadius(18),
+                    BorderBrush=new SolidColorBrush(Color.FromArgb(230,0x7C,0xC8,0xF2)),BorderThickness=new Thickness(1.2),Margin=new Thickness(10),
+                    Effect=new System.Windows.Media.Effects.DropShadowEffect {BlurRadius=22,ShadowDepth=3,Opacity=0.3,Color=Color.FromRgb(0x0B,0x3F,0x6E)}};
+            }
+            return new Border {Child=content,Background=frost,
+                CornerRadius=new CornerRadius(18),BorderBrush=JournalEdge,BorderThickness=new Thickness(1),Margin=new Thickness(10),
+                Effect=new System.Windows.Media.Effects.DropShadowEffect {BlurRadius=22,ShadowDepth=3,Opacity=0.28,Color=Color.FromRgb(0x0B,0x3F,0x6E)}};
         }
 
         // Keep the shared button's native input, automation and high-contrast template.
@@ -165,9 +260,13 @@ namespace OfficeChat {
             return button;
         }
 
-        Button JournalCopy(TextBox body,double glyphSize=16) {
+        Button JournalCopy(System.Windows.Controls.Primitives.TextBoxBase body,double glyphSize=16) {
             var button = JournalClipboardButton("Копіювати",delegate {
-                Clipboard.SetText(body.SelectionLength == 0 ? body.Text : body.SelectedText);
+                var plain=body as TextBox;
+                if (plain!=null) {Clipboard.SetText(plain.SelectionLength == 0 ? plain.Text : plain.SelectedText); return;}
+                var rich=(RichTextBox)body;
+                string all=rich.Tag as string ?? "";
+                Clipboard.SetText(rich.Selection.IsEmpty ? all : rich.Selection.Text);
             },glyphSize);
             button.ToolTip = "Копіювати виділений текст або все повідомлення";
             return button;
@@ -345,6 +444,9 @@ namespace OfficeChat {
             public string Id, Sender, Peer, Description;
             public double Percentage;
             public bool Indeterminate;
+            public long Completed, Total;
+            public bool Confirmed;
+            public string Filename;
 
             public IncomingTransfer(Dictionary<string,object> row) {
                 Id=Detail(row,"id"); Peer=Detail(row,"sender_id"); Sender=Detail(row,"sender_name");
@@ -353,12 +455,15 @@ namespace OfficeChat {
                 double speed;
                 long.TryParse(Detail(row,"file_bytes"),out completed);
                 long.TryParse(Detail(row,"file_total"),out total);
+                Completed=Math.Max(0,completed); Total=Math.Max(0,total);
+                Filename=Detail(row,"file_name");
                 object rate;
                 double.TryParse(row.TryGetValue("bytes_per_second",out rate) ? Convert.ToString(rate,CultureInfo.InvariantCulture) : "",
                     NumberStyles.Float,CultureInfo.InvariantCulture,out speed);
                 string phase;
                 Indeterminate=total<=0;
                 Percentage=total>0 ? Math.Min(100,Math.Max(0,completed*100.0/total)) : 0;
+                Confirmed=Detail(row,"state")=="delivered" && Detail(row,"file_phase")=="receipt";
                 switch(Detail(row,"phase")) {
                     case "waiting": phase="Очікування"; break;
                     case "verifying": phase="Перевірка"; break;
@@ -380,6 +485,8 @@ namespace OfficeChat {
                     toastTransferBar.IsIndeterminate=active.Indeterminate;
                     toastTransferBar.Value=active.Percentage;
                 }
+                if(toastTransferIndicator!=null)
+                    toastTransferIndicator.Update(active.Completed,active.Total,active.Confirmed,false,active.Filename);
             }
         }
 
@@ -418,7 +525,10 @@ namespace OfficeChat {
                     if(row!=null) {
                         var msg=new JournalEntry(row);
                         if(String.IsNullOrEmpty(msg.Id)) return;
-                        if(inboxToast!=null) inboxToast.Close();
+                        if(inboxToast!=null) {
+                            replacingToast=true;
+                            try {inboxToast.Close();} finally {replacingToast=false;}
+                        }
                         if(transfers.RemoveAll(t=>t.Id==msg.Id)>0) PaintIncomingTransfers();
                         ShowInboxToast(msg);
                         shownPending=msg.Id;
@@ -459,6 +569,16 @@ namespace OfficeChat {
             int x=Math.Max(info.Work.Left,info.Work.Right-12-(rect.Right-rect.Left));
             int y=Math.Max(info.Work.Top,info.Work.Bottom-12-(rect.Bottom-rect.Top));
             PositionToast(hwnd,IntPtr.Zero,x,y,0,0,0x0015); // NOSIZE | NOZORDER | NOACTIVATE
+        }
+
+        // Ctrl+Shift+T in the chat window shows a sample incoming toast, to review how notifications look.
+        internal void ShowSampleToast() {
+            var row=new Dictionary<string,object> {
+                {"sender_name","Олексій (тест)"},{"conversation_id",""},{"id","sample"},
+                {"text","Привіт! Це тестове сповіщення 😀 Глянь, будь ласка, файл, який я надіслав 👍"}};
+            var sample=new JournalEntry(row);
+            sample.CanReply=true;
+            ShowInboxToast(sample);
         }
 
         void ShowInboxToast(JournalEntry msg) {
@@ -509,7 +629,13 @@ namespace OfficeChat {
                     more.Visibility=e.ExtentHeight>e.ViewportHeight+1 ? Visibility.Visible : Visibility.Collapsed;
                 }));
             }
-            if(msg.Items.Length>0) content.Children.Add(JournalFiles(msg,true));
+            if(msg.Items.Length>0) {
+                var receipt=new TransferIndicator(34) {HorizontalAlignment=HorizontalAlignment.Left};
+                long receiptBytes=msg.Items.Where(item=>item.Size.HasValue).Sum(item=>item.Size.Value);
+                receipt.Update(receiptBytes,receiptBytes,true,false,msg.Items.Length==1 ? msg.Items[0].Name : "Вкладення ("+msg.Items.Length+")");
+                content.Children.Add(receipt);
+                content.Children.Add(JournalFiles(msg,true));
+            }
             if(msg.CanReply) {
                 Button reply=null;
                 var editor=new DockPanel{Visibility=Visibility.Collapsed,Margin=new Thickness(0,12,0,2),MinHeight=40};
@@ -521,7 +647,7 @@ namespace OfficeChat {
                 Action submit=delegate {
                     if(sending || String.IsNullOrWhiteSpace(field.Text)) return;
                     sending=true;
-                    try {Call("Reply",msg.Id,field.Text);window.Close();}
+                    try {if(msg.Id!="sample") Call("Reply",msg.Id,field.Text);window.Close();}
                     catch(Exception ex) {error.Text=ex.Message;field.Focus();}
                     finally {sending=false;}
                 };
@@ -530,20 +656,24 @@ namespace OfficeChat {
                 if(!SystemParameters.HighContrast) {send.Background=JournalCobalt; send.Foreground=OnAccent;}
                 send.Content=JournalGlyph(send,MaterialIcons.Send);
                 send.ToolTip="Надіслати";
-                send.IsEnabled=false; DockPanel.SetDock(send,Dock.Right);
+                send.IsEnabled=false; send.Visibility=Visibility.Collapsed; DockPanel.SetDock(send,Dock.Right);
+                send.Height=32; send.Width=32;
                 var input=new Grid();
                 var hint=JournalLabel("Повідомлення…",Muted);
                 hint.IsHitTestVisible=false;hint.VerticalAlignment=VerticalAlignment.Center;
                 input.Children.Add(hint);input.Children.Add(field);
                 editor.Children.Add(send);
-                var fieldFrame=new Border {Child=input,Background=JournalOpal,BorderBrush=Outline,
-                    BorderThickness=new Thickness(2),CornerRadius=new CornerRadius(9),Padding=new Thickness(9,1,7,1)};
+                var fieldFrame=new Border {Child=input,Background=new SolidColorBrush(Color.FromArgb(235,255,255,255)),BorderBrush=new SolidColorBrush(Color.FromRgb(0x8C,0xCB,0xEE)),
+                    BorderThickness=new Thickness(1.5),CornerRadius=new CornerRadius(18),Padding=new Thickness(12,1,7,1)};
                 field.IsKeyboardFocusedChanged+=delegate {
-                    fieldFrame.BorderBrush=field.IsKeyboardFocused ? SystemColors.HighlightBrush : Outline;
+                    fieldFrame.BorderBrush=field.IsKeyboardFocused ? (Brush)new SolidColorBrush(Color.FromRgb(0x2E,0x9B,0xE0)) : new SolidColorBrush(Color.FromRgb(0x8C,0xCB,0xEE));
                 };
                 editor.Children.Add(fieldFrame);
                 field.TextChanged+=delegate {
-                    send.IsEnabled=!String.IsNullOrWhiteSpace(field.Text);error.Text="";
+                    bool has=!String.IsNullOrWhiteSpace(field.Text);
+                    if (has && send.Visibility!=Visibility.Visible) {send.Visibility=Visibility.Visible; Motion.Appear(send,0.6,0,0,new Point(0.5,0.5),Motion.Bubble,true,true);}
+                    else if (!has && send.Visibility==Visibility.Visible) send.Visibility=Visibility.Collapsed;
+                    send.IsEnabled=has;error.Text="";
                     hint.Visibility=field.Text.Length==0 ? Visibility.Visible : Visibility.Collapsed;
                 };
                 field.KeyDown+=delegate(object s,KeyEventArgs e) {
@@ -577,19 +707,24 @@ namespace OfficeChat {
             labels.Children.Add(sender);
             toastProgress=JournalId(JournalLabel(transfer.Description,Muted),"ToastTransferProgress");
             var progress=new StackPanel(); progress.Children.Add(toastProgress);
+            toastTransferIndicator=new TransferIndicator(44);
+            toastTransferIndicator.Margin=new Thickness(0,0,8,0);
+            toastTransferIndicator.Update(transfer.Completed,transfer.Total,transfer.Confirmed,false,transfer.Filename);
+            labels.Children.Add(toastTransferIndicator);
             toastTransferBar=new ProgressBar {Minimum=0,Maximum=100,Value=transfer.Percentage,IsIndeterminate=transfer.Indeterminate,
-                Height=6,Margin=new Thickness(0,6,0,2),BorderThickness=new Thickness(0),
+                // Preserve the RangeValue provider for UI automation without showing a
+                // second, competing progress visual beside the transfer indicator.
+                Height=1,Opacity=0,Margin=new Thickness(0),BorderThickness=new Thickness(0),
                 Foreground=JournalCobalt,Background=JournalTrack};
             AutomationProperties.SetName(toastTransferBar,"Отримано");
             progress.Children.Add(toastTransferBar);
-            labels.Children.Add(new Border {Child=progress,Background=JournalTransferTint,CornerRadius=new CornerRadius(9),
-                Padding=new Thickness(10,7,10,7),Margin=new Thickness(0,6,0,0)});
+            labels.Children.Add(progress);
             content.Children.Add(labels);
             window.Content=ToastFrame(content);
             JournalId(window,"IncomingTransferToast");
             progressToastId=transfer.Id;
             window.Closed+=delegate {
-                toastProgress=null; toastTransferBar=null; progressToastId=null;
+                toastProgress=null; toastTransferBar=null; toastTransferIndicator=null; progressToastId=null;
             };
             PresentToast(window);
         }
@@ -612,8 +747,48 @@ namespace OfficeChat {
                 if(progressToastId!=null) dismissedTransfers.Add(progressToastId);
                 window.Close();
             };
+            bool dismissing=false, allowClose=false;
+            window.Closing+=delegate(object sender,System.ComponentModel.CancelEventArgs e) {
+                var content=window.Content as FrameworkElement;
+                if(allowClose || replacingToast || stopping || !Motion.Enabled || content==null || !window.IsVisible) return;
+                e.Cancel=true;
+                if(dismissing) return;
+                dismissing=true;
+                content.IsEnabled=false;
+                var span=TimeSpan.FromMilliseconds(280);
+                var transforms=content.RenderTransform as TransformGroup;
+                if(transforms==null) {
+                    transforms=new TransformGroup();
+                    transforms.Children.Add(new ScaleTransform(1,1));
+                    transforms.Children.Add(new TranslateTransform());
+                    content.RenderTransformOrigin=new Point(1,1);
+                    content.RenderTransform=transforms;
+                }
+                var scale=(ScaleTransform)transforms.Children[0];
+                var shift=(TranslateTransform)transforms.Children[1];
+                var ease=new CubicEase {EasingMode=EasingMode.EaseOut};
+                // Leaves like a bubble: lifts, swells slightly and dissolves.
+                var rise=new SineEase {EasingMode=EasingMode.EaseIn};
+                scale.BeginAnimation(ScaleTransform.ScaleXProperty,new DoubleAnimation(scale.ScaleX,1.03,span) {EasingFunction=ease});
+                scale.BeginAnimation(ScaleTransform.ScaleYProperty,new DoubleAnimation(scale.ScaleY,1.04,span) {EasingFunction=ease});
+                shift.BeginAnimation(TranslateTransform.YProperty,new DoubleAnimation(shift.Y,-8,span) {EasingFunction=rise});
+                var fade=new DoubleAnimation(content.Opacity,0,span) {EasingFunction=rise};
+                fade.Completed+=delegate {if(window.IsVisible) {allowClose=true;window.Close();}};
+                content.BeginAnimation(UIElement.OpacityProperty,fade);
+            };
             toastComposing=false;toastExpires=DateTime.UtcNow.AddSeconds(8);
-            Motion.Appear(window.Content as FrameworkElement,1,0,0,new Point(1,1),Motion.Quick,false,true);
+            var surface=window.Content as FrameworkElement;
+            if(surface!=null && Motion.Enabled) {
+                surface.Opacity=0;
+                EventHandler reveal=null;
+                reveal=delegate {
+                    window.ContentRendered-=reveal;
+                    if(dismissing) return;
+                    surface.Opacity=1;
+                    Motion.Appear(surface,.94,0,10,new Point(1,1),Motion.Standard,false,true);
+                };
+                window.ContentRendered+=reveal;
+            }
             window.Show();inboxToast=window;
             AnchorToast(window,monitor);
         }

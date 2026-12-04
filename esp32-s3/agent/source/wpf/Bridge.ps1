@@ -658,6 +658,29 @@ function Get-WpfDiagnostic($id,$token,[bool]$probe) {
     @{text=(Format-SeatDiagnostics $target $report $result);can_test=$canTest}
 }
 
+# Typing pulses are transient direct-peer hints. Only the peer ID and pinned
+# fingerprint cross this boundary, and the LAN agent supplies the receive expiry.
+function Test-WpfTypingPeer([string]$id,[string]$fingerprint) {
+    if ($id -cnotmatch '\A[0-9A-F]{8}\z' -or !(Test-PeerFingerprint $fingerprint)) { return $false }
+    Assert-AgentPlainPath (Join-Path $MailboxRoot 'roster.json')
+    $roster = Get-TrustRoster
+    if (!$roster -or $id -ceq $roster.self_id -or $fingerprint -ceq $roster.self_fingerprint) { return $false }
+    $peers = @($roster.agents | Where-Object id -CEQ $id)
+    if ($peers.Count -ne 1) { return $false }
+    $peer = $peers[0]
+    $peer.trusted -is [bool] -and $peer.trusted -and $peer.fingerprint -ceq $fingerprint -and
+        !(Test-CandidateConflict $roster $peer) -and (Test-WpfBoundPeer $peer)
+}
+
+function Read-WpfTypingPulse([string]$id,[string]$fingerprint) {
+    if (!(Test-WpfTypingPeer $id $fingerprint)) { return $false }
+    try {
+        $pulse = Read-ChatObject (Join-Path $MailboxRoot "typing/$id.json") 2048
+        $remaining = [long]$pulse.expires_ms - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        return $pulse.id -ceq $id -and $pulse.fingerprint -ceq $fingerprint -and $remaining -gt 0 -and $remaining -le 6000
+    } catch { return $false }
+}
+
 function Invoke-WpfChatAction {
     param([string]$Action,[object[]]$Arguments=@())
     $ErrorActionPreference = 'Stop'
@@ -665,7 +688,7 @@ function Invoke-WpfChatAction {
     try {
         $arity = @{'composer-roster'=0;'composer-load'=0;'composer-clear'=0;'composer-save'=1;'composer-send'=1
             ConversationSnapshot=0;ConversationEnsure=1;'composer-recover-id'=1;'composer-delivery'=1;'composer-recover'=0;'composer-retry'=2;'composer-cancel'=2;ItemPath=2;IncomingProgress=0;Journal=0;InboxNext=0;InboxShown=1
-            MarkRead=1;UnreadCount=0;Reply=2;FilePath=1;peers=0;approve=5;diagnostic=2;probe=1
+            MarkRead=1;UnreadCount=0;Reply=2;FilePath=1;peers=0;approve=5;diagnostic=2;probe=1;TypingStart=2;TypingSnapshot=2
             'update-status'=0;'update-check'=0;restart=0;'board-pair'=0}
         if (!$arity.ContainsKey($Action) -or $Arguments.Count -ne $arity[$Action]) { throw 'Некоректна команда або аргументи.' }
         $first = $null; $second = $null
@@ -705,9 +728,16 @@ function Invoke-WpfChatAction {
             'composer-cancel' { Request-ChatRecipientCancel $MailboxRoot $first $second }
             'IncomingProgress' {
                 $path = Join-Path $MailboxRoot 'incoming-progress.json'
-                $data = if ([IO.File]::Exists($path)) { Read-ChatObject $path 2MB } else { @{transfers=@()} }
-                foreach ($transfer in $data.transfers) {
-                    $transfer | Add-Member NoteProperty conversation_id (Get-WpfConversationId $transfer.id @($transfer.sender_id)) -Force
+                Assert-AgentPlainPath $path
+                $data = @{transfers=@()}
+                if ([IO.File]::Exists($path) -and [IO.File]::GetLastWriteTimeUtc($path) -ge [DateTime]::UtcNow.AddSeconds(-12)) {
+                    $snapshot = Read-ChatObject $path 2MB
+                    $seats = @((Get-WpfSeatRoster).seats | Where-Object enabled)
+                    $data.transfers = @(foreach ($transfer in $snapshot.transfers) {
+                        if ($transfer.sender_id -cnotmatch '\A[0-9A-F]{8}\z' -or $seats.id -cnotcontains $transfer.sender_id) { continue }
+                        $transfer | Add-Member NoteProperty conversation_id (Get-WpfConversationId $transfer.id @($transfer.sender_id)) -Force
+                        $transfer
+                    })
                 }
             }
             'ItemPath' {
@@ -723,6 +753,15 @@ function Invoke-WpfChatAction {
             }
             'ConversationEnsure' { $data = Save-WpfConversation $first }
             'ConversationSnapshot' { $data = Get-WpfConversationSnapshot }
+            'TypingStart' {
+                if (Test-WpfTypingPeer $first $second) {
+                    Write-ChatObject (Join-Path $MailboxRoot 'typing-outgoing.json') @{
+                        id=$first;fingerprint=$second;token=[guid]::NewGuid().ToString()
+                        issued_ms=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                    }
+                }
+            }
+            'TypingSnapshot' { $data = @{active=(Read-WpfTypingPulse $first $second)} }
             'Journal' { $data = Get-WpfJournal }
             'UnreadCount' { $data = @{count=(Get-UnreadJournalIds).Count} }
             'InboxNext' { $data = Get-WpfNextInbox }

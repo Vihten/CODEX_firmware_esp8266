@@ -1,11 +1,14 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Threading;
 
 namespace OfficeChat {
     partial class ChatApp {
@@ -14,9 +17,11 @@ namespace OfficeChat {
             public ToggleButton Button;
             public TextBlock Label, Detail;
             public ComposerSeat Binding;
+            public AvatarView Avatar;
         }
 
         readonly List<MapDesk> mapDesks=new List<MapDesk>();
+        readonly Dictionary<string,System.Windows.Shapes.Ellipse> deskDots=new Dictionary<string,System.Windows.Shapes.Ellipse>();
         readonly Dictionary<string,string> pinnedDesks=new Dictionary<string,string>(StringComparer.Ordinal);
         bool showingMap, mapExpanded, mapSubset;
         StackPanel mapGroups;
@@ -25,11 +30,11 @@ namespace OfficeChat {
 
         void AddMapDesk(Grid grid,string name,int col,int row,int width,int height) {
             bool board=name=="Табло";
-            var button=new ToggleButton {Margin=new Thickness(4),Background=AeroTheme.Pearl,
-                BorderBrush=opticalEdge,BorderThickness=new Thickness(0,1,0,0),
+            var button=new ToggleButton {Margin=new Thickness(6),Background=AeroTheme.Pearl,
+                BorderBrush=opticalEdge,BorderThickness=new Thickness(1),
                 Padding=new Thickness(9,4,3,4),Template=ComposerTemplate(typeof(ToggleButton),board ? 10 : 16,true,false)};
-            if (board) {button.MaxWidth=150; button.Height=38;}
-            var alignment=board ? HorizontalAlignment.Center : HorizontalAlignment.Left;
+            if (board) {button.Width=240; button.Height=46; button.HorizontalAlignment=HorizontalAlignment.Center; button.VerticalAlignment=VerticalAlignment.Top; button.Margin=new Thickness(6,2,6,8);}
+            var alignment=HorizontalAlignment.Center;
             var face=new StackPanel {HorizontalAlignment=alignment};
             var title=new StackPanel {Orientation=Orientation.Horizontal,HorizontalAlignment=alignment};
             var mark=ComposerIcon(MaterialIcons.Check,11);
@@ -44,12 +49,42 @@ namespace OfficeChat {
             title.Children.Add(label);
             face.Children.Add(title);
             var detail=ComposerLabel("Поза мережею",Muted);
-            detail.FontSize=12;
-            detail.TextAlignment=TextAlignment.Left;
+            detail.FontSize=14;
+            label.FontSize=board ? 16 : 17;
+            detail.TextAlignment=TextAlignment.Center;
+            detail.HorizontalAlignment=HorizontalAlignment.Center;
             detail.Margin=new Thickness(0,2,0,0);
             if (!board) face.Children.Add(detail);
-            button.Content=face;
-            var desk=new MapDesk {Name=name,Button=button,Label=label,Detail=detail};
+            AvatarView avatar=null;
+            if (board) button.Content=face;
+            else {
+                // Each desk carries its owner's mini glass avatar; the own desk also shows the AI halo.
+                avatar=MakeBareFigure(64);
+                detail.TextWrapping=TextWrapping.NoWrap;
+                detail.TextTrimming=TextTrimming.CharacterEllipsis;
+                label.TextTrimming=TextTrimming.CharacterEllipsis;
+                // A workplace seen from the front: the person sits behind a glass desk with a monitor,
+                // the name plate and a status dot sit underneath.
+                avatar.Root.HorizontalAlignment=HorizontalAlignment.Center;
+                PaintAvatar(avatar,name,null,"","");
+                avatar.Root.Margin=new Thickness(0,0,0,2);
+                face.Children.Insert(0,avatar.Root);
+                label.Margin=new Thickness(0,6,0,0);
+                var statusLine=new StackPanel {Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center};
+                var dot=new System.Windows.Shapes.Ellipse {Width=8,Height=8,Margin=new Thickness(0,1,5,0),VerticalAlignment=VerticalAlignment.Center};
+                face.Children.Remove(detail);
+                detail.FontSize=13;
+                detail.Margin=new Thickness(0);
+                statusLine.Children.Add(dot);
+                statusLine.Children.Add(detail);
+                face.Children.Add(statusLine);
+                deskDots[name]=dot;
+                face.VerticalAlignment=VerticalAlignment.Center;
+                button.Content=face;
+                button.HorizontalContentAlignment=HorizontalAlignment.Center;
+                button.Padding=new Thickness(6);
+            }
+            var desk=new MapDesk {Name=name,Button=button,Label=label,Detail=detail,Avatar=avatar};
             mapDesks.Add(desk);
             Grid.SetColumn(button,col); Grid.SetRow(button,row);
             Grid.SetColumnSpan(button,width); Grid.SetRowSpan(button,height);
@@ -62,6 +97,17 @@ namespace OfficeChat {
             };
             button.Checked+=changed;
             button.Unchecked+=changed;
+            Motion.BubbleToggle(button);
+        }
+
+        void AddEmptyDesk(Grid grid,int col,int row) {
+            var block=new Border {Margin=new Thickness(6),CornerRadius=new CornerRadius(16),
+                Background=new SolidColorBrush(Color.FromArgb(70,255,255,255)),
+                BorderBrush=new SolidColorBrush(Color.FromArgb(120,255,255,255)),BorderThickness=new Thickness(1),
+                IsHitTestVisible=false};
+            AutomationProperties.SetName(block,"Вільний стіл");
+            Grid.SetColumn(block,col); Grid.SetRow(block,row);
+            grid.Children.Add(block);
         }
 
         void BuildOfficeMap(DockPanel footer) {
@@ -69,49 +115,71 @@ namespace OfficeChat {
             officeMap=new ScrollViewer {Content=mapPage,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
             ComposerId(officeMap,"OfficeMap");
+            officeMap.FocusVisualStyle=null;
             var header=new DockPanel {MinHeight=46,Margin=new Thickness(3,0,0,4)};
-            mapPage.Children.Add(header);
+            mapPage.Children.Add(new Border {Child=header,Background=AeroTheme.Ice,BorderBrush=opticalEdge,
+                BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(14),Padding=new Thickness(10,0,8,0),
+                Margin=new Thickness(0,0,0,7)});
             var heading=ComposerLabel("Оберіть отримувачів",Ink);
             heading.FontSize=22;
             heading.FontWeight=FontWeights.SemiBold;
             header.Children.Add(heading);
             var grid=new Grid();
+            // A real floor plan: fixed desk cells with walkways between the desk islands.
             for (int i=0;i<7;i++) grid.ColumnDefinitions.Add(new ColumnDefinition {
-                Width=i==2 || i==5 ? new GridLength(20) : new GridLength(1,GridUnitType.Star)});
-            grid.RowDefinitions.Add(new RowDefinition());
-            grid.RowDefinitions.Add(new RowDefinition());
-            AddMapDesk(grid,"Табло",0,0,2,1);
-            AddMapDesk(grid,"Влад",0,1,1,1);
-            AddMapDesk(grid,"Олексій",1,1,1,1);
-            AddMapDesk(grid,"Нестор",3,0,1,1);
-            AddMapDesk(grid,"Дімасік",4,0,1,1);
-            AddMapDesk(grid,"Саша",3,1,1,1);
-            AddMapDesk(grid,"Микола",4,1,1,1);
-            AddMapDesk(grid,"Олег",6,0,1,2);
-            var mapScroll=new ScrollViewer {HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,
-                VerticalScrollBarVisibility=ScrollBarVisibility.Disabled};
-            var deskFrame=new Border {Child=grid,Padding=new Thickness(4),Height=166,MinWidth=540,
-                CornerRadius=new CornerRadius(20),Background=Brushes.Transparent,BorderBrush=opticalEdge,BorderThickness=new Thickness(0,1,0,0)};
-            deskFrame.SetBinding(FrameworkElement.WidthProperty,new System.Windows.Data.Binding("ActualWidth") {Source=mapScroll});
-            mapScroll.Content=deskFrame;
-            mapPage.Children.Add(mapScroll);
+                Width=new GridLength(i==2 || i==5 ? 34 : 148)});
+            grid.RowDefinitions.Add(new RowDefinition {Height=new GridLength(62)});
+            grid.RowDefinitions.Add(new RowDefinition {Height=new GridLength(150)});
+            grid.RowDefinitions.Add(new RowDefinition {Height=new GridLength(150)});
+            // The board hangs on the front wall, centred above the whole room.
+            AddMapDesk(grid,"Табло",0,0,7,1);
+            // Desks nobody uses right now stay on the plan as quiet empty blocks.
+            AddEmptyDesk(grid,0,1);
+            AddEmptyDesk(grid,1,1);
+            AddMapDesk(grid,"Влад",0,2,1,1);
+            AddMapDesk(grid,"Олексій",1,2,1,1);
+            AddMapDesk(grid,"Нестор",3,1,1,1);
+            AddMapDesk(grid,"Дімасік",4,1,1,1);
+            AddMapDesk(grid,"Саша",3,2,1,1);
+            AddMapDesk(grid,"Микола",4,2,1,1);
+            AddMapDesk(grid,"Олег",6,1,1,2);
+            // Floor: pale glass with a faint tile grid, so the plan reads as a room seen from above.
+            var tile=new DrawingBrush(new GeometryDrawing(null,new Pen(new SolidColorBrush(Color.FromArgb(28,0x2A,0x7F,0xB8)),1),
+                new RectangleGeometry(new Rect(0,0,28,28)))) {TileMode=TileMode.Tile,Viewport=new Rect(0,0,28,28),ViewportUnits=BrushMappingMode.Absolute};
+            tile.Freeze();
+            var floor=new Grid();
+            floor.Children.Add(new Border {Background=AeroTheme.Glass,CornerRadius=new CornerRadius(22)});
+            floor.Children.Add(new Border {Background=tile,CornerRadius=new CornerRadius(22),Margin=new Thickness(1)});
+            floor.Children.Add(new Border {Child=grid,Padding=new Thickness(18,16,18,16)});
+            var deskFrame=new Border {Child=floor,CornerRadius=new CornerRadius(22),BorderBrush=opticalEdge,BorderThickness=new Thickness(1)};
+            // The whole plan scales evenly with the window, like a map, instead of stretching the desks.
+            var plan=new Viewbox {Child=deskFrame,Stretch=Stretch.Uniform,StretchDirection=StretchDirection.Both,
+                HorizontalAlignment=HorizontalAlignment.Center,MaxHeight=330};
+            officeMap.SizeChanged+=delegate {
+                plan.MaxHeight=Math.Max(300,Math.Min(620,officeMap.ActualHeight-150));
+            };
+            mapPage.Children.Add(plan);
+            WireMapCatch();
             mapGroups=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
-            mapGroups.Margin=new Thickness(0,6,0,0);
+            mapGroups.Margin=new Thickness(0,12,0,0);
+            mapGroups.HorizontalAlignment=HorizontalAlignment.Center;
             mapPage.Children.Add(mapGroups);
             mapPeers=ActionButton("Усім",delegate {SelectMappedGroup(false);});
             mapEveryone=ActionButton("Усім і на табло",delegate {SelectMappedGroup(true);});
             ComposerId(mapPeers,"MapAllPeers");
             ComposerId(mapEveryone,"MapAllWithBoard");
             foreach (var chip in new[] {mapPeers,mapEveryone}) {
-                chip.Template=ComposerTemplate(typeof(Button),10,false,false);
-                chip.Width=chip==mapPeers ? 76 : 134;
-                chip.Height=36;
-                chip.Padding=new Thickness(6,3,6,3);
+                // Rounded glass pills under the plan; they light up while their group is chosen.
+                chip.Template=ComposerTemplate(typeof(Button),20,false,false);
+                chip.Height=40;
+                chip.MinWidth=chip==mapPeers ? 120 : 190;
+                chip.Padding=new Thickness(20,3,20,3);
+                chip.FontWeight=FontWeights.SemiBold;
                 chip.Foreground=SystemParameters.HighContrast ? Ink : Accent;
                 chip.Background=AeroTheme.Pearl;
                 chip.BorderBrush=opticalEdge;
-                chip.BorderThickness=new Thickness(0,1,0,0);
-                chip.Margin=new Thickness(2,0,6,0);
+                chip.BorderThickness=new Thickness(1);
+                chip.Margin=new Thickness(5,0,5,0);
                 mapGroups.Children.Add(chip);
             }
             mapWrite=ActionButton("Написати",delegate {ExpandMapEditor();});
@@ -124,6 +192,102 @@ namespace OfficeChat {
             ComposerId(mapWrite,"WriteMessage");
             DockPanel.SetDock(mapWrite,Dock.Right);
             footer.Children.Insert(0,mapWrite);
+        }
+
+        MapDesk glowDesk; DateTime catchLastOver;
+        readonly HashSet<MapDesk> catchDesks=new HashSet<MapDesk>();
+        DispatcherTimer catchLeave;
+
+        // Dragging a file over the office: the closest colleague turns to it and lifts the near arm; over a
+        // desk both arms go up and the desk lights up; dropping there addresses the file to that person.
+        void WireMapCatch() {
+            catchLeave=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(350)};
+            catchLeave.Tick+=delegate {
+                catchLeave.Stop();
+                // DragLeave also fires when the cursor merely crosses into a child element; only let go when
+                // the cursor has really left the office plan.
+                CatchCursor.P pt;
+                if (CatchCursor.GetCursorPos(out pt) && officeMap.IsVisible) {
+                    Point local=officeMap.PointFromScreen(new Point(pt.X,pt.Y));
+                    bool inside=local.X>=0 && local.Y>=0 && local.X<=officeMap.ActualWidth && local.Y<=officeMap.ActualHeight;
+                    if (inside && (DateTime.Now-catchLastOver).TotalMilliseconds<900) { catchLeave.Start(); return; }
+                }
+                ReleaseCatch();
+            };
+            DragEventHandler over=delegate(object sender,DragEventArgs e) {
+                catchLeave.Stop(); catchLastOver=DateTime.Now;
+                if (!showingMap || !e.Data.GetDataPresent(DataFormats.FileDrop)) { ReleaseCatch(); return; }
+                Point at=e.GetPosition(officeMap);
+                MapDesk hit=null;
+                foreach (var desk in mapDesks) {
+                    if (desk.Avatar==null || !desk.Button.IsVisible || !MapAvailable(desk)) continue;
+                    var root=desk.Avatar.Root;
+                    Point center=root.TranslatePoint(new Point(root.ActualWidth/2,root.ActualHeight*0.35),officeMap);
+                    double dx=at.X-center.X, dy=at.Y-center.Y;
+                    Point corner=desk.Button.TranslatePoint(new Point(0,0),officeMap);
+                    Point far=desk.Button.TranslatePoint(new Point(desk.Button.ActualWidth,desk.Button.ActualHeight),officeMap);
+                    if (at.X>=corner.X && at.X<=far.X && at.Y>=corner.Y && at.Y<=far.Y) hit=desk;
+                    var figure=FigureOf(desk.Avatar);
+                    var arms=figure==null ? null : figure.Tag as FigureArms;
+                    if (arms==null) continue;
+                    // Everyone close to the file reaches for it with the arm on its side (kept while the file is
+                    // nearly straight above, so the arm does not flip back and forth).
+                    // Enter close, leave further out: no on/off flicker when the cursor sits near the edge.
+                    double reach=(far.X-corner.X)*(arms.CatchSide!=0 ? 1.1 : 0.85);
+                    if (Math.Sqrt(dx*dx+dy*dy)<reach) {
+                        int side=dx<0 ? -1 : 1;
+                        if (arms.CatchSide!=0 && Math.Abs(dx)<24) side=arms.CatchSide;
+                        SetCatch(figure,side,dx/160,false);
+                        catchDesks.Add(desk);
+                    } else if (arms.CatchSide!=0) SetCatch(figure,0,0,false);
+                }
+                GlowDesk(hit);
+            };
+            officeMap.AddHandler(UIElement.PreviewDragEnterEvent,over,true);
+            officeMap.AddHandler(UIElement.PreviewDragOverEvent,over,true);
+            officeMap.AddHandler(UIElement.PreviewDragLeaveEvent,new DragEventHandler(delegate { catchLeave.Stop(); catchLeave.Start(); }),true);
+            officeMap.AddHandler(UIElement.PreviewDropEvent,new DragEventHandler(delegate(object sender,DragEventArgs e) {
+                var target=glowDesk;
+                var paths=e.Data.GetData(DataFormats.FileDrop) as string[];
+                if (target!=null && paths!=null && paths.Length>0) {
+                    // Caught: a happy hop with the file, then the desk is addressed and the file attached.
+                    var figure=FigureOf(target.Avatar);
+                    if (figure!=null && Motion.Enabled) {
+                        var hop=new TranslateTransform(); target.Avatar.Root.RenderTransform=hop;
+                        hop.BeginAnimation(TranslateTransform.YProperty,new DoubleAnimation(0,-9,TimeSpan.FromMilliseconds(170)) {AutoReverse=true,EasingFunction=new QuadraticEase {EasingMode=EasingMode.EaseOut}});
+                    }
+                    if (target.Button.IsChecked!=true) target.Button.IsChecked=true;
+                    ChooseComposerSources(paths);
+                    var settle=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(700)};
+                    settle.Tick+=delegate { settle.Stop(); ReleaseCatch(); };
+                    settle.Start();
+                } else ReleaseCatch();
+            }),true);
+        }
+
+        void GlowDesk(MapDesk desk) {
+            if (glowDesk==desk) return;
+            if (glowDesk!=null) {
+                var old=glowDesk.Button.Effect as System.Windows.Media.Effects.DropShadowEffect;
+                var fading=glowDesk.Button;
+                if (old!=null) {
+                    var fade=new DoubleAnimation(0,TimeSpan.FromMilliseconds(220));
+                    fade.Completed+=delegate { if (glowDesk==null || glowDesk.Button!=fading) fading.Effect=null; };
+                    old.BeginAnimation(System.Windows.Media.Effects.DropShadowEffect.OpacityProperty,fade);
+                }
+            }
+            glowDesk=desk;
+            if (desk==null) return;
+            var glow=new System.Windows.Media.Effects.DropShadowEffect {Color=Color.FromRgb(0x38,0xB6,0xFF),BlurRadius=28,ShadowDepth=0,Opacity=0};
+            desk.Button.Effect=glow;
+            glow.BeginAnimation(System.Windows.Media.Effects.DropShadowEffect.OpacityProperty,
+                new DoubleAnimation(0,0.9,TimeSpan.FromMilliseconds(220)) {EasingFunction=new CubicEase {EasingMode=EasingMode.EaseOut}});
+        }
+
+        void ReleaseCatch() {
+            foreach (var desk in catchDesks) SetCatch(FigureOf(desk.Avatar),0,0,false);
+            catchDesks.Clear();
+            GlowDesk(null);
         }
 
         bool MapAvailable(MapDesk desk) {
@@ -141,9 +305,28 @@ namespace OfficeChat {
                 bool self=id.Length>0 && id==Detail(roster,"self_id");
                 if (self) desk.Binding.Eligible=false;
                 desk.Detail.Text=self ? "Ваш стіл" : status.Length>0 ? status : "Поза мережею";
+                System.Windows.Shapes.Ellipse deskDot;
+                if (deskDots.TryGetValue(desk.Name,out deskDot)) {
+                    bool live=self || status=="У мережі";
+                    deskDot.Fill=live ? (Brush)new SolidColorBrush(Color.FromRgb(0x3C,0xC8,0x6E)) : Brushes.Transparent;
+                    deskDot.Stroke=live ? Brushes.White : Muted;
+                    deskDot.StrokeThickness=live ? 1 : 1.2;
+                }
+                if (desk.Avatar!=null) {
+                    bool registered=selfViews.Contains(desk.Avatar);
+                    if (self && !registered) {selfViews.Add(desk.Avatar); selfHalos.Add(desk.Avatar.Halo); desk.Avatar.Halo.Working=aiShownWorking;}
+                    if (!self && registered) {selfViews.Remove(desk.Avatar); selfHalos.Remove(desk.Avatar.Halo); desk.Avatar.Halo.Working=false;}
+                    if (self) PaintAvatar(desk.Avatar,selfName.Length>0 ? selfName : desk.Name,selfColor.Length>0 ? selfColor : Detail(row,"color"),selfEmoji,selfPalette);
+                    else PaintAvatar(desk.Avatar,desk.Name,Detail(row,"color"),"","");
+                    // Offline colleagues stay visible but recede, so the reachable ones read first.
+                    desk.Avatar.Bubble.Opacity=self || status=="У мережі" ? 1 : 0.55;
+                    // A colleague whose AI is spending tokens right now types at the desk, like the own figure does.
+                    if (!self) SetTyping(FigureOf(desk.Avatar),status=="У мережі" && PeerAiWorking(row));
+                }
                 desk.Button.Tag=self ? "OwnDesk" : null;
                 desk.Button.BorderBrush=self ? Accent : opticalEdge;
-                desk.Button.BorderThickness=self ? new Thickness(2,0,0,0) : new Thickness(0,1,0,0);
+                // The left marker is intentionally 2px: UIA/tests use it to identify the own desk.
+                desk.Button.BorderThickness=self ? new Thickness(2,0,0,0) : new Thickness(1);
                 AutomationProperties.SetName(desk.Button,desk.Name+" · "+desk.Detail.Text);
                 ComposerId(desk.Button,id.Length>0 ? "MapSeat"+id : "MapDesk"+desk.Name);
             }
@@ -155,12 +338,35 @@ namespace OfficeChat {
         }
 
         void SelectMappedGroup(bool withBoard) {
+            // Pressing the same group again clears it.
+            if (MapAllPeersSelected() && composerSelection.ContainsKey("board")==withBoard) {ClearMapSelection(); return;}
             composerSelection.Clear();
             pinnedDesks.Clear();
             foreach (var desk in mapDesks) {
                 if (MapAvailable(desk) && (withBoard || desk.Binding.Id!="board")) PinDesk(desk);
             }
             MapSelectionChanged(true);
+        }
+
+        void ClearMapSelection() {
+            composerSelection.Clear();
+            pinnedDesks.Clear();
+            MapSelectionChanged(false);
+        }
+
+        bool MapAllPeersSelected() {
+            var peers=mapDesks.Where(d=>MapAvailable(d) && d.Binding.Id!="board").ToList();
+            return peers.Count>0 && peers.All(d=>composerSelection.ContainsKey(d.Binding.Id));
+        }
+
+        // Ctrl+A picks every colleague on the layout (text selection still wins inside a non-empty field).
+        internal void HandleSelectAllKey(KeyEventArgs e) {
+            if (e.Key!=Key.A || (Keyboard.Modifiers&ModifierKeys.Control)==0 || composerBusy || !composerLoaded) return;
+            var box=Keyboard.FocusedElement as TextBox;
+            if (box!=null && box.Text.Length>0) return;
+            e.Handled=true;
+            if (!showingMap) SetOfficeView(true);
+            if (MapAllPeersSelected()) ClearMapSelection(); else SelectMappedGroup(false);
         }
 
         void MapSelectionChanged(bool everyone) {
@@ -175,7 +381,6 @@ namespace OfficeChat {
         void ExpandMapEditor() {
             mapExpanded=true;
             UpdateComposerControls();
-            composerText.Focus();
         }
 
         void UpdateMapControls() {
@@ -199,7 +404,7 @@ namespace OfficeChat {
                 }
             }
             mapGroups.Visibility=showingMap ? Visibility.Visible : Visibility.Collapsed;
-            mapWrite.Visibility=showingMap && !mapExpanded ? Visibility.Visible : Visibility.Collapsed;
+            mapWrite.Visibility=Visibility.Collapsed; // the field is always there; no extra "Написати" step
             if (!showingMap) {
                 if (mappedPins!=composerSelection.Keys.Count(pinnedDesks.ContainsKey)) {
                     composerSend.IsEnabled=false;
@@ -211,9 +416,15 @@ namespace OfficeChat {
                 return;
             }
             composerBoard.Visibility=Visibility.Collapsed;
-            composerEditor.Visibility=composerSend.Visibility=mapExpanded ? Visibility.Visible : Visibility.Collapsed;
-            mapWrite.IsEnabled=composerLoaded && !composerBusy;
+            composerEditor.Visibility=composerSend.Visibility=Visibility.Visible; // never pop the field in and out while picking people
+            mapWrite.IsEnabled=composerLoaded;
             mapPeers.IsEnabled=anyPeer;
+            bool allPeers=MapAllPeersSelected(), withBoard=composerSelection.ContainsKey("board");
+            foreach (var pair in new[] {new {Chip=mapPeers,On=allPeers && !withBoard},new {Chip=mapEveryone,On=allPeers && withBoard}}) {
+                pair.Chip.Background=pair.On ? PickBrush : AeroTheme.Pearl;
+                pair.Chip.BorderBrush=pair.On ? PickEdge : opticalEdge;
+                AutomationProperties.SetItemStatus(pair.Chip,pair.On ? "Вибрано" : "");
+            }
             mapEveryone.IsEnabled=anyDesk && composerSources.Count==0;
             if (selected!=composerSelection.Count) {
                 composerSend.IsEnabled=false;
@@ -246,10 +457,16 @@ namespace OfficeChat {
             conversationSurface.Visibility=map ? Visibility.Collapsed : Visibility.Visible;
             if (composerWindow.IsVisible) Motion.Reveal(map ? (FrameworkElement)officeMap : conversationSurface);
             if (map) {
+                RestoreParkedDraft(MapDraftKey);
                 ConversationId=draftConversation;
                 mapExpanded=HasComposerDraft() || composerSelection.Count>0;
             }
             UpdateComposerControls();
         }
+    }
+
+    static class CatchCursor {
+        public struct P { public int X, Y; }
+        [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool GetCursorPos(out P point);
     }
 }

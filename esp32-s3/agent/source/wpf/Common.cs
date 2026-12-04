@@ -17,11 +17,11 @@ namespace OfficeChat {
             brush.Freeze();
             return brush;
         }
-        readonly Brush Ink = Tone("#20283D", SystemColors.WindowTextBrush);
-        readonly Brush Muted = Tone("#48536A", SystemColors.WindowTextBrush);
-        readonly Brush Accent = Tone("#304DC7", SystemColors.HighlightBrush);
-        readonly Brush ActionFace = Tone("#F8F9FE", SystemColors.ControlBrush);
-        readonly Brush ChromeEdge = Tone("#BECCD4", SystemColors.WindowTextBrush);
+        readonly Brush Ink = Tone("#102F48", SystemColors.WindowTextBrush);
+        readonly Brush Muted = Tone("#38566B", SystemColors.WindowTextBrush);
+        readonly Brush Accent = Tone("#125A91", SystemColors.HighlightBrush);
+        readonly Brush ActionFace = Tone("#F5FBFF", SystemColors.ControlBrush);
+        readonly Brush ChromeEdge = Tone("#A7C5D5", SystemColors.WindowTextBrush);
         readonly Brush Surface = AeroTheme.Pearl;
         readonly Brush Canvas = AeroTheme.Horizon;
 
@@ -73,6 +73,7 @@ namespace OfficeChat {
                 WindowStartupLocation=WindowStartupLocation.CenterScreen
             };
             TextOptions.SetTextFormattingMode(window,TextFormattingMode.Display);
+            AeroTheme.AttachAmbientLight(window);
             var icon=System.Drawing.Icon.ExtractAssociatedIcon(System.Reflection.Assembly.GetExecutingAssembly().Location);
             if(icon!=null) using(icon) {
                 var bitmap=System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(icon.Handle,Int32Rect.Empty,

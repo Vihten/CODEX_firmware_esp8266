@@ -38,6 +38,11 @@ namespace OfficeChat {
 
         [STAThread]
         static int Main(string[] args) {
+            // No hover tooltips and no dotted focus rectangles anywhere; names stay available to screen readers.
+            System.Windows.Controls.ToolTipService.IsEnabledProperty.OverrideMetadata(typeof(System.Windows.FrameworkElement),
+                new System.Windows.FrameworkPropertyMetadata(false));
+            System.Windows.FrameworkElement.FocusVisualStyleProperty.OverrideMetadata(typeof(System.Windows.Controls.Control),
+                new System.Windows.FrameworkPropertyMetadata(null));
             string root = null;
             try {
                 var options = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
@@ -205,10 +210,10 @@ namespace OfficeChat {
             return item;
         }
         sealed class TrayColors : Forms.ProfessionalColorTable {
-            public override Color ToolStripDropDownBackground {get{return Color.FromArgb(248,249,253);}}
-            public override Color MenuItemSelected {get{return Color.FromArgb(218,226,255);}}
+            public override Color ToolStripDropDownBackground {get{return Color.FromArgb(244,251,255);}}
+            public override Color MenuItemSelected {get{return Color.FromArgb(211,242,238);}}
             public override Color MenuItemBorder {get{return MenuItemSelected;}}
-            public override Color MenuBorder {get{return Color.FromArgb(184,197,207);}}
+            public override Color MenuBorder {get{return Color.FromArgb(121,174,187);}}
             public override Color SeparatorDark {get{return MenuBorder;}}
             public override Color SeparatorLight {get{return ToolStripDropDownBackground;}}
         }
@@ -220,7 +225,7 @@ namespace OfficeChat {
                 if(bounds.Width<=0 || bounds.Height<=0) return;
                 using(var light=new LinearGradientBrush(bounds,Color.White,Color.White,26f)) {
                     light.InterpolationColors=new ColorBlend {
-                        Colors=new[] {Color.FromArgb(232,246,243),Color.White,Color.FromArgb(244,240,246)},
+                        Colors=new[] {Color.FromArgb(228,247,245),Color.White,Color.FromArgb(234,244,255)},
                         Positions=new[] {0f,0.55f,1f}
                     };
                     e.Graphics.FillRectangle(light,bounds);
@@ -240,7 +245,7 @@ namespace OfficeChat {
             renderer.RenderItemImage+=DrawTrayGlyph;
             systemRenderer.RenderItemImage+=DrawTrayGlyph;
             var canvas=colors.ToolStripDropDownBackground;
-            var ink=Color.FromArgb(32,40,61);
+            var ink=Color.FromArgb(28,53,69);
             var menu=new Forms.ContextMenuStrip {
                 AccessibleName="Офісний чат",ShowImageMargin=true,Padding=new Forms.Padding(8,10,8,10),
                 Font=(Font)Execute(s=>s.AddScript("Get-ChatFont Body"))

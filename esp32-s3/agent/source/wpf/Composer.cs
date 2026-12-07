@@ -28,6 +28,7 @@ namespace OfficeChat {
             public string Hue="", AvatarStyle="", AvatarPalette="";
             public string Name, Id = "", Pin = "", Status = "";
             public bool Eligible, AiWorking;
+            public long TypingExpiresMs;
         }
 
 
@@ -561,7 +562,7 @@ namespace OfficeChat {
             headerLine.Children.Add(headerPresence);
             headerLine.Children.Add(headerStatus);
             headerLabels.Children.Add(headerLine);
-            BuildTypingStatus(headerLabels);
+            InitializeTypingExpiry();
             chatHeader.Children.Add(headerLabels);
             conversationSurface=new DockPanel {LastChildFill=true};
             var headerFrame=new Border {Background=Tone("#D8F1F6F6",SystemColors.ControlBrush),BorderBrush=opticalEdge,
@@ -1094,7 +1095,7 @@ namespace OfficeChat {
             }
             SetTyping(FigureOf(headerFigure),RosterActivityFresh && current!=null && current.AiWorking);
             headerInitial.Text=current!=null && current.Initial!=null ? current.Initial.Text : "";
-            headerStatus.Text=group ? "Групова розмова" : current!=null ? current.Status : "";
+            headerStatus.Text=group ? "Групова розмова" : current!=null ? PeerCaption(current,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) : "";
             headerStatus.Visibility=showAvatar ? Visibility.Visible : Visibility.Collapsed;
             headerPresence.Visibility=current!=null && current.Presence!=null ? Visibility.Visible : Visibility.Collapsed;
             if (headerPresence.Visibility==Visibility.Visible) {
@@ -1368,7 +1369,7 @@ namespace OfficeChat {
             composerCommitPending=true;
             composerEpoch++;
             composerDebounce.Stop();
-            composerStatus.Text="Додаємо до черги…";
+            composerStatus.Text="";
             UpdateComposerControls();
             bool reconcile=false;
             bool snapshotSaved=false;
@@ -1495,8 +1496,10 @@ namespace OfficeChat {
                 if (seat.Button==null) continue;
                 seat.Title.Text=seat.Name;
                 seat.Initial.Text=System.Globalization.StringInfo.GetNextTextElement(seat.Name.Trim()).ToUpperInvariant();
-                seat.Caption.Text=seat.Status;
                 bool online=seat.Status=="У мережі";
+                object expiry;
+                seat.TypingExpiresMs=online && seat.Eligible && IsPeerId(id) &&
+                    row.TryGetValue("typing_expires_ms",out expiry) && expiry is long ? (long)expiry : 0;
                 seat.Presence.BorderBrush=online ? Accent : Muted;
                 seat.Presence.Background=online ? Accent : Brushes.Transparent;
                 string color=Detail(row,"color");
@@ -1519,8 +1522,6 @@ namespace OfficeChat {
                     if (unread>0) Motion.Appear(badge,0.95,0,2,new Point(0.5,0.5),Motion.Quick,false,false);
                 }
                 seat.Unread.Text=count;
-                AutomationProperties.SetName(seat.Button,seat.Name+" · "+seat.Status+
-                    (unread>0 ? " · Непрочитані: "+unread : ""));
             }
             foreach (var removed in composerSeats.Where(seat=>!seen.Contains(seat.Id)).ToArray()) {
                 SetTyping(FigureOf(removed.Avatar),false);
@@ -1543,6 +1544,7 @@ namespace OfficeChat {
             if (!showingMap && composerRosterReady && !HasComposerDraft() && composerSelection.Count==0)
                 BindComposerTargets(ConversationId);
             UpdateComposerControls();
+            RefreshTypingStatus();
         }
 
         void SetComposerDelivery(string id) {

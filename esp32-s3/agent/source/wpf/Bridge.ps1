@@ -54,6 +54,9 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
             $status = if (!$bound) { 'Не перевірено' } elseif ($peer.online) { 'У мережі' } else { 'Не на роботі' }
         }
         $seat = [ordered]@{name=$peer.name;id=$peer.id;fingerprint=[string]$peer.fingerprint;enabled=[bool]$bound;status=$status}
+        $seat.typing_expires_ms = if ($bound -and $peer.online) {
+            Read-WpfBoundTypingExpiry $peer.id $peer.fingerprint
+        } else { 0L }
         $seat.ai_working = [bool]($expires -and $bound -and $peer.online -and $peer.ai_working -is [bool] -and $peer.ai_working)
         if ($bound -and $peer.avatar_style -is [string] -and $peer.avatar_style.Length -le 10 -and
             $peer.avatar_style -cmatch '\A(?:headset|glasses|sunglasses|cap|beanie|crown|hair|bun|bow|flower|mustache|tie|scarf)?\z' -and
@@ -66,7 +69,7 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
     $boardRows = @($rows | Where-Object id -ceq 'board')
     $boardReady = [bool]($roster.self_id -cmatch '\A[0-9A-F]{8}\z' -and $boardRows.Count -eq 1 -and
         $boardRows[0].online -is [bool] -and $boardRows[0].online)
-    $result += [pscustomobject]@{id='board';name='Табло';fingerprint='';enabled=$boardReady;status=$(if ($boardReady) {'У мережі'} else {'Не підключено'})}
+    $result += [pscustomobject]@{id='board';name='Табло';fingerprint='';typing_expires_ms=0L;enabled=$boardReady;status=$(if ($boardReady) {'У мережі'} else {'Не підключено'})}
     $counts = @{}
     if ($WithUnread) {
         foreach ($id in (Get-UnreadJournalIds).Keys) {
@@ -91,6 +94,7 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
             $status = if ($row) { $row.status } else { 'Не перевірено' }
         } elseif (@($roster.candidates | Where-Object { $names -contains $_.name }).Count) { $status = 'Не перевірено' }
         [pscustomobject]@{name=$desk.Name;id=[string]$row.id;fingerprint=[string]$row.fingerprint
+            typing_expires_ms=[long]$row.typing_expires_ms
             avatar_style=$row.avatar_style;avatar_palette=$row.avatar_palette;ai_working=[bool]$row.ai_working
             enabled=[bool]$row.enabled;status=$status;color=$row.color;unread=[int]$row.unread}
     })
@@ -693,7 +697,7 @@ function Get-WpfDiagnostic($id,$token,[bool]$probe) {
 
 # Typing pulses are transient direct-peer hints. Only the peer ID and pinned
 # fingerprint cross this boundary, and the LAN agent supplies the receive expiry.
-function Test-WpfSignalPeer([string]$id,[string]$fingerprint) {
+function Test-WpfSignalPeer([string]$id,[string]$fingerprint,[switch]$RequireOnline) {
     if ($id -cnotmatch '\A[0-9A-F]{8}\z' -or !(Test-PeerFingerprint $fingerprint)) { return $false }
     Assert-AgentPlainPath (Join-Path $MailboxRoot 'roster.json')
     $roster = Get-TrustRoster
@@ -701,14 +705,17 @@ function Test-WpfSignalPeer([string]$id,[string]$fingerprint) {
     $peers = @($roster.agents | Where-Object id -CEQ $id)
     if ($peers.Count -ne 1) { return $false }
     $peer = $peers[0]
+    if ($RequireOnline -and ($peer.online -isnot [bool] -or !$peer.online)) { return $false }
     $peer.trusted -is [bool] -and $peer.trusted -and $peer.fingerprint -ceq $fingerprint -and
         !(Test-CandidateConflict $roster $peer) -and (Test-WpfBoundPeer $peer)
 }
 
-function Read-WpfTypingPulse([string]$id,[string]$fingerprint) {
-    if (!(Test-WpfSignalPeer $id $fingerprint)) { return 0L }
+# Both callers have already verified the online peer against the local trust binding.
+function Read-WpfBoundTypingExpiry([string]$id,[string]$fingerprint) {
     try {
-        $pulse = Read-ChatObject (Join-Path $MailboxRoot "typing/$id.json") 2048
+        $path = Join-Path $MailboxRoot "typing/$id.json"
+        if (![IO.File]::Exists($path)) { return 0L }
+        $pulse = Read-ChatObject $path 2048
         $remaining = [long]$pulse.expires_ms - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         if ($pulse.id -is [string] -and $pulse.fingerprint -is [string] -and $pulse.expires_ms -is [long] -and
             $pulse.id -ceq $id -and $pulse.fingerprint -ceq $fingerprint -and $remaining -gt 0 -and $remaining -le 6000) {
@@ -799,7 +806,7 @@ function Invoke-WpfChatAction {
                 }
             }
             'TypingSnapshot' {
-                $expiry = Read-WpfTypingPulse $first $second
+                $expiry = if (Test-WpfSignalPeer $first $second -RequireOnline) { Read-WpfBoundTypingExpiry $first $second } else { 0L }
                 $data = @{active=($expiry -gt 0);expires_ms=$expiry}
             }
             'Journal' { $data = Get-WpfJournal }

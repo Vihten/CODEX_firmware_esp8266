@@ -57,6 +57,41 @@ try {
         Write-ChatObject $pulsePath @{id=$peer.id;fingerprint=$peer.fingerprint;expires_ms=$badExpiry}
         Check (!(Action TypingSnapshot $pulseArgs).active) 'Invalid typing window accepted'
     }
+    # Give the map an unambiguous desk. The offline peer also has a matching pulse.
+    $other.name='Nestor'
+    Write-ChatObject "$MailboxRoot/trusted/$($other.id).json" $other
+    Write-ChatObject "$MailboxRoot/roster.json" $roster
+    $expiry=[DateTimeOffset]::UtcNow.AddSeconds(5).ToUnixTimeMilliseconds()
+    foreach ($sender in $peer,$other,@{id=$roster.self_id;fingerprint=$roster.self_fingerprint},@{id='all';fingerprint=$peer.fingerprint}) {
+        Write-ChatObject "$MailboxRoot/typing/$($sender.id).json" @{id=$sender.id;fingerprint=$sender.fingerprint;expires_ms=$expiry}
+    }
+    # An unchanged roster can be old while fresh authenticated typing still arrives.
+    [IO.File]::SetLastWriteTimeUtc("$MailboxRoot/roster.json",[datetime]::UtcNow.AddMinutes(-2))
+    & {
+        $reads=@{roster=0}
+        function Get-TrustRoster { $reads.roster++; Read-ChatJson (Join-Path $MailboxRoot 'roster.json') }
+        $view=Action composer-roster
+        Check ($reads.roster -eq 1) 'Typing lookup reread the roster'
+        foreach ($rows in $view.seats,$view.map_seats) {
+            $typing=@($rows | Where-Object typing_expires_ms)
+            Check ($typing.Count -eq 1 -and $typing[0].id -ceq $peer.id -and $typing[0].typing_expires_ms -eq $expiry) 'Wrong typing expiry or identity in roster'
+            Check (!@($rows | Where-Object { $null -eq $_.typing_expires_ms }).Count) 'Missing idle expiry'
+        }
+    }
+    Check (!(Action TypingSnapshot @($other.id,$other.fingerprint)).active) 'Offline peer showed typing'
+    Check (!(Action TypingSnapshot @('all',$peer.fingerprint)).active) 'Group showed typing'
+    foreach ($invalid in @(@{id=$other.id;fingerprint=$peer.fingerprint},@{id=$peer.id;fingerprint=$other.fingerprint})) {
+        $invalid.expires_ms=[DateTimeOffset]::UtcNow.AddSeconds(4).ToUnixTimeMilliseconds()
+        Write-ChatObject $pulsePath $invalid
+        $view=Action composer-roster
+        Check (!($view.seats | Where-Object typing_expires_ms) -and !($view.map_seats | Where-Object typing_expires_ms)) 'Mismatched typing pulse accepted'
+    }
+    $other.name='Alex'
+    Write-ChatObject "$MailboxRoot/trusted/$($other.id).json" $other
+    Write-ChatObject "$MailboxRoot/roster.json" $roster
+    Write-ChatObject $pulsePath @{id=$peer.id;fingerprint=$peer.fingerprint;expires_ms=[DateTimeOffset]::UtcNow.AddSeconds(4).ToUnixTimeMilliseconds()}
+    $view=Action composer-roster
+    Check (($view.seats | Where-Object id -ceq $peer.id).typing_expires_ms -and !($view.map_seats | Where-Object typing_expires_ms)) 'Ambiguous map desk inherited a typing pulse'
     $fixtureSeats = (Action composer-roster).seats
     Check (@($fixtureSeats | Where-Object {$_.enabled -and $_.name -ceq 'Alex' -and $_.color -cmatch '^#[A-Fa-f0-9]{6}$'}).Count -eq 2) 'Dynamic roster lost two distinct bindings sharing a display name'
     Check ((Action ConversationEnsure '["ABCD1234"]').id -ceq $peer.id) 'Empty direct thread not persisted'

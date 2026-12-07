@@ -210,33 +210,6 @@ try {
     Check ($revisionMethod.Invoke($app,@()) -cne $revisionBefore) 'Nested read marker failed to invalidate conversation history'
 
     Until {!(Field 'threadLoading') -and !(Field 'threadMarking')} 'History still updating'
-    function SetField($name,$value){$type.GetField($name,'Instance,NonPublic').SetValue($app,$value.PSObject.BaseObject)}
-    $typingLabel=[Windows.Controls.TextBlock]::new()
-    SetField 'composerWindow' $window
-    SetField 'composerLoaded' $true
-    SetField 'typingStatus' $typingLabel
-    SetField 'typingReading' $true  # Simulate an outstanding slow bridge call.
-    $seatType=$type.GetNestedType('ComposerSeat','NonPublic')
-    foreach ($id in $peer,$other) {
-        $seat=[Activator]::CreateInstance($seatType,$true)
-        $seat.Id=$id; $seat.Pin='A'*64; $seat.Eligible=$true
-        (Field 'composerSeats').Add($seat)
-    }
-    $refreshTyping=$type.GetMethod('RefreshTypingStatus',[Reflection.BindingFlags]'Instance,NonPublic')
-    SetField 'typingPeer' $other
-    SetField 'typingPin' ('A'*64)
-    SetField 'typingExpires' ([DateTimeOffset]::UtcNow.AddSeconds(3).ToUnixTimeMilliseconds())
-    SetField 'typingActive' $true
-    $refreshTyping.Invoke($app,@())
-    Check ($typingLabel.Visibility -eq 'Visible' -and $typingLabel.Text) 'Fresh typing pulse hidden'
-    SetField 'typingExpires' ([DateTimeOffset]::UtcNow.AddSeconds(-1).ToUnixTimeMilliseconds())
-    $refreshTyping.Invoke($app,@())
-    Check ($typingLabel.Visibility -eq 'Collapsed') 'Typing remained visible past expiry during outstanding poll'
-    SetField 'typingExpires' ([DateTimeOffset]::UtcNow.AddSeconds(3).ToUnixTimeMilliseconds())
-    SetField 'typingActive' $true
-    $type.GetProperty('ConversationId').GetSetMethod($true).Invoke($app,@($peer))
-    $refreshTyping.Invoke($app,@())
-    Check ($typingLabel.Visibility -eq 'Collapsed') 'Previous peer typing survived conversation switch'
     Write-Output 'Conversation pane WPF checks passed.'
 } finally {
     if($window){$window.Close()}

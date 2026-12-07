@@ -304,7 +304,7 @@ namespace OfficeChat {
                 string status=Detail(row,"status");
                 bool self=id.Length>0 && id==Detail(roster,"self_id");
                 if (self) desk.Binding.Eligible=false;
-                desk.Detail.Text=self ? "Ваш стіл" : status.Length>0 ? status : "Не підключено";
+                desk.Binding.Status=self ? "Ваш стіл" : status.Length>0 ? status : "Не підключено";
                 System.Windows.Shapes.Ellipse deskDot;
                 if (deskDots.TryGetValue(desk.Name,out deskDot)) {
                     bool live=self || status=="У мережі";
@@ -327,7 +327,6 @@ namespace OfficeChat {
                 desk.Button.BorderBrush=self ? Accent : opticalEdge;
                 // The left marker is intentionally 2px: UIA/tests use it to identify the own desk.
                 desk.Button.BorderThickness=self ? new Thickness(2,0,0,0) : new Thickness(1);
-                AutomationProperties.SetName(desk.Button,desk.Name+" · "+desk.Detail.Text);
                 ComposerId(desk.Button,id.Length>0 ? "MapSeat"+id : "MapDesk"+desk.Name);
             }
         }
@@ -426,11 +425,7 @@ namespace OfficeChat {
                 AutomationProperties.SetItemStatus(pair.Chip,pair.On ? "Вибрано" : "");
             }
             mapEveryone.IsEnabled=anyDesk && composerSources.Count==0;
-            if (selected!=composerSelection.Count) {
-                composerSend.IsEnabled=false;
-                composerBindingHint.Text="Перевірте отримувачів чернетки у чатах.";
-                composerBindingHint.Visibility=Visibility.Visible;
-            }
+            if (selected!=composerSelection.Count) composerSend.IsEnabled=false;
         }
 
         public void OpenOfficeMap() {

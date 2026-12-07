@@ -44,7 +44,12 @@ try {
     $window=Field composerWindow
     $peer=@{id='00000002';name='Нестор';status='У мережі';fingerprint=('AB'*32);enabled=$true;ai_working=$true}
     $self=@{id='00000ABC';name='Влад';status='Ви';enabled=$false}
-    $roster=@{ready=$true;self_id=$self.id;self_ai_working=$true;seats=@($peer,$self);map_seats=@($peer,$self)}
+    $idle=@{id='00000003';name='Олег';status='У мережі';fingerprint=('CD'*32);enabled=$true}
+    $roster=@{ready=$true;self_id=$self.id;self_ai_working=$true;seats=@($peer,$idle,$self);map_seats=@($peer,$idle,$self)}
+    function SelectHeader($id) {
+        $type.GetProperty('ConversationId').GetSetMethod($true).Invoke($app,@($id))
+        Invoke-Composer UpdateComposerControls
+    }
     function Publish($milliseconds) {
         $roster.activity_expires_ms=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()+$milliseconds
         Invoke-Composer ApplyComposerRoster @((BridgeData $roster))
@@ -63,7 +68,33 @@ try {
     $seat=(Field composerSeats) | Where-Object Id -ceq $peer.id
     $desk=(Field mapDesks) | Where-Object Name -ceq $peer.name
     CheckAvatars $true $true
-    Check ((Field typingStatus).Visibility -eq 'Collapsed') 'AI activity produced a chat typing indicator'
+    $idleSeat=(Field composerSeats) | Where-Object Id -ceq $idle.id
+    $idleDesk=(Field mapDesks) | Where-Object Name -ceq $idle.name
+    $header=Field headerStatus
+    function CheckInline($peerText,$headerText) {
+        foreach ($control in $seat.Caption,$desk.Detail) {
+            Check ($control.Text -ceq $peerText -and $control.Visibility -eq 'Visible') "Sender status should be '$peerText'"
+        }
+        foreach ($control in $idleSeat.Caption,$idleDesk.Detail) {
+            Check ($control.Text -ceq $idle.status -and $control.Visibility -eq 'Visible') 'Typing leaked to idle peer'
+        }
+        Check ($header.Text -ceq $headerText -and $header.Visibility -eq 'Visible') "Selected header should be '$headerText'"
+    }
+    CheckInline $peer.status $peer.status  # AI activity alone leaves presence labels intact.
+    $peer.typing_expires_ms=[DateTimeOffset]::UtcNow.AddSeconds(2).ToUnixTimeMilliseconds()
+    Publish 30000
+    CheckInline 'Друкує' 'Друкує'
+    SelectHeader $idle.id
+    CheckInline 'Друкує' $idle.status
+    SelectHeader $peer.id
+    CheckInline 'Друкує' 'Друкує'
+
+    # Only pump WPF. The unchanged snapshot must age out without another roster read.
+    Pump { $seat.Caption.Text -ceq $peer.status -and $desk.Detail.Text -ceq $peer.status -and $header.Text -ceq $peer.status }
+    Check ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $peer.typing_expires_ms) 'Typing expired before its deadline'
+    CheckInline $peer.status $peer.status
+    CheckAvatars $true $true
+    $peer.Remove('typing_expires_ms')
     $type.GetProperty('ConversationId').GetSetMethod($true).Invoke($app,@('all'))
     Invoke-Composer UpdateComposerControls
     Check (!(Field headerFigure).Figure.Child.Tag.On) 'Previous peer animated behind group header'
@@ -80,7 +111,7 @@ try {
     $roster.Remove('self_ai_working')
     Publish 30000
     CheckAvatars $false $true
-    'PASS remote rail, desk, conversation header, self telemetry, offline, independent expiry and legacy fallback'
+    'PASS inline peer typing, idle peer isolation, selected header, dispatcher expiry, avatar telemetry and legacy fallback'
 } finally {
     if ($window) {$type.GetField('composerExit',$flags).SetValue($app,$true);$window.Close()}
     [IO.Directory]::Delete($app.Root,$true)

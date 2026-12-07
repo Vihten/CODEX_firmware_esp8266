@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Collections.Generic;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
@@ -44,19 +46,40 @@ namespace OfficeChat {
             }
             try {
                 var paths=data.GetData(DataFormats.FileDrop) as string[];
-                if (paths!=null && paths.Length>0) { ChooseComposerSources(paths); return; }
-                BitmapSource bitmap=ClipboardBitmap(data);
-                if (bitmap==null) throw new IOException("Не вдалося прочитати зображення з буфера.");
-                bitmap=new WriteableBitmap(bitmap);
-                bitmap.Freeze();
-                string folder=Path.Combine(Root,"clipboard-images");
+                var items=new List<PreviewItem>();
+                if (paths!=null && paths.Length>0) {
+                    items.AddRange(paths.Select(path=>new PreviewItem {Path=path}));
+                } else {
+                    var bitmap=ClipboardBitmap(data);
+                    if (bitmap==null) throw new IOException("Не вдалося прочитати зображення з буфера.");
+                    var copy=new WriteableBitmap(bitmap);
+                    copy.Freeze();
+                    items.Add(new PreviewItem {Bitmap=copy});
+                }
+                string caption=composerText.Text;
+                string thread=ConversationId;
+                var recipients=composerSelection.ToArray();
+                bool send;
                 composerBusy=true;
-                string path;
                 try {
-                    UpdateComposerControls();
-                    path=await Task.Run(delegate { return SaveClipboardBitmap(folder,bitmap); });
-                } finally { composerBusy=false; UpdateComposerControls(); }
-                if (!composerExit) ChooseComposerSources(new[]{path});
+                    if (!ConfirmClipboardItems(items,ref caption,out send) || composerExit) return;
+                    var folder=Path.Combine(Root,"clipboard-images");
+                    var sources=await Task.Run(delegate {
+                        return items.Select(item=>InspectComposerSource(item.Path ?? SaveClipboardBitmap(folder,item.Bitmap))).ToList();
+                    });
+                    if (composerExit || thread!=ConversationId || recipients.Length!=composerSelection.Count ||
+                        recipients.Any(pair=>!composerSelection.Contains(pair))) return;
+                    var existing=new HashSet<string>(composerSources.Select(f=>f.Path),StringComparer.OrdinalIgnoreCase);
+                    if(existing.Union(sources.Select(f=>f.Path),StringComparer.OrdinalIgnoreCase).Count()>512)
+                        throw new IOException("За одне повідомлення можна надіслати до 512 вкладень.");
+                    foreach(var source in sources) if(existing.Add(source.Path)) AddComposerSource(source);
+                    composerText.Text=caption;
+                    RestoreAttachmentCapsule();
+                    if (showingMap) ExpandMapEditor();
+                } finally { composerBusy=false;UpdateComposerControls(); }
+                ComposerEdited();
+                if (send && composerSend.IsEnabled) SendComposer();
+                else { FlushComposerEdits(); composerText.Focus(); }
             } catch (Exception ex) { composerStatus.Text=ex.GetBaseException().Message; }
         }
 

@@ -25,7 +25,7 @@ namespace OfficeChat {
             public TextBlock Title, Caption, Unread, Initial;
             public Border Color, Presence;
             public AvatarView Avatar;
-            public string Hue="";
+            public string Hue="", AvatarStyle="", AvatarPalette="";
             public string Name, Id = "", Pin = "", Status = "";
             public bool Eligible;
         }
@@ -35,10 +35,11 @@ namespace OfficeChat {
             public string Path, Name, Kind;
             public bool Available;
             public TextBlock Label;
+            public bool HasThumbnail;
         }
 
         readonly List<ComposerSource> composerSources=new List<ComposerSource>();
-        StackPanel composerFiles;
+        WrapPanel composerFiles;
         Window composerWindow;
         StackPanel composerEditor;
         DockPanel conversationSurface;
@@ -586,7 +587,14 @@ namespace OfficeChat {
             composerEditor=new StackPanel {Margin=new Thickness(3)};
             page.Children.Add(composerEditor);
             var field=new DockPanel();
-            var fieldFrame=new Border {Child=field,CornerRadius=new CornerRadius(26),Background=Tone("#C9EDF4F2",SystemColors.ControlBrush),
+            composerFiles=new WrapPanel();
+            var fieldLayout=new DockPanel();
+            var shelfFiles=new ScrollViewer {Content=composerFiles,MaxHeight=112,
+                VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
+            DockPanel.SetDock(shelfFiles,Dock.Top);
+            fieldLayout.Children.Add(shelfFiles);
+            fieldLayout.Children.Add(field);
+            var fieldFrame=new Border {Child=fieldLayout,CornerRadius=new CornerRadius(26),Background=Tone("#C9EDF4F2",SystemColors.ControlBrush),
                 Padding=new Thickness(14,4,4,4),Margin=new Thickness(4,4,4,3),
                 BorderBrush=opticalEdge,BorderThickness=new Thickness(1)};
             // The field and the drop capsule share one slot: while a file is dragged the capsule takes the
@@ -670,9 +678,7 @@ namespace OfficeChat {
                     if (paths!=null) ChooseComposerSources(paths);
                 } else RestoreAttachmentCapsule();
             };
-            composerFiles=new StackPanel();
-            composerEditor.Children.Add(new ScrollViewer {Content=composerFiles,MaxHeight=110,
-                HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
+
 
             composerText.GotKeyboardFocus+=delegate {fieldFrame.BorderBrush=Accent;};
             composerText.LostKeyboardFocus+=delegate {fieldFrame.BorderBrush=opticalEdge;};
@@ -1080,7 +1086,8 @@ namespace OfficeChat {
             if (group) {headerAvatar.Background=AeroTheme.Ice; headerAvatar.BorderThickness=new Thickness(0); headerAvatar.Child=headerGroupIcon;}
             else {
                 if (headerFigure==null) headerFigure=MakeAvatar(34,false);
-                PaintAvatar(headerFigure,current!=null ? current.Name : "",current!=null ? current.Hue : null,"","");
+                PaintAvatar(headerFigure,current!=null ? current.Name : "",current!=null ? current.Hue : null,
+                    current!=null ? current.AvatarStyle : "",current!=null ? current.AvatarPalette : "");
                 headerFigure.Root.Width=headerFigure.Root.Height=34;
                 if (headerAvatar.Child!=headerFigure.Root) {headerAvatar.Child=null; headerAvatar.Child=headerFigure.Root;}
                 headerAvatar.Background=Brushes.Transparent;
@@ -1258,24 +1265,11 @@ namespace OfficeChat {
 
         void AddComposerSource(ComposerSource source) {
             composerSources.Add(source);
-            var row=new DockPanel();
-            var remove=ComposerGlyph("Прибрати · "+source.Name,MaterialIcons.Close,delegate {
-                composerSources.Remove(source);
-                composerFiles.Children.Remove(row);
-                RestoreAttachmentCapsule();
-                ComposerEdited();
-            });
-            DockPanel.SetDock(remove,Dock.Right);
-            row.Children.Add(remove);
-            source.Label=ComposerLabel("",Muted);
-            source.Label.Margin=new Thickness(12,0,4,0);
-            source.Label.ToolTip=source.Path;
-            UpdateSourceLabel(source);
-            row.Children.Add(source.Label);
-            composerFiles.Children.Add(row);
+            composerFiles.Children.Add(CreateAttachmentChip(source));
         }
 
         static void UpdateSourceLabel(ComposerSource source) {
+            source.Label.Visibility=source.HasThumbnail && source.Available ? Visibility.Collapsed : Visibility.Visible;
             source.Label.Text=(source.Available ? "" : "Недоступно · ")+
                 (source.Kind=="folder" ? "Папка · " : "")+source.Name;
         }
@@ -1500,9 +1494,14 @@ namespace OfficeChat {
                 seat.Presence.BorderBrush=online ? Accent : Muted;
                 seat.Presence.Background=online ? Accent : Brushes.Transparent;
                 string color=Detail(row,"color");
-                if (Regex.IsMatch(color,@"^#[a-fA-F0-9]{6}$")) {
-                    if (!Equals(seat.Color.Tag,color)) {seat.Hue=color; PaintAvatar(seat.Avatar,seat.Name,color,"",""); seat.Color.Tag=color;}
-                } else if (seat.Color.Tag!=null || seat.Avatar.Figure.Child==null) {seat.Hue=""; PaintAvatar(seat.Avatar,seat.Name,null,"",""); seat.Color.Tag=null;}
+                string style=Detail(row,"avatar_style"), palette=Detail(row,"avatar_palette");
+                if (seat.Hue!=color || seat.AvatarStyle!=style || seat.AvatarPalette!=palette ||
+                    seat.Avatar.Figure.Child==null) {
+                    seat.Hue=color;
+                    seat.AvatarStyle=style;
+                    seat.AvatarPalette=palette;
+                    PaintAvatar(seat.Avatar,seat.Name,color,style,palette);
+                }
                 SetTyping(FigureOf(seat.Avatar),online && PeerAiWorking(row));
                 int unread;
                 if (!Int32.TryParse(Detail(row,"unread"),out unread)) unread=ConversationUnreadCount(id);

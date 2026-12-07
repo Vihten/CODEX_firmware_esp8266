@@ -417,6 +417,13 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
     $rows = @([ordered]@{id=$Context.Client;name=$Context.Name;online=$true})
     $candidates = @()
     if ($Context.Peer) {
+        if ($Context.Peer.PSObject.Methods['SetAvatar']) {
+            $profile = $null
+            try { $profile = Read-ChatObject (Join-Path $Root 'profile.json') 1024 } catch {}
+            if ($profile.style -is [string] -and $profile.palette -is [string]) {
+                $Context.Peer.SetAvatar($profile.style,$profile.palette)
+            } else { $Context.Peer.SetAvatar('','') }
+        }
         foreach ($peer in (Get-ChatPeerRoster $Context.Peer | Sort-Object id)) {
             $binding = $Context.Applied[$peer.id]
             if ($binding) {
@@ -427,7 +434,12 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
                     } catch { }
                 }
                 if ($peer.online) { $Context.Online[$peer.id] = $true }
-                $rows += [ordered]@{id=$peer.id;name=$binding.name;online=[bool]$peer.online;trusted=$true;fingerprint=$binding.fingerprint}
+                $row = [ordered]@{id=$peer.id;name=$binding.name;online=[bool]$peer.online;trusted=$true;fingerprint=$binding.fingerprint}
+                if ($peer.pin -ceq $binding.fingerprint -and $peer.name -ceq $binding.name -and $peer.avatar_style -is [string]) {
+                    $row.avatar_style = $peer.avatar_style
+                    $row.avatar_palette = $peer.avatar_palette
+                }
+                $rows += $row
             }
         }
         $candidates = @(foreach ($peer in (Get-ChatPeerCandidates $Context.Peer | Sort-Object id,pin,address)) {

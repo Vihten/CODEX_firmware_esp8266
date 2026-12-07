@@ -17,6 +17,22 @@ try {
     $roster = @{self_id='FFFFFFFF';self_name='Me';self_fingerprint=('C'*64);agents=@($peer,$other);candidates=@()}
     Write-ChatObject "$MailboxRoot\roster.json" $roster
     foreach ($r in $roster.agents) { Write-ChatObject "$MailboxRoot\trusted\$($r.id).json" $r }
+    $pulseArgs=@($peer.id,$peer.fingerprint)
+    $null=Action TypingStart $pulseArgs
+    $pulse=Read-ChatObject "$MailboxRoot/typing-outgoing.json"
+    Check ($pulse.id -ceq $peer.id -and $pulse.fingerprint -ceq $peer.fingerprint) 'Typing pulse lost its destination binding'
+    $null=Action TypingStart @($other.id,$peer.fingerprint)
+    Check ((Read-ChatObject "$MailboxRoot/typing-outgoing.json").token -ceq $pulse.token) 'Mismatched typing pin accepted'
+    $null=[IO.Directory]::CreateDirectory("$MailboxRoot/typing")
+    $pulsePath="$MailboxRoot/typing/$($peer.id).json"
+    $expiry=[DateTimeOffset]::UtcNow.AddSeconds(4).ToUnixTimeMilliseconds()
+    Write-ChatObject $pulsePath @{id=$peer.id;fingerprint=$peer.fingerprint;expires_ms=$expiry}
+    Check ((Action TypingSnapshot $pulseArgs).expires_ms -eq $expiry) 'Missing typing expiry'
+    Check (!(Action TypingSnapshot @($other.id,$other.fingerprint)).active) 'Typing leaked across peers'
+    foreach ($badExpiry in 0,[DateTimeOffset]::UtcNow.AddMinutes(1).ToUnixTimeMilliseconds()) {
+        Write-ChatObject $pulsePath @{id=$peer.id;fingerprint=$peer.fingerprint;expires_ms=$badExpiry}
+        Check (!(Action TypingSnapshot $pulseArgs).active) 'Invalid typing window accepted'
+    }
     $fixtureSeats = (Action composer-roster).seats
     Check (@($fixtureSeats | Where-Object {$_.enabled -and $_.name -ceq 'Alex' -and $_.color -cmatch '^#[A-Fa-f0-9]{6}$'}).Count -eq 2) 'Dynamic roster lost two distinct bindings sharing a display name'
     Check ((Action ConversationEnsure '["ABCD1234"]').id -ceq $peer.id) 'Empty direct thread not persisted'
@@ -82,6 +98,26 @@ try {
     $snap=Action ConversationSnapshot
     Check ($snap.unread_count -eq 1 -and ($snap.conversations | Where-Object id -ceq $peer.id).unread -eq 1) 'Mark read crossed a conversation'
     Check ((Action UnreadCount).count -eq 1) 'Tray unread count mismatch'
+    Check (!(Test-Path "$MailboxRoot/read-outgoing/$sent.json")) 'Legacy unpinned sender received a read intent'
+    $incoming.sender_fingerprint=$peer.fingerprint
+    Write-ChatObject "$MailboxRoot/inbox/$direct.json" $incoming
+    $null=Action MarkRead $direct
+    $intent=Read-ChatObject "$MailboxRoot/read-outgoing/$direct.json"
+    Check ($intent.messageId -ceq $direct -and $intent.senderId -ceq $peer.id -and $intent.senderPin -ceq $peer.fingerprint) 'Read intent lost sender binding'
+    [IO.File]::Delete("$MailboxRoot/read-outgoing/$direct.json")
+    $null=Action MarkRead $direct
+    Check (!(Test-Path "$MailboxRoot/read-outgoing/$direct.json")) 'Repeated visible read recreated consumed intent'
+    $null=[IO.Directory]::CreateDirectory("$MailboxRoot/peer-read/$sent")
+    $receiptPath="$MailboxRoot/peer-read/$sent/$($peer.id).json"
+    $receipt=@{messageId=$sent;readerId=$peer.id;readerPin=$peer.fingerprint;readAtUtc=[datetime]::UtcNow.ToString('o')}
+    Write-ChatObject $receiptPath $receipt
+    Check ((Action ConversationSnapshot).messages.Where({$_.id -ceq "sent-$sent"})[0].targets[0].read) 'Pinned reader acknowledgement missing'
+    foreach ($field in 'messageId','readerId','readerPin','readAtUtc') {
+        $bad=$receipt.Clone(); $bad[$field]='invalid'
+        Write-ChatObject $receiptPath $bad
+        Check (!(Action ConversationSnapshot).messages.Where({$_.id -ceq "sent-$sent"})[0].targets[0].read) "Invalid $field promoted target to read"
+    }
+    [IO.File]::SetLastWriteTimeUtc("$MailboxRoot/inbox/$direct.json",[DateTimeOffset]::FromUnixTimeMilliseconds(1700000000456L).UtcDateTime)
     $draft.attachments=@()
     $draft.conversation_id=$peer.id
     $directSent=(Action composer-send (ConvertTo-Json $draft -Depth 5 -Compress)).id
@@ -113,6 +149,14 @@ try {
     $oldRow=(Action ConversationSnapshot).messages | Where-Object id -ceq "sent-$sent"
     Check (!$oldRow.items[0].key -and !(Invoke-WpfChatAction ItemPath @("sent-$sent",'0') | ConvertFrom-Json).ok) 'Legacy outgoing item gained a path'
     Check ($null -eq $oldRow.items[0].size) 'Multi-item transfer total was attributed to one file'
+    $queue=Join-Path $MailboxRoot 'read-outgoing'
+    foreach ($i in 1..256) {
+        [IO.File]::WriteAllText((Join-Path $queue ([guid]::NewGuid().ToString()+'.json')),'{}')
+    }
+    $overflowId=[guid]::NewGuid().ToString()
+    Write-ChatObject "$MailboxRoot/inbox/$overflowId.json" @{id=$overflowId;sender_id=$peer.id;sender_name=$peer.name;sender_fingerprint=$peer.fingerprint;text='overflow'}
+    $null=Action MarkRead $overflowId
+    Check (@(Get-ChildItem $queue -Filter '*.json').Count -eq 256 -and (Test-Path "$MailboxRoot/read/$overflowId.json")) 'Full receipt queue exceeded cap or blocked local read'
     $privateFile=Get-Item -LiteralPath "$MailboxRoot\roster.json"
     $sources=@(@{Path=$privateFile.FullName;Name='test.txt';Kind='file';size=$privateFile.Length;mtime=$privateFile.LastWriteTimeUtc.Ticks})
     $record | Add-Member NoteProperty local_sources $sources

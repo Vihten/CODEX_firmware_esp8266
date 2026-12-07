@@ -317,7 +317,7 @@ namespace OfficeChat {
                     if (self && !registered) {selfViews.Add(desk.Avatar); selfHalos.Add(desk.Avatar.Halo); desk.Avatar.Halo.Working=aiShownWorking;}
                     if (!self && registered) {selfViews.Remove(desk.Avatar); selfHalos.Remove(desk.Avatar.Halo); desk.Avatar.Halo.Working=false;}
                     if (self) PaintAvatar(desk.Avatar,selfName.Length>0 ? selfName : desk.Name,selfColor.Length>0 ? selfColor : Detail(row,"color"),selfEmoji,selfPalette);
-                    else PaintAvatar(desk.Avatar,desk.Name,Detail(row,"color"),"","");
+                    else PaintAvatar(desk.Avatar,desk.Name,Detail(row,"color"),Detail(row,"avatar_style"),Detail(row,"avatar_palette"));
                     // Offline colleagues stay visible but recede, so the reachable ones read first.
                     desk.Avatar.Bubble.Opacity=self || status=="У мережі" ? 1 : 0.55;
                     // A colleague whose AI is spending tokens right now types at the desk, like the own figure does.

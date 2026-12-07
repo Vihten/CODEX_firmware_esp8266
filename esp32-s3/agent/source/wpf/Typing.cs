@@ -9,8 +9,9 @@ namespace OfficeChat {
     partial class ChatApp {
         TextBlock typingStatus;
         DispatcherTimer typingTimer;
-        bool typingReading, typingWriting, typingActive;
-        long typingNextRead, typingNextWrite;
+        bool typingReading, typingActive;
+        long typingNextRead, typingNextWrite, typingExpires;
+        string typingWritePeer="", typingWritePin="";
         string typingPeer = "", typingPin = "";
 
         void BuildTypingStatus(Panel header) {
@@ -46,6 +47,7 @@ namespace OfficeChat {
                 ClearTypingStatus();
                 typingPeer=id; typingPin=pin; typingNextRead=0;
             }
+            if (typingActive && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()>=typingExpires) ClearTypingStatus();
             if (typingActive) {
                 int dots=Motion.Enabled ? 1+(int)(now/(Stopwatch.Frequency/3)%3) : 3;
                 typingStatus.Text="Набирає повідомлення"+new string('.',dots);
@@ -58,7 +60,8 @@ namespace OfficeChat {
                 var result=await ComposerWork(delegate {return Call("TypingSnapshot",id,pin);});
                 var current=CurrentTypingSeat();
                 if (current==null || current.Id!=id || current.Pin!=pin) return;
-                typingActive=ComposerFlag(result,"active");
+                typingActive=ComposerFlag(result,"active") && Int64.TryParse(Detail(result,"expires_ms"),out typingExpires) &&
+                    typingExpires>DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 if (!typingActive) ClearTypingStatus();
             } catch {ClearTypingStatus();}
             finally {typingReading=false;}
@@ -67,14 +70,20 @@ namespace OfficeChat {
         async void PublishTypingPulse() {
             var seat=CurrentTypingSeat();
             long now=Stopwatch.GetTimestamp();
-            if (seat==null || typingWriting || now<typingNextWrite || !composerText.IsKeyboardFocusWithin ||
+            string selectedPin;
+            if (seat==null || !composerSelection.TryGetValue(seat.Id,out selectedPin) || selectedPin!=seat.Pin ||
+                (typingWritePeer==seat.Id && typingWritePin==seat.Pin && now<typingNextWrite) || !composerText.IsKeyboardFocusWithin ||
                 String.IsNullOrWhiteSpace(composerText.Text) || !CanEditConversation()) return;
             string id=seat.Id, pin=seat.Pin;
-            typingWriting=true;
+            typingWritePeer=id; typingWritePin=pin;
             typingNextWrite=now+2*Stopwatch.Frequency;
-            try {await ComposerWork(delegate {return Call("TypingStart",id,pin);});}
+            try {
+                await ComposerWork(delegate {
+                    if (Stopwatch.GetTimestamp()-now<2*Stopwatch.Frequency) Call("TypingStart",id,pin);
+                    return true;
+                });
+            }
             catch { }
-            finally {typingWriting=false;}
         }
     }
 }

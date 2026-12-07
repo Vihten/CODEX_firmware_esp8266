@@ -75,13 +75,24 @@ namespace OfficeChat {
                 media.Children.Clear();
                 media.Children.Add(new Image {Source=thumb,Stretch=Stretch.UniformToFill});
                 row.Children.Remove(remove);
+                var chip=(Border)content.Parent;
+                content.Children.Remove(row);
+                var frame=new Border {Child=row,CornerRadius=chip.CornerRadius,Background=chip.Background,
+                    BorderBrush=chip.BorderBrush,BorderThickness=chip.BorderThickness,Padding=chip.Padding,
+                    Margin=new Thickness(0,7,7,0)};
+                chip.Background=Brushes.Transparent;
+                chip.BorderThickness=new Thickness(0);
+                chip.Padding=new Thickness(0);
+                content.Children.Add(frame);
                 content.Children.Add(remove);
-                remove.Background=ActionFace;
-                remove.BorderBrush=ChromeEdge;
-                remove.BorderThickness=new Thickness(1);
+                remove.Width=16; remove.Height=16;
+                var cross=(System.Windows.Shapes.Path)remove.Content;
+                cross.Width=7; cross.Height=7; cross.StrokeThickness=1.2;
+                remove.Background=Tone("#D3DEE6",SystemColors.ControlBrush);
+                remove.BorderThickness=new Thickness(0);
                 remove.HorizontalAlignment=HorizontalAlignment.Right;
                 remove.VerticalAlignment=VerticalAlignment.Top;
-                remove.Margin=new Thickness(0,1,1,0);
+                remove.Margin=new Thickness(0);
                 source.HasThumbnail=true;
                 UpdateSourceLabel(source);
             } catch(IOException) { }

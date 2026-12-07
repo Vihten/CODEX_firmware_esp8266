@@ -46,26 +46,21 @@ namespace OfficeChat {
             }
             try {
                 var paths=data.GetData(DataFormats.FileDrop) as string[];
-                var items=new List<PreviewItem>();
-                if (paths!=null && paths.Length>0) {
-                    items.AddRange(paths.Select(path=>new PreviewItem {Path=path}));
-                } else {
-                    var bitmap=ClipboardBitmap(data);
-                    if (bitmap==null) throw new IOException("Не вдалося прочитати зображення з буфера.");
-                    var copy=new WriteableBitmap(bitmap);
-                    copy.Freeze();
-                    items.Add(new PreviewItem {Bitmap=copy});
+                BitmapSource bitmap=null;
+                if (paths==null || paths.Length==0) {
+                    var original=ClipboardBitmap(data);
+                    if (original==null) throw new IOException("Не вдалося прочитати зображення з буфера.");
+                    bitmap=new WriteableBitmap(original);
+                    bitmap.Freeze();
                 }
-                string caption=composerText.Text;
                 string thread=ConversationId;
                 var recipients=composerSelection.ToArray();
-                bool send;
                 composerBusy=true;
                 try {
-                    if (!ConfirmClipboardItems(items,ref caption,out send) || composerExit) return;
                     var folder=Path.Combine(Root,"clipboard-images");
                     var sources=await Task.Run(delegate {
-                        return items.Select(item=>InspectComposerSource(item.Path ?? SaveClipboardBitmap(folder,item.Bitmap))).ToList();
+                        var incoming=bitmap==null ? paths : new[]{SaveClipboardBitmap(folder,bitmap)};
+                        return incoming.Select(InspectComposerSource).ToList();
                     });
                     if (composerExit || thread!=ConversationId || recipients.Length!=composerSelection.Count ||
                         recipients.Any(pair=>!composerSelection.Contains(pair))) return;
@@ -73,13 +68,11 @@ namespace OfficeChat {
                     if(existing.Union(sources.Select(f=>f.Path),StringComparer.OrdinalIgnoreCase).Count()>512)
                         throw new IOException("За одне повідомлення можна надіслати до 512 вкладень.");
                     foreach(var source in sources) if(existing.Add(source.Path)) AddComposerSource(source);
-                    composerText.Text=caption;
                     RestoreAttachmentCapsule();
+                    composerStatus.Text="";
                     if (showingMap) ExpandMapEditor();
                 } finally { composerBusy=false;UpdateComposerControls(); }
-                ComposerEdited();
-                if (send && composerSend.IsEnabled) SendComposer();
-                else { FlushComposerEdits(); composerText.Focus(); }
+                ComposerEdited(); FlushComposerEdits(); composerText.Focus();
             } catch (Exception ex) { composerStatus.Text=ex.GetBaseException().Message; }
         }
 

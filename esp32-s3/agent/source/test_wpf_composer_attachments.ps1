@@ -192,7 +192,17 @@ try {
     Pump {!(Field composerProbing)}
     Check ((Field composerSources)[1].Available -and !(Field composerSources)[2].Available) 'Restore missed folder or missing-file state'
     Check (!(Field composerSend).IsEnabled) 'Missing source permitted send'
-    $remove=(Field composerFiles).Children[2].Children[0]
+    function Find-RemoveButton($element) {
+        if ($element -is [Windows.Controls.Button]) { $element; return }
+        foreach ($child in [Windows.LogicalTreeHelper]::GetChildren($element)) {
+            if ($child -is [Windows.DependencyObject]) { Find-RemoveButton $child }
+        }
+    }
+    $chip=(Field composerFiles).Children[2]
+    Check ($chip -is [Windows.Controls.Border]) 'Expected a Border for the missing file chip'
+    $buttons=@(Find-RemoveButton $chip)
+    Check ($buttons.Count -eq 1) 'Expected one remove button in the missing file chip'
+    $remove=$buttons[0]
     $remove.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Primitives.ButtonBase]::ClickEvent))
     Check ((Field composerSources).Count -eq 3 -and (Field composerSend).IsEnabled) 'Individual removal failed'
 

@@ -504,11 +504,12 @@ function Get-WpfReceivedItems($m) {
     }
 }
 
-function Get-WpfOutgoingItemPath([string]$id,[int]$index) {
+function Get-WpfOutgoingItemPath([string]$id,[int]$index,[switch]$Preview) {
     Assert-WpfUuid $id
-    $record = Read-ChatObject (Join-Path $MailboxRoot "deliveries/$id.json") 2MB
+    $record = if ($Preview) { Get-WpfPreviewRecord 'deliveries' $id }
+              else { Read-ChatObject (Join-Path $MailboxRoot "deliveries/$id.json") 2MB }
     $sources = $record.local_sources
-    if ($record.id -cne $id -or $sources -isnot [array] -or $index -lt 0 -or $index -ge $sources.Count -or
+    if ($record.id -cne $id -or $record.items -isnot [array] -or $sources -isnot [array] -or $index -lt 0 -or $index -ge $sources.Count -or
         $record.items.Count -ne $sources.Count) { throw 'Вкладення недоступне.' }
     $original = @{text=$record.text;recipient_ids=@($record.targets | ForEach-Object id);sources=$sources}
     if (!$record.digest -or $record.digest -cne (Get-ChatDraftDigest $original)) { throw 'Пошкоджено запис доставки.' }
@@ -516,11 +517,139 @@ function Get-WpfOutgoingItemPath([string]$id,[int]$index) {
     $item = $record.items[$index]
     $kind = if ($source.Kind -ceq 'folder') { 'directory' } else { 'file' }
     if ($item.name -cne $source.Name -or $item.kind -cne $kind) { throw 'Вкладення недоступне.' }
-    $current = New-ChatSourceReferences $MailboxRoot @($source)
-    if ($current.mtime -ne $source.mtime -or $current.size -ne $source.size -or $current.Path -cne $source.Path) {
-        throw 'Джерело вкладення змінилося.'
+    $stream = $null
+    try {
+        if ($Preview) {
+            if ($kind -cne 'file' -or !(Test-WpfPreviewImageName $item.name) -or
+                !(Test-WpfPreviewImageName ([IO.Path]::GetFileName($source.Path)))) { return }
+            # Keep the size stable through clipboard-cache digest verification.
+            $stream = Open-WpfPreviewFile $source.Path
+        }
+        $current = New-ChatSourceReferences $MailboxRoot @($source)
+        if ($current.mtime -ne $source.mtime -or $current.size -ne $source.size -or $current.Path -cne $source.Path) {
+            throw 'Джерело вкладення змінилося.'
+        }
+        $current.Path
+    } finally { if ($stream) { $stream.Dispose() } }
+}
+
+function Test-WpfPreviewImageName($name) {
+    (Test-ChatAttachmentName $name) -and [IO.Path]::GetExtension($name) -in '.png','.jpg','.jpeg','.gif','.bmp','.tif','.tiff'
+}
+
+function Test-WpfLocalPreviewPath($path) {
+    # Inline rendering is automatic. Reject UNC, devices and mapped network drives
+    # before asking the existing attachment resolvers to inspect the source.
+    if ($path -isnot [string] -or $path -notmatch '\A[A-Za-z]:\\' -or $path.Substring(2).Contains(':') -or
+        [IO.Path]::GetFullPath($path) -cne $path) { return $false }
+    $part = [IO.Path]::GetPathRoot($path)
+    if ([IO.DriveInfo]::new($part).DriveType -notin 'Fixed','Removable','Ram') { return $false }
+    foreach ($leaf in $path.Substring($part.Length).Split('\',[StringSplitOptions]::RemoveEmptyEntries)) {
+        $part = [IO.Path]::Combine($part,$leaf)
+        try { $attributes = [IO.File]::GetAttributes($part) }
+        catch [IO.FileNotFoundException] { return $false }
+        catch [IO.DirectoryNotFoundException] { return $false }
+        if ($attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Offline)) { throw 'Зображення недоступне.' }
     }
-    $current.Path
+    return $true
+}
+
+function Get-WpfPreviewRecord($folder,$id) {
+    $path = [IO.Path]::Combine($MailboxRoot,$folder,"$id.json")
+    if (Test-WpfLocalPreviewPath $path) {
+        $record = Read-ChatObject $path 2MB
+        if ($record.id -cne $id) { throw 'Зображення недоступне.' }
+        return $record
+    }
+}
+
+function Open-WpfPreviewFile($path) {
+    if (!(Test-WpfLocalPreviewPath $path)) { throw 'Зображення недоступне.' }
+    $stream = [IO.File]::Open($path,'Open','Read','Read')
+    if (!$stream.Length -or $stream.Length -gt 16MB) {
+        $stream.Dispose()
+        throw 'Зображення недоступне.'
+    }
+    return $stream
+}
+
+function Get-WpfPreviewDownloads {
+    # Reading the known-folder registration does not contact a redirected share.
+    $folders = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders')
+    try { if ($folders) { $dir = $folders.GetValue('{374DE290-123F-4565-9164-39C4925E467B}') } }
+    finally { if ($folders) { $folders.Dispose() } }
+    if ($dir) { return $dir }
+    [IO.Path]::Combine([Environment]::GetFolderPath('UserProfile'),'Downloads')
+}
+
+function Get-WpfLegacySentPreview($id,$record) {
+    # The sender staged FILE1 under its UUID. No source path from the envelope
+    # is used, even when a draft survives only in the failed/recovered folder.
+    if ($record.items -or $record.local_sources) { return }
+    foreach ($folder in 'outbox','failed','recovered') {
+        $draft = Get-WpfPreviewRecord $folder $id
+        if ($draft) { break }
+    }
+    if ($draft) {
+        if ($draft.sources -or !(Test-ChatAttachmentDescriptor $draft.attachment) -or
+            !(Test-WpfPreviewImageName $draft.attachment.name) -or
+            ($record.attachment_name -and $record.attachment_name -cne $draft.attachment.name) -or
+            ($record.digest -and $record.digest -cne (Get-ChatDraftDigest $draft))) { return }
+    } elseif (!$record.digest -or !(Test-WpfPreviewImageName $record.attachment_name) -or
+        $record.text -isnot [string] -or !$record.targets) { return }
+
+    $path = [IO.Path]::Combine($MailboxRoot,'outgoing-attachments',"$id.bin")
+    $stream = Open-WpfPreviewFile $path
+    try {
+        $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($draft) {
+            if ($draft.attachment.size -eq $stream.Length -and $draft.attachment.sha256 -ceq $hash) { return $path }
+        } else {
+            $original = @{recipient_ids=@($record.targets | ForEach-Object id);text=$record.text;attachment=@{
+                name=$record.attachment_name;size=$stream.Length;sha256=$hash
+            }}
+            if ($record.digest -ceq (Get-ChatDraftDigest $original)) { return $path }
+        }
+    } finally { $stream.Dispose() }
+}
+
+function Get-WpfPreviewPath([string]$rowId,[string]$key) {
+    $legacy = $key -ceq 'legacy'
+    if (!$legacy) {
+        if ($key -cnotmatch '\A(?:0|[1-9][0-9]{0,4})\z') { return }
+        $index = [int]$key
+    }
+    if ($rowId.StartsWith('sent-',[StringComparison]::Ordinal)) {
+        $id = $rowId.Substring(5)
+        Assert-WpfUuid $id
+        if ($legacy) { return Get-WpfLegacySentPreview $id (Get-WpfPreviewRecord 'deliveries' $id) }
+        return Get-WpfOutgoingItemPath $id $index -Preview
+    }
+
+    Assert-WpfUuid $rowId
+    $m = Get-WpfPreviewRecord 'seen' $rowId
+    if (!$m) { $m = Get-WpfPreviewRecord 'inbox' $rowId }
+    if ($m.sender_name -isnot [string] -or $m.text -isnot [string]) { return }
+    if ($legacy) {
+        if ($m.attachments) { return }
+        $item = $m.attachment
+    } else {
+        if ($m.attachments -isnot [array] -or $index -ge $m.attachments.Count) { return }
+        $item = $m.attachments[$index]
+    }
+    if ($item.directory -or !(Test-ChatAttachmentDescriptor $item) -or !(Test-WpfPreviewImageName $item.name) -or
+        $item.size -gt 16MB) { return }
+    $localDownloads = Get-WpfPreviewDownloads
+    if (!(Test-WpfLocalPreviewPath $localDownloads) -or !(Test-WpfLocalPreviewPath $item.path)) { return }
+    # Reuse the transfer validators without invoking the interactive resolver,
+    # which may create or follow a redirected Downloads directory.
+    function Get-ChatDownloadsDirectory { $localDownloads }
+    $path = if ($legacy) { Get-ChatAttachmentPath $MailboxRoot $rowId $item -Received } else { Get-ChatReceivedItemPath $m $index }
+    if (!$path) { return }
+    $stream = Open-WpfPreviewFile $path
+    try {
+        if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ieq $item.sha256) { return $path }
+    } finally { $stream.Dispose() }
 }
 
 function Get-WpfJournal {
@@ -731,7 +860,7 @@ function Invoke-WpfChatAction {
     $lock = $null
     try {
         $arity = @{'composer-roster'=0;'composer-load'=0;'composer-clear'=0;'composer-save'=1;'composer-send'=1
-            ConversationSnapshot=0;ConversationEnsure=1;'composer-recover-id'=1;'composer-delivery'=1;'composer-recover'=0;'composer-retry'=2;'composer-cancel'=2;ItemPath=2;IncomingProgress=0;Journal=0;InboxNext=0;InboxShown=1
+            ConversationSnapshot=0;ConversationEnsure=1;'composer-recover-id'=1;'composer-delivery'=1;'composer-recover'=0;'composer-retry'=2;'composer-cancel'=2;ItemPath=2;ImagePreviewPath=2;IncomingProgress=0;Journal=0;InboxNext=0;InboxShown=1
             MarkRead=1;UnreadCount=0;Reply=2;FilePath=1;peers=0;approve=5;diagnostic=2;probe=1;TypingStart=2;TypingSnapshot=2
             'update-status'=0;'update-check'=0;restart=0;'board-pair'=0}
         if (!$arity.ContainsKey($Action) -or $Arguments.Count -ne $arity[$Action]) { throw 'Некоректна команда або аргументи.' }
@@ -783,6 +912,11 @@ function Invoke-WpfChatAction {
                         $transfer
                     })
                 }
+            }
+            'ImagePreviewPath' {
+                try { $path = Get-WpfPreviewPath $first $second } catch { $path = $null }
+                if (!$path) { throw 'Зображення недоступне.' }
+                $data = @{path=$path}
             }
             'ItemPath' {
                 if ($second -cnotmatch '\A(?:0|[1-9][0-9]{0,4})\z') { throw 'Невідоме вкладення.' }

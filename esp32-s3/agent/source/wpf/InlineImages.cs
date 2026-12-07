@@ -1,0 +1,154 @@
+using System;
+using System.IO;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+
+namespace OfficeChat {
+    partial class ChatApp {
+        const long PreviewByteLimit=16L*1024*1024;
+        const long PreviewPixelLimit=16000000;
+        static readonly SemaphoreSlim previewWorkers=new SemaphoreSlim(2);
+
+        static bool HistoryRaster(JournalItem item) {
+            return !item.Directory && IsPreviewImage(item.Name) && !IsGif(item) &&
+                (!item.Size.HasValue || item.Size.Value<=PreviewByteLimit);
+        }
+
+        // The bridge checks attachment identity and ownership. Recheck the local path
+        // before opening a stream; never give an attachment name or URI to an image loader.
+        static bool LocalPreviewFile(string path) {
+            if (String.IsNullOrEmpty(path) || path.Length<4 || path[1]!=':' || path[2]!='\\' ||
+                !((path[0]>='A' && path[0]<='Z') || (path[0]>='a' && path[0]<='z')) ||
+                path.IndexOf(':',2)>=0 || Path.GetFullPath(path)!=path) return false;
+            string root=Path.GetPathRoot(path);
+            var drive=new DriveInfo(root).DriveType;
+            if (drive!=DriveType.Fixed && drive!=DriveType.Removable && drive!=DriveType.Ram) return false;
+            string current=root;
+            foreach (string part in path.Substring(root.Length).Split('\\')) {
+                current=Path.Combine(current,part);
+                var attributes=File.GetAttributes(current);
+                if ((attributes & (FileAttributes.ReparsePoint|FileAttributes.Offline))!=0) return false;
+            }
+            return true;
+        }
+
+        async Task<T> LoadHistoryImage<T>(string id,JournalItem item,Func<Stream,T> decode,CancellationToken stop) where T:class {
+            await previewWorkers.WaitAsync(stop).ConfigureAwait(false);
+            try {
+                return await Task.Run(delegate {
+                    stop.ThrowIfCancellationRequested();
+                    string path=Detail(Call("ImagePreviewPath",id,String.IsNullOrEmpty(item.Key) ? "legacy" : item.Key),"path");
+                    if (!LocalPreviewFile(path)) return null;
+                    using (var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read)) {
+                        if (stream.Length==0 || stream.Length>PreviewByteLimit) return null;
+                        stop.ThrowIfCancellationRequested();
+                        return decode(stream);
+                    }
+                },stop).ConfigureAwait(false);
+            } finally { previewWorkers.Release(); }
+        }
+
+        static bool PreviewDimensions(int w,int h) {
+            return w>0 && h>0 && Math.Max(w,h)<=16384 && (long)w*h<=PreviewPixelLimit;
+        }
+
+        static BitmapSource DecodeHistoryRaster(Stream stream,string name) {
+            // Ask only the expected raster codec for frame metadata before loading pixels.
+            const BitmapCreateOptions options=BitmapCreateOptions.DelayCreation|BitmapCreateOptions.IgnoreColorProfile;
+            const BitmapCacheOption cache=BitmapCacheOption.None;
+            BitmapDecoder decoder;
+            switch (Path.GetExtension(name).ToLowerInvariant()) {
+                case ".png": decoder=new PngBitmapDecoder(stream,options,cache); break;
+                case ".jpg": case ".jpeg": decoder=new JpegBitmapDecoder(stream,options,cache); break;
+                case ".bmp": decoder=new BmpBitmapDecoder(stream,options,cache); break;
+                case ".tif": case ".tiff": decoder=new TiffBitmapDecoder(stream,options,cache); break;
+                default: return null;
+            }
+            var frame=decoder.Frames[0];
+            int w=frame.PixelWidth,h=frame.PixelHeight;
+            if (!PreviewDimensions(w,h)) return null;
+            stream.Position=0;
+            var bitmap=new BitmapImage();
+            bitmap.BeginInit();
+            bitmap.CacheOption=BitmapCacheOption.OnLoad;
+            bitmap.CreateOptions=BitmapCreateOptions.IgnoreColorProfile;
+            bitmap.StreamSource=stream;
+            if (w>=h) bitmap.DecodePixelWidth=Math.Min(w,880);
+            else bitmap.DecodePixelHeight=Math.Min(h,880);
+            bitmap.EndInit();
+            bitmap.Freeze();
+            return bitmap;
+        }
+
+        // Keep the existing caption and open/drag button. Only visible history rows
+        // acquire decoded pixels; retain the measured aspect ratio when evicting them.
+        FrameworkElement HistoryImageCaption(string id,JournalItem item,FrameworkElement caption) {
+            bool clipboardImage=Regex.IsMatch(item.Name,@"\AЗображення-[0-9a-fA-F]{64}\.png\z",RegexOptions.CultureInvariant);
+            var panel=new StackPanel {ToolTip=item.Name};
+            var image=JournalId(new Image {Stretch=Stretch.Uniform},"InlineImagePreview");
+            AutomationProperties.SetName(image,item.Name);
+            RenderOptions.SetBitmapScalingMode(image,BitmapScalingMode.HighQuality);
+            var fit=new Viewbox {Child=image,MaxWidth=440,MaxHeight=300,Stretch=Stretch.Uniform,
+                HorizontalAlignment=HorizontalAlignment.Left,Visibility=Visibility.Collapsed};
+            panel.Children.Add(fit);
+            panel.Children.Add(caption);
+            var scroll=threadScroll;
+            CancellationTokenSource pending=null;
+            bool failed=false;
+            Action release=delegate {
+                if (pending!=null) {pending.Cancel(); pending=null;}
+                image.Source=null;
+            };
+            Action refresh=async delegate {
+                if (!panel.IsLoaded || !panel.IsVisible) {release(); return;}
+                if (scroll!=null && scroll.IsAncestorOf(panel)) {
+                    double y=panel.TranslatePoint(new Point(),scroll).Y;
+                    if (y>scroll.ViewportHeight+300 || y+panel.ActualHeight< -300) {release(); return;}
+                }
+                if (failed || pending!=null || image.Source!=null) return;
+                var request=pending=new CancellationTokenSource();
+                try {
+                    var pixels=await LoadHistoryImage(id,item,s=>DecodeHistoryRaster(s,item.Name),request.Token);
+                    if (pending!=request) return;
+                    if (pixels==null) {
+                        failed=true; fit.Visibility=Visibility.Collapsed;
+                        caption.Visibility=Visibility.Visible;
+                        return;
+                    }
+                    double scale=Math.Min(440.0/pixels.PixelWidth,300.0/pixels.PixelHeight);
+                    image.Width=pixels.PixelWidth*scale;
+                    image.Height=pixels.PixelHeight*scale;
+                    image.Source=pixels;
+                    fit.Visibility=Visibility.Visible;
+                    if (clipboardImage) caption.Visibility=Visibility.Collapsed;
+                } catch (Exception) {
+                    if (pending==request) {
+                        failed=true; fit.Visibility=Visibility.Collapsed;
+                        caption.Visibility=Visibility.Visible;
+                    }
+                } finally {
+                    if (pending==request) pending=null;
+                    request.Dispose();
+                }
+            };
+            ScrollChangedEventHandler changed=delegate {refresh();};
+            panel.Loaded+=delegate {
+                if (scroll!=null) scroll.ScrollChanged+=changed;
+                panel.Dispatcher.BeginInvoke(DispatcherPriority.Loaded,refresh);
+            };
+            panel.IsVisibleChanged+=delegate {refresh();};
+            panel.Unloaded+=delegate {
+                if (scroll!=null) scroll.ScrollChanged-=changed;
+                release(); failed=false;
+            };
+            return panel;
+        }
+    }
+}

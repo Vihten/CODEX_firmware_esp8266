@@ -185,38 +185,89 @@ namespace OfficeChat {
             var item=entry.Items[0];
             var image=new Image {MaxWidth=280,MaxHeight=280,Stretch=Stretch.Uniform,HorizontalAlignment=HorizontalAlignment.Left,Margin=new Thickness(0,4,0,4),Cursor=Cursors.Hand};
             image.SizeChanged+=delegate { image.Clip=new RectangleGeometry(new Rect(image.RenderSize),12,12); };
+            if (item.Actionable) image.MouseLeftButtonUp+=delegate {
+                try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(JournalFilePath(entry.Id,item)) {UseShellExecute=true}); }
+                catch (Exception ex) {image.ToolTip=ex.GetBaseException().Message;}
+            };
             int attempts=0;
             var retry=new DispatcherTimer {Interval=TimeSpan.FromSeconds(2)};
-            Action load=null;
-            load=delegate {
-                string path=null;
-                try { path=JournalFilePath(entry.Id,item); } catch (Exception) { }
-                if (path==null) { if (++attempts<30) retry.Start(); return; }
+            System.Threading.CancellationTokenSource pending=null;
+            Action load=async delegate {
                 retry.Stop();
-                string chosen=path;
-                image.MouseLeftButtonUp+=delegate { try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(chosen) {UseShellExecute=true}); } catch (Exception) { } };
-                Task.Run(delegate { return DecodeGif(chosen); }).ContinueWith(task => {
-                    if (task.IsFaulted || task.Result==null || task.Result.Frames.Count==0) return;
-                    PlayGif(image,task.Result);
-                },TaskScheduler.FromCurrentSynchronizationContext());
+                if (!image.IsLoaded || pending!=null || image.Source!=null) return;
+                var request=pending=new System.Threading.CancellationTokenSource();
+                try {
+                    var frames=await LoadHistoryImage(entry.Id,item,DecodeHistoryGif,request.Token);
+                    if (pending==request && frames!=null && frames.Frames.Count>0) PlayGif(image,frames);
+                } catch (Exception) {
+                    if (pending==request && ++attempts<30) retry.Start();
+                } finally {
+                    if (pending==request) pending=null;
+                    request.Dispose();
+                }
             };
-            retry.Tick+=delegate { retry.Stop(); load(); };
-            image.Loaded+=delegate { if (image.Source==null && !retry.IsEnabled && attempts==0) load(); };
-            image.Unloaded+=delegate { retry.Stop(); var t=image.Tag as DispatcherTimer; if (t!=null) t.Stop(); };
+            retry.Tick+=delegate {load();};
+            image.Loaded+=delegate {load();};
+            image.Unloaded+=delegate {
+                retry.Stop(); attempts=0;
+                if (pending!=null) {pending.Cancel(); pending=null;}
+                var playback=image.Tag as DispatcherTimer;
+                if (playback!=null) playback.Stop();
+                image.Tag=null; image.Source=null;
+            };
             return image;
         }
 
         sealed class GifFrames { public List<BitmapSource> Frames=new List<BitmapSource>(); public List<int> Delays=new List<int>(); }
 
         // GDI+ composes each GIF frame (offsets, disposal) for us; frames are frozen so they cross threads.
+        static GifFrames DecodeHistoryGif(Stream stream) {
+            // Check the canvas and each image descriptor before asking GDI+ to expand
+            // or composite frames. Skip compressed sub-blocks without allocating them.
+            var reader=new BinaryReader(stream);
+            string signature=System.Text.Encoding.ASCII.GetString(reader.ReadBytes(6));
+            if (signature!="GIF87a" && signature!="GIF89a") return null;
+            int width=reader.ReadUInt16(),height=reader.ReadUInt16();
+            if (!PreviewDimensions(width,height)) return null;
+            int flags=reader.ReadByte();
+            stream.Position+=2;
+            if ((flags&128)!=0) stream.Position+=3*(2<<(flags&7));
+            int count=0;
+            while (stream.Position<stream.Length) {
+                int marker=reader.ReadByte();
+                if (marker==0x3b) {
+                    if (count==0) return null;
+                    stream.Position=0;
+                    return DecodeGif(stream);
+                }
+                if (marker==0x21) reader.ReadByte(); // extension label
+                else if (marker==0x2c) {
+                    int left=reader.ReadUInt16(),top=reader.ReadUInt16();
+                    int w=reader.ReadUInt16(),h=reader.ReadUInt16();
+                    if (!PreviewDimensions(w,h) || left+w>width || top+h>height ||
+                        ++count>240 || (long)count*width*height>32000000) return null;
+                    flags=reader.ReadByte();
+                    if ((flags&128)!=0) stream.Position+=3*(2<<(flags&7));
+                    reader.ReadByte(); // LZW code size
+                } else return null;
+                int size;
+                while ((size=reader.ReadByte())!=0) stream.Position+=size;
+            }
+            return null;
+        }
+
         static GifFrames DecodeGif(string path) {
+            using (var stream=File.OpenRead(path)) return DecodeGif(stream);
+        }
+        static GifFrames DecodeGif(Stream stream) {
             var result=new GifFrames();
-            using (var bitmap=new System.Drawing.Bitmap(path)) {
+            using (var bitmap=new System.Drawing.Bitmap(stream)) {
                 var dimension=new System.Drawing.Imaging.FrameDimension(bitmap.FrameDimensionsList[0]);
                 int count=Math.Min(240,bitmap.GetFrameCount(dimension));
                 byte[] delays=null;
                 try { delays=bitmap.GetPropertyItem(0x5100).Value; } catch (Exception) { }
                 double scale=Math.Min(1,560.0/Math.Max(bitmap.Width,bitmap.Height));
+                scale=Math.Min(scale,Math.Sqrt(8000000.0/(Math.Max(1,count)*(double)bitmap.Width*bitmap.Height)));
                 int w=Math.Max(1,(int)(bitmap.Width*scale)), h=Math.Max(1,(int)(bitmap.Height*scale));
                 for (int i=0;i<count;i++) {
                     bitmap.SelectActiveFrame(dimension,i);

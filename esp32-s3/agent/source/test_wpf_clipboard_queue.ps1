@@ -90,6 +90,91 @@ try {
         } catch { $errors+="$entry - $($_.Exception.Message)" }
     }
     if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+    function Get-WpfPreviewDownloads { "$base\b-downloads" }
+    function ReceivedPreview($id,$key) {
+        $MailboxRoot=$remote
+        (Action ImagePreviewPath @($id,$key)).path
+    }
+    Check ((Action ImagePreviewPath @("sent-$msgId",'0')).path -ceq $path) 'FILE2 sender preview mismatch'
+    Check ((ReceivedPreview $msgId '0') -ceq $received.attachments[0].path) 'FILE2 receiver preview mismatch'
+    [IO.File]::Move("$remote/inbox/$msgId.json","$remote/seen/$msgId.json")
+    Check ((ReceivedPreview $msgId '0') -ceq $received.attachments[0].path) 'Preview lost after move to seen'
+    Reject { ReceivedPreview $msgId 'legacy' } 'FILE2 cannot fall back to FILE1'
+    Reject { Action ImagePreviewPath @("sent-$msgId",'1') } 'Unknown FILE2 preview index'
+
+    $plainImage=Join-Path $base 'ordinary.png'
+    [IO.File]::WriteAllBytes($plainImage,$bytes)
+    $album=[IO.Directory]::CreateDirectory("$base\album.png").FullName
+    $draft.attachments=@(@{Path=$plainImage;Name='ordinary.png';Kind='file'},@{Path=$album;Name='album.png';Kind='folder'})
+    $batchId=(Action composer-send (ConvertTo-Json $draft -Depth 5 -Compress)).id
+    $batchMsg=Read-ChatObject "$MailboxRoot/outbox/$batchId.json"
+    $batchJournal=Read-ChatObject "$MailboxRoot/deliveries/$batchId.json"
+    Write-ChatSourceManifest $MailboxRoot $batchMsg $batchJournal.digest
+    $batchManifest=Read-ChatObject "$MailboxRoot/attempts/$batchId.manifest"
+    $null=$a.StartFile2($bid,$batchId,$batchManifest.manifest,'').GetAwaiter().GetResult()
+    $batchReceipt=Read-ChatObject "$remote/inbox/$batchId.json"
+    $receivedImage=@($batchReceipt.attachments.name).IndexOf('ordinary.png')
+    $receivedFolder=@($batchReceipt.attachments.name).IndexOf('album.png')
+    Check ((Action ImagePreviewPath @("sent-$batchId",'0')).path -ceq $plainImage) 'Ordinary sent image missing'
+    Check ((ReceivedPreview $batchId ([string]$receivedImage)) -ceq $batchReceipt.attachments[$receivedImage].path) 'Multi-root received image missing'
+    Reject { Action ImagePreviewPath @("sent-$batchId",'1') } 'Sent directory with an image suffix'
+    Reject { ReceivedPreview $batchId ([string]$receivedFolder) } 'Received directory with an image suffix'
+    $batchJournal.local_sources[0].Path=$path
+    Write-ChatObject "$MailboxRoot/deliveries/$batchId.json" $batchJournal
+    Reject { Action ImagePreviewPath @("sent-$batchId",'0') } 'Tampered local source journal'
+
+    $legacyId=[guid]::NewGuid().ToString()
+    $null=New-ChatAttachmentDraft $MailboxRoot @($bid) '' $path $name $legacyId
+    $legacyMsg=Read-ChatObject "$MailboxRoot/outbox/$legacyId.json"
+    $record=New-ChatDelivery @{Client=$aid;Bindings=@{$bid=$peer}} $legacyMsg $false
+    Write-ChatObject "$MailboxRoot/deliveries/$legacyId.json" $record
+    $staged=Get-ChatAttachmentPath $MailboxRoot $legacyId $legacyMsg.attachment
+    $ack=Send-ChatPeerAttachment $a $bid $legacyId $staged $name $bytes.Length $digest.ToLowerInvariant() ''
+    Check ($ack -ceq $legacyId) 'Missing FILE1 receipt'
+    $legacyReceipt=Read-ChatObject "$remote/inbox/$legacyId.json"
+    Check ((ReceivedPreview $legacyId 'legacy') -ceq $legacyReceipt.attachment.path) 'FILE1 receiver preview mismatch'
+    Check ((Action ImagePreviewPath @("sent-$legacyId",'legacy')).path -ceq $staged) 'FILE1 sender preview mismatch'
+    [IO.File]::Delete("$MailboxRoot/outbox/$legacyId.json")
+    Check ((Action ImagePreviewPath @("sent-$legacyId",'legacy')).path -ceq $staged) 'Verified legacy journal did not recover staged bytes'
+    $attributes=[IO.File]::GetAttributes($staged)
+    try {
+        [IO.File]::SetAttributes($staged,($attributes -bor [IO.FileAttributes]::Offline))
+        & {
+            $calls=@{hash=0}
+            function Get-FileHash { $calls.hash++; throw 'Unexpected offline preview hash' }
+            Reject { Action ImagePreviewPath @("sent-$legacyId",'legacy') } 'Offline staged file'
+            Check ($calls.hash -eq 0) 'Offline preview reached hashing'
+        }
+    } finally { [IO.File]::SetAttributes($staged,$attributes) }
+    $changed=[byte[]]$bytes.Clone()
+    $changed[45]=$changed[45] -bxor 1
+    [IO.File]::WriteAllBytes($staged,$changed)
+    Reject { Action ImagePreviewPath @("sent-$legacyId",'legacy') } 'Tampered staged file'
+    [IO.File]::WriteAllBytes($legacyReceipt.attachment.path,$changed)
+    Reject { ReceivedPreview $legacyId 'legacy' } 'Modified Downloads file with the same length'
+    $wrong=Join-Path $base $name
+    [IO.File]::WriteAllBytes($wrong,$bytes)
+    $legacyReceipt.attachment.path=$wrong
+    Write-ChatObject "$remote/inbox/$legacyId.json" $legacyReceipt
+    Reject { ReceivedPreview $legacyId 'legacy' } 'Valid image outside Downloads'
+    # Even a valid staged journal must never hash an oversized file.
+    $big=[IO.File]::OpenWrite($staged)
+    try { $big.SetLength(16MB+1) } finally { $big.Dispose() }
+    & {
+        $calls=@{hash=0}
+        function Get-FileHash { $calls.hash++; throw 'Unexpected preview hash' }
+        Reject { Action ImagePreviewPath @("sent-$legacyId",'legacy') } 'Oversize legacy preview'
+        Check ($calls.hash -eq 0) 'Size cap applied after hashing'
+    }
+    $junction=Join-Path $base 'preview-junction'
+    $null=New-Item -ItemType Junction -Path $junction -Target $cache
+    try {
+        $legacyReceipt.attachment.path=Join-Path $junction $name
+        Write-ChatObject "$remote/inbox/$legacyId.json" $legacyReceipt
+        Reject { ReceivedPreview $legacyId 'legacy' } 'Junction ancestor in received path'
+    } finally { [IO.Directory]::Delete($junction) }
+    Check (!(Test-WpfLocalPreviewPath '\\example.invalid\share\image.png')) 'UNC path passed local preview check'
+    'PASS: actual FILE1 and FILE2 preview paths on sender and receiver, digest recovery, tamper, path and pre-hash size limits.'
     function Select-File($candidate) {
         New-ChatSourceReferences $MailboxRoot @(@{Path=$candidate;Name=[IO.Path]::GetFileName($candidate);Kind='file'})
     }

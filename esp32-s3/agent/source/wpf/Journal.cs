@@ -330,13 +330,13 @@ namespace OfficeChat {
             }
         }
 
-        FrameworkElement JournalFile(string id,JournalItem item) {
+        FrameworkElement JournalFile(string id,JournalItem item,bool inlineImage) {
             var caption=JournalItemName(item);
             if(!item.Actionable) {
                 caption.ToolTip=item.Name;
                 caption.SetValue(TextBlock.ForegroundProperty,Ink);
                 caption.SetValue(Panel.BackgroundProperty,JournalFileTint);
-                return caption;
+                return inlineImage ? HistoryImageCaption(id,item,caption) : caption;
             }
             var row = new JournalFileRow {Margin=new Thickness(0,3,0,1)};
             Func<string> path=delegate { return JournalFilePath(id,item); };
@@ -362,7 +362,7 @@ namespace OfficeChat {
             JournalActionFace(open);
             open.HorizontalContentAlignment = HorizontalAlignment.Stretch;
             open.Padding=new Thickness(8,0,2,0);
-            open.Content=caption;
+            open.Content=inlineImage ? HistoryImageCaption(id,item,caption) : caption;
             JournalId(open,"OpenAttachment");
             if(item.Size.HasValue) AutomationProperties.SetHelpText(open,FormatByteSize(item.Size.Value,"0.##"));
             Action availability = delegate {
@@ -375,9 +375,12 @@ namespace OfficeChat {
                     row.ToolTip=item.Name+" · "+ex.Message;
                 }
             };
-            row.MouseEnter+=delegate {if(!journalDragging) availability();};
+            // Automatic image rendering uses only the local preview resolver.
+            // Keep the interactive resolver on the actual buttons for images.
+            if (!inlineImage && !IsGif(item))
+                row.MouseEnter+=delegate {if(!journalDragging) availability();};
             open.PreviewKeyDown+=delegate {dragged=false;};
-            if(item.Legacy) availability();
+            if(item.Legacy && !inlineImage && !IsGif(item)) availability();
             Point? down = null;
             open.PreviewMouseLeftButtonDown += delegate(object sender,MouseButtonEventArgs e) {
                 down = e.GetPosition(open); dragged = false;
@@ -415,9 +418,16 @@ namespace OfficeChat {
         }
 
         FrameworkElement JournalFiles(JournalEntry msg,bool toast) {
-            if(msg.Items.Length==1) return JournalFile(msg.Id,msg.Items[0]);
-            var list=new JournalItemsList {ItemsSource=msg.Items,MaxHeight=toast ? Math.Min(240,SystemParameters.WorkArea.Height/3) : 210,
-                Background=Brushes.Transparent,Foreground=Ink,BorderThickness=new Thickness(0),MakeRow=item=>JournalFile(msg.Id,item)};
+            Func<JournalItem,FrameworkElement> make=item=>JournalFile(msg.Id,item,!toast && HistoryRaster(item));
+            if(msg.Items.Length==1) return make(msg.Items[0]);
+            bool images=!toast && msg.Items.Any(HistoryRaster);
+            if(images && msg.Items.Length<=12) {
+                var stack=new StackPanel();
+                foreach(var item in msg.Items) stack.Children.Add(make(item));
+                return stack;
+            }
+            var list=new JournalItemsList {ItemsSource=msg.Items,MaxHeight=toast ? Math.Min(240,SystemParameters.WorkArea.Height/3) : images ? 420 : 210,
+                Background=Brushes.Transparent,Foreground=Ink,BorderThickness=new Thickness(0),MakeRow=make};
             VirtualizingPanel.SetScrollUnit(list,ScrollUnit.Pixel);
             ScrollViewer.SetHorizontalScrollBarVisibility(list,ScrollBarVisibility.Disabled);
             AutomationProperties.SetName(list,"Вкладення");

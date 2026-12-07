@@ -9,17 +9,23 @@ using System.Windows.Media.Imaging;
 namespace OfficeChat {
     partial class ChatApp {
         Border CreateAttachmentChip(ComposerSource source) {
-            var chip=new Border {CornerRadius=new CornerRadius(8),BorderBrush=Outline,BorderThickness=new Thickness(1),
-                Background=Surface,Margin=new Thickness(0,4,5,2),Padding=new Thickness(4),ToolTip=source.Name};
+            var chip=new Border {CornerRadius=new CornerRadius(11),BorderBrush=ChromeEdge,BorderThickness=new Thickness(1),
+                Background=Surface,Margin=new Thickness(3,5,3,2),Padding=new Thickness(3),ToolTip=source.Name};
             var row=new DockPanel();
-            chip.Child=row;
+            var content=new Grid();
+            chip.Child=content;
+            content.Children.Add(row);
             var remove=ComposerGlyph("Прибрати · "+source.Name,MaterialIcons.Close,delegate {
                 composerSources.Remove(source);
                 composerFiles.Children.Remove(chip);
                 ComposerEdited();
                 composerText.Focus();
             });
-            remove.Width=26; remove.Height=26; remove.MinWidth=0; remove.MinHeight=0;
+            remove.Width=24; remove.Height=24;
+            remove.Margin=new Thickness(3,0,0,0);
+            remove.Foreground=Muted;
+            var closeIcon=(System.Windows.Shapes.Path)remove.Content;
+            closeIcon.Width=10; closeIcon.Height=10; closeIcon.StrokeThickness=1.4;
             DockPanel.SetDock(remove,Dock.Right); row.Children.Add(remove);
             var glyph=new System.Windows.Shapes.Path {Data=MaterialIcons.Outline(source.Kind=="folder" ? MaterialIcons.Folder : MaterialIcons.File),
                 Stroke=Accent,StrokeThickness=1.5,Stretch=Stretch.Uniform,Width=20,Height=20};
@@ -34,7 +40,7 @@ namespace OfficeChat {
             UpdateSourceLabel(source);
             row.Children.Add(source.Label);
             if (source.Kind!="folder" && IsPreviewImage(source.Path))
-                LoadAttachmentThumbnail(source,media);
+                LoadAttachmentThumbnail(source,media,content,row,remove);
             return chip;
         }
 
@@ -46,7 +52,7 @@ namespace OfficeChat {
         }
 
         static readonly System.Threading.SemaphoreSlim ThumbnailWorkers=new System.Threading.SemaphoreSlim(2);
-        async void LoadAttachmentThumbnail(ComposerSource source,Grid media) {
+        async void LoadAttachmentThumbnail(ComposerSource source,Grid media,Grid content,DockPanel row,Button remove) {
             try {
                 await ThumbnailWorkers.WaitAsync();
                 BitmapSource thumb;
@@ -62,9 +68,20 @@ namespace OfficeChat {
                     });
                 } finally { ThumbnailWorkers.Release(); }
                 if(!composerSources.Contains(source))return;
-                media.Width=64; media.Height=48;
+                media.Height=48;
+                media.Width=Math.Max(42,Math.Min(84,48.0*thumb.PixelWidth/thumb.PixelHeight));
+                media.Margin=new Thickness(0);
+                media.Clip=new RectangleGeometry(new Rect(0,0,media.Width,media.Height),8,8);
                 media.Children.Clear();
-                media.Children.Add(new Image {Source=thumb,Stretch=Stretch.Uniform});
+                media.Children.Add(new Image {Source=thumb,Stretch=Stretch.UniformToFill});
+                row.Children.Remove(remove);
+                content.Children.Add(remove);
+                remove.Background=ActionFace;
+                remove.BorderBrush=ChromeEdge;
+                remove.BorderThickness=new Thickness(1);
+                remove.HorizontalAlignment=HorizontalAlignment.Right;
+                remove.VerticalAlignment=VerticalAlignment.Top;
+                remove.Margin=new Thickness(0,1,1,0);
                 source.HasThumbnail=true;
                 UpdateSourceLabel(source);
             } catch(IOException) { }

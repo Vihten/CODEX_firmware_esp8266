@@ -1135,6 +1135,7 @@ namespace OfficeChat {
 
         void ComposerEdited() {
             if (!composerLoaded || composerApplying || composerBusy || composerExit) return;
+            composerStatus.Text="";
             composerDirty=true;
             composerVersion++;
             composerDebounce.Stop();
@@ -1150,8 +1151,9 @@ namespace OfficeChat {
             try {
                 await ComposerWork(delegate { return Call("composer-save",json); });
                 if (version==composerVersion) composerDirty=false;
-            } catch (Exception ex) { composerStatus.Text=ex.GetBaseException().Message; }
-            finally {
+            } catch (Exception ex) {
+                if (version==composerVersion && !composerCommitPending) composerStatus.Text=ex.GetBaseException().Message;
+            } finally {
                 composerSaving=false;
                 if (version!=composerVersion && composerDirty) FlushComposerEdits();
             }
@@ -1428,9 +1430,17 @@ namespace OfficeChat {
                     if (!composerExit && !composerBusy && epoch==composerEpoch && id==composerDelivery)
                         ApplyComposerReceipts(result);
                 }
+                if (!composerExit && epoch==composerEpoch) {
+                    if (Object.ReferenceEquals(composerStatus.Text,composerPollError)) composerStatus.Text="";
+                    composerPollError=null;
+                }
             } catch (Exception ex) {
                 if (!composerExit && epoch==composerEpoch) {
-                    composerStatus.Text=ex.GetBaseException().Message;
+                    // Background refresh must not replace an actionable send error.
+                    if (composerStatus.Text.Length==0 || Object.ReferenceEquals(composerStatus.Text,composerPollError)) {
+                        composerPollError=ex.GetBaseException().Message;
+                        composerStatus.Text=composerPollError;
+                    }
                     if (!String.IsNullOrEmpty(composerOrigin) || !composerRosterReceived) composerRosterReady=false;
                 }
             } finally {
@@ -1440,6 +1450,7 @@ namespace OfficeChat {
             }
         }
 
+        string composerPollError;
         bool composerRosterReceived;
         bool composerSyncingSelection;
         string rosterSelfId="";

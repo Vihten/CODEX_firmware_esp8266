@@ -1317,8 +1317,12 @@ function New-ChatSourceReferences($Root,$Selection) {
             [IO.Path]::GetFullPath($path) -cne $path -or $path.Substring(2).Contains(':') -or
             $path -match '(?:^|\\)[^\\]*[. ](?:\\|$)' -or
             !$paths.Add($path) -or
-            $item.Kind -cnotin 'file','folder' -or $path.StartsWith($mailbox,[StringComparison]::OrdinalIgnoreCase) -or
+            $item.Kind -cnotin 'file','folder' -or
             $mailbox.StartsWith(($path.TrimEnd('\')+'\'),[StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid attachment source' }
+        if ($path.StartsWith($mailbox,[StringComparison]::OrdinalIgnoreCase)) {
+            Initialize-ChatPeerWire
+            [CodexLan.PeerWireV1]::CheckClipboardSource($Root,$path,($item.Kind -ceq 'folder'))
+        }
         # Reserve explicit names before allocating aliases so selecting an actual
         # "report (2).txt" never changes its name according to selection order.
         $name = $item.Name

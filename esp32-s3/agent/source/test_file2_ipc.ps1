@@ -1,8 +1,7 @@
 ﻿#requires -Version 5.1
 param([ValidateSet(4,12)][int]$SendLimit=4)
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot agent_update.ps1)
-. (Join-Path $PSScriptRoot agent_chat_ipc.ps1)
+. (Join-Path $PSScriptRoot agent_chat_ui.ps1)
 . (Join-Path $PSScriptRoot wpf/Bridge.ps1)
 
 function Check($condition,$message) { if (!$condition) { throw $message } }

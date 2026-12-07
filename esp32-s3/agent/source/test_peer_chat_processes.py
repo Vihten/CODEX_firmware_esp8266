@@ -209,6 +209,35 @@ def verify(base, board, children, logs):
     assert envelope["sender_id"] == aid and envelope["attachment"]["name"] == archive.name
     assert board.connections == startup_connections
 
+    # Paste uses a content-addressed PNG in the private clipboard cache.
+    # Exercise the genuine composer bridge, outbox and receiving Downloads folder.
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNw/f8fAAPQAkSp54gAAAAAAElFTkSuQmCC")
+    image = a / "clipboard-images" / ("Зображення-" + hashlib.sha256(png).hexdigest().upper() + ".png")
+    image.parent.mkdir(exist_ok=True)
+    image.write_bytes(png)
+    draft = {"text": "", "conversation_id": bid,
+             "recipients": [{"id": bid, "fingerprint": pins[1], "name": "bravo"}],
+             "attachments": [{"Path": str(image), "Kind": "file", "Name": image.name}]}
+    command = """
+    $ErrorActionPreference = 'Stop'
+    . ./agent_chat_ui.ps1 -MailboxRoot $env:FIXTURE_ROOT
+    . ./wpf/Bridge.ps1
+    foreach ($action in 'composer-save','composer-send') {
+        $reply = Invoke-WpfChatAction $action @($env:FIXTURE_DRAFT) | ConvertFrom-Json
+        if (!$reply.ok) { throw $reply.error }
+    }
+    $reply.data.id
+    """
+    message_id = subprocess.check_output(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command", command],
+        cwd=HERE, env=dict(env, FIXTURE_ROOT=str(a), FIXTURE_DRAFT=json.dumps(draft)),
+        creationflags=subprocess.CREATE_NO_WINDOW, timeout=30, text=True).strip()
+    until("clipboard PNG delivered", lambda: states(a, message_id).get(bid) == "delivered", children)
+    receipt = read(b / "inbox" / (message_id + ".json"))
+    downloaded = Path(receipt["attachment"]["path"])
+    assert receipt["text"] == "" and downloaded.parent == existing.parent
+    assert downloaded.name == image.name and downloaded.read_bytes() == png
+
     mid = queue(a, [bid])
     inbox = b / "inbox" / (mid + ".json")
     received = until("peer inbox", lambda: read(inbox), children)

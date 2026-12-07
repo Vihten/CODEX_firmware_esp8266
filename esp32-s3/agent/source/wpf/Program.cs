@@ -103,7 +103,9 @@ namespace OfficeChat {
                 shell.Runspace=backend;
                 configure(shell);
                 var result=shell.Invoke();
-                if(shell.HadErrors) throw new InvalidOperationException(shell.Streams.Error[0].ToString());
+                // A handled or suppressed PowerShell error can set HadErrors without
+                // emitting an ErrorRecord. In that case Call must inspect the bridge reply.
+                if(shell.Streams.Error.Count!=0) throw new InvalidOperationException(shell.Streams.Error[0].ToString());
                 return result.Count==0 ? null : result[result.Count-1].BaseObject;
             }
         }

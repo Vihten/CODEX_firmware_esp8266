@@ -1554,7 +1554,40 @@ public sealed class PeerWireV1 : IDisposable {
         }
     }
     static JavaScriptSerializer BatchJson() { return new JavaScriptSerializer {MaxJsonLength=ManifestLimit,RecursionLimit=8}; }
-    static long ValidateEntries(BatchEntry[] entries,bool local) {
+    // Only WPF's content-addressed PNG cache is a selectable source inside
+    // the mailbox. A cached manifest goes through the same rule on replay.
+    static string ClipboardDigest(string mailbox,string path,bool directory) {
+        string prefix=Path.GetFullPath(mailbox).TrimEnd(Path.DirectorySeparatorChar)+Path.DirectorySeparatorChar;
+        Require(!prefix.StartsWith(path.TrimEnd(Path.DirectorySeparatorChar)+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase),
+            "Invalid attachment source");
+        if (!path.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)) return null;
+        var match=Regex.Match(Path.GetFileName(path),@"\AЗображення-([0-9A-F]{64})\.png\z");
+        Require(!directory && match.Success && String.Equals(Path.GetDirectoryName(path),
+            Path.Combine(prefix,"clipboard-images"),StringComparison.OrdinalIgnoreCase),"Invalid clipboard image source");
+        return match.Groups[1].Value;
+    }
+    static FileStream OpenVerifiedClipboard(string path,string digest) {
+        var stream=OpenPlain(path,false,false,false,true);
+        try {
+            byte[] header={137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82};
+            byte[] end={0,0,0,0,73,69,78,68,174,66,96,130};
+            Require(stream.Length>=57 && Exact(stream,header.Length).SequenceEqual(header),"Invalid clipboard PNG");
+            stream.Position=stream.Length-end.Length;
+            Require(Exact(stream,end.Length).SequenceEqual(end),"Invalid clipboard PNG");
+            stream.Position=0;
+            using (var hash=SHA256.Create())
+                Require(BitConverter.ToString(hash.ComputeHash(stream)).Replace("-","")==digest,"Clipboard PNG digest mismatch");
+            stream.Position=0;
+            return stream;
+        } catch { stream.Dispose(); throw; }
+    }
+    public static void CheckClipboardSource(string mailbox,string path,bool directory) {
+        Require(path!=null && Path.GetFullPath(path)==path,"Invalid clipboard image path");
+        string digest=ClipboardDigest(mailbox,path,directory);
+        Require(digest!=null,"Invalid clipboard image source");
+        using (OpenVerifiedClipboard(path,digest)) { }
+    }
+    long ValidateEntries(BatchEntry[] entries,bool local) {
         Require(entries!=null && entries.Length>0 && entries.Length<=BatchLimit,"Invalid entry count");
         var kinds=new Dictionary<string,bool>(StringComparer.OrdinalIgnoreCase);
         var spellings=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
@@ -1578,6 +1611,7 @@ public sealed class PeerWireV1 : IDisposable {
             total=checked(total+e.size);
             if (local) {
                 Require(e.path!=null && Path.IsPathRooted(e.path) && Path.GetFullPath(e.path)==e.path,"Invalid source path");
+                ClipboardDigest(root,e.path,e.directory);
                 Ordinary(e.path);
                 Require(Directory.Exists(e.path)==e.directory,"Source type changed");
                 if (!e.directory) {
@@ -1665,9 +1699,10 @@ public sealed class PeerWireV1 : IDisposable {
             } finally { lock (gate) batches.Remove(x); }
         });
     }
-    static FileStream OpenSource(BatchEntry e) {
+    FileStream OpenSource(BatchEntry e) {
         FileStream f;
-        try { f=OpenPlain(e.path,false,false,false); }
+        string digest=ClipboardDigest(root,e.path,false);
+        try { f=digest==null ? OpenPlain(e.path,false,false,false) : OpenVerifiedClipboard(e.path,digest); }
         catch (IOException) { throw new FileFailure("local-source-io"); }
         catch (UnauthorizedAccessException) { throw new FileFailure("local-source-io"); }
         try {
@@ -2103,7 +2138,7 @@ public sealed class PeerWireV1 : IDisposable {
     }
     [DllImport("kernel32.dll",SetLastError=true)]
     static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle handle,out FileIdentity information);
-    static FileStream OpenPlain(string path,bool create,bool writable,bool exclusive) {
+    static FileStream OpenPlain(string path,bool create,bool writable,bool exclusive,bool singleLink=false) {
         FileStream file=null;
         WithDirectory(Path.GetDirectoryName(path),()=>{
             // Opening the link itself is essential when a dangling link occupies
@@ -2115,7 +2150,7 @@ public sealed class PeerWireV1 : IDisposable {
                 FileIdentity info;
                 Require(GetFileInformationByHandle(h,out info) &&
                     (info.Attributes&((uint)FileAttributes.Directory|(uint)FileAttributes.ReparsePoint))==0 &&
-                    (!writable || info.Links==1),"Unsafe transfer file");
+                    (!(writable || singleLink) || info.Links==1),"Unsafe transfer file");
                 file=new FileStream(h,writable ? FileAccess.ReadWrite : FileAccess.Read,65536,false);
             } catch { h.Dispose(); throw; }
         });

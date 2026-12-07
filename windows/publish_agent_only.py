@@ -9,7 +9,7 @@ import tempfile
 from zipfile import ZipFile
 
 REMOTE = "https://github.com/Vihten/CODEX_firmware_esp8266.git"
-CHANNEL = Path("windows/agent")
+CHANNEL = Path("windows/agent-v2")
 FILES = ("manifest.json", "package.zip", "bootstrap.zip")
 
 

@@ -22,7 +22,7 @@ try {
     foreach ($file in Get-AgentCodeFiles) { Copy-Item (Join-Path $PSScriptRoot $file) $root }
     [IO.File]::WriteAllText("$root/agent-version.txt", "$first")
     Check (Test-AgentUpdateReady $root) 'Readiness required board discovery'
-    $expectedReleaseBase = 'https://raw.githubusercontent.com/Vihten/CODEX_firmware_esp8266/main/windows/agent'
+    $expectedReleaseBase = 'https://raw.githubusercontent.com/Vihten/CODEX_firmware_esp8266/main/windows/agent-v2'
     $mode = 'valid'
     $requests = [Collections.Generic.List[string]]::new()
     $secret = 'ab' * 32
@@ -33,7 +33,7 @@ try {
             Check (!$Body -and $Maximum -eq 8192) 'Manifest request cap or method'
             $manifest = [IO.File]::ReadAllText("$release/manifest.json") | ConvertFrom-Json
             if ($mode -eq 'signature') { $manifest.version++ }
-            if ($mode -eq 'oversize') { $manifest.size = 524289 }
+            if ($mode -eq 'oversize') { $manifest.size = 48MB + 1 }
             return ,[Text.Encoding]::UTF8.GetBytes(($manifest | ConvertTo-Json))
         }
         if ($Uri.AbsoluteUri -ceq "$expectedReleaseBase/package.zip") {

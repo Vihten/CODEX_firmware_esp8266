@@ -74,14 +74,14 @@ try {
             $bytes = if ($name -eq 'agent-version.txt') { [Text.Encoding]::ASCII.GetBytes("$Version`n") } elseif ($name -eq 'agent_chat_ui.ps1') { $uiBytes } elseif ($name -eq 'agent_chat_ipc.ps1') { Get-AgentChatIpcInstallBytes $source } else { [IO.File]::ReadAllBytes($path) }
             if ($bytes.Length -eq 0 -or [Array]::IndexOf($bytes, [byte]0) -ge 0) { throw "Empty or NUL-containing release source: $name" }
             $total += $bytes.Length
-            if ($total -gt 2097152) { throw 'Expanded package exceeds 2MB' }
+            if ($total -gt 72MB) { throw 'Expanded package exceeds 72MB' }
             $entry = $zip.CreateEntry($name, [IO.Compression.CompressionLevel]::Optimal)
             $stream = $entry.Open()
             try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
         }
     } finally { $zip.Dispose(); $file.Flush($true); $file.Dispose() }
     $size = (Get-Item -LiteralPath $temp).Length
-    if ($size -gt 524288) { throw 'Compressed package exceeds 512KB' }
+    if ($size -gt 48MB) { throw 'Compressed package exceeds 48MB' }
     $hash = (Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash.ToLowerInvariant()
     $signature = [Convert]::ToBase64String($rsa.SignData([Text.Encoding]::UTF8.GetBytes("LFAU1`n$Version`n$size`n$hash`n"), 'SHA256'))
     Write-AgentDurable $zipPath ([IO.File]::ReadAllBytes($temp))

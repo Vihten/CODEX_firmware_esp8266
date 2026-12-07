@@ -15,7 +15,7 @@ try {
     if (-not $? -or (Get-FileHash -LiteralPath (Join-Path $output 'agent-update-public.xml')).Hash -cne $publicHash) { throw 'Repeat build did not reuse publisher key' }
     . (Join-Path $PSScriptRoot 'agent_update.ps1')
     $package = Test-AgentPackage $output $output 0
-    if ($package.Version -ne 20261015144139 -or (Get-Item -LiteralPath (Join-Path $output 'package.zip')).Length -gt 262144) { throw 'Release exceeds controller cap or wrong version' }
+    if ($package.Version -ne 20261015144139 -or (Get-Item -LiteralPath (Join-Path $output 'package.zip')).Length -gt 48MB) { throw 'Release exceeds direct channel cap or wrong version' }
     $expected = @('agent-update-public.xml', 'agent_release.hpp', 'manifest.json', 'package.zip', 'bootstrap.zip')
     if ((((Get-ChildItem -LiteralPath $output).Name | Sort-Object) -join ',') -cne (($expected | Sort-Object) -join ',')) { throw 'Unexpected release artifact' }
     $header = [IO.File]::ReadAllText((Join-Path $output 'agent_release.hpp'))
@@ -65,7 +65,7 @@ try {
         $manual = [IO.File]::ReadAllText((Join-Path $bootstrapRoot 'README.txt'))
         if ($manual -match 'setup_agent_updates|AgentUpdateKey|&key=|Read-Host\s+-AsSecureString') { throw 'Bootstrap docs contain obsolete key/setup instructions' }
     } finally { $bootstrap.Dispose() }
-    Write-Host 'PASS: real signing/repeat key reuse, five artifacts, manual update preflight, matching bootstrap public key and generated release version/code, 14-digit header, private key ACL and 256KB cap. No package execution.'
+    Write-Host 'PASS: real signing/repeat key reuse, five artifacts, manual update preflight, matching bootstrap public key and generated release version/code, 14-digit header, private key ACL and 48 MiB direct-release cap. No package execution.'
 } finally {
     $env:LOCALAPPDATA = $previousLocalAppData
     $full = [IO.Path]::GetFullPath($testRoot)

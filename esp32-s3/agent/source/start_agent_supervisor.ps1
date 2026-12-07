@@ -232,7 +232,7 @@ try {
                                 if ($state -and -not $state.confirmed) { $updateView.Write(0,[int]8) }
                                 else {
                                     $trayCheckPending = $true
-                                    $trayCheckDeadline = $directClock.Elapsed.TotalSeconds + 75
+                                    $trayCheckDeadline = $directClock.Elapsed.TotalSeconds + 255
                                     $updateView.Write(0,[int]2)
                                     # Join a direct check in flight, or take the next available release turn.
                                     $directDue = 0
@@ -297,7 +297,7 @@ try {
                     break
                 }
                 if ($download -and -not $discardPoll -and -not $download.HasExited -and
-                    ($downloadTimer.Elapsed.TotalSeconds -ge 30 -or ($restartEvent -and $restartEvent.WaitOne(0)))) {
+                    ($downloadTimer.Elapsed.TotalSeconds -ge $pollTimeoutSeconds -or ($restartEvent -and $restartEvent.WaitOne(0)))) {
                     $discardPoll = $true
                     $download.Kill()
                 }
@@ -453,6 +453,7 @@ try {
                         if ($directPoll) { $directDue = $directClock.Elapsed.TotalSeconds + 60 }
                         else { $nextUpdatePoll = [DateTime]::UtcNow.AddSeconds(15) }
                         $download = Start-AgentUpdateDownloader $PSScriptRoot $directPoll
+                        $pollTimeoutSeconds = if ($directPoll) { 240 } else { 30 }
                         $downloadTimer = [Diagnostics.Stopwatch]::StartNew()
                     } catch {
                         if ($trayCheckPending) { $updateView.Write(0,[int]4); $trayCheckPending = $false }

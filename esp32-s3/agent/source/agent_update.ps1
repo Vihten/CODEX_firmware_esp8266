@@ -87,7 +87,7 @@ function Read-AgentSignedManifest([string]$Root, [byte[]]$Bytes) {
     if (($m.schema -isnot [int] -and $m.schema -isnot [long]) -or $m.schema -ne 1 -or (($m.PSObject.Properties.Name | Sort-Object) -join ',') -cne 'schema,sha256,signature,size,version') { throw 'Manifest schema' }
     if ($m.version -isnot [int] -and $m.version -isnot [long]) { throw 'Manifest version' }
     $version = ConvertTo-AgentVersion $m.version
-    if (($m.size -isnot [int] -and $m.size -isnot [long]) -or $m.size -lt 1 -or $m.size -gt 524288) { throw 'Package size bound' }
+    if (($m.size -isnot [int] -and $m.size -isnot [long]) -or $m.size -lt 1 -or $m.size -gt 48MB) { throw 'Package size bound' }
     if ($m.signature -isnot [string] -or $m.sha256 -isnot [string] -or $m.sha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Invalid digest' }
     $rsa = [Security.Cryptography.RSACryptoServiceProvider]::new()
     $rsa.PersistKeyInCsp = $false
@@ -123,7 +123,7 @@ function Test-AgentPackage([string]$Root, [string]$Stage, [long]$InstalledVersio
                 ($entry.ExternalAttributes -band 0x410) -ne 0) { throw 'ZIP entry rejected' }
             $seen[$name] = $true
             $total += $entry.Length
-            if ($entry.Length -lt 1 -or $total -gt 2097152) { throw 'Expanded bound' }
+            if ($entry.Length -lt 1 -or $total -gt 72MB) { throw 'Expanded bound' }
             $inputStream = $entry.Open()
             $memory = [IO.MemoryStream]::new()
             try {
@@ -189,8 +189,10 @@ function Invoke-AgentUpdateRequest([uri]$Uri, [string]$Body, [int]$Maximum) {
     $request = [Net.HttpWebRequest]::Create($Uri)
     $request.Proxy = $null
     $request.AllowAutoRedirect = $false
-    $request.Timeout = 4000
-    $request.ReadWriteTimeout = 4000
+    $bulk = $Maximum -gt 512KB
+    $deadlineSeconds = if ($bulk) { 180 } else { 10 }
+    $request.Timeout = if ($bulk) { 15000 } else { 4000 }
+    $request.ReadWriteTimeout = $request.Timeout
     $request.KeepAlive = $false
     if ($Body) {
         $request.Method = 'POST'
@@ -209,7 +211,7 @@ function Invoke-AgentUpdateRequest([uri]$Uri, [string]$Body, [int]$Maximum) {
             try {
                 $buffer = [byte[]]::new(8192)
                 while (($count = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
-                    if ($timer.Elapsed.TotalSeconds -gt 10) { throw 'HTTP deadline exceeded' }
+                    if ($timer.Elapsed.TotalSeconds -gt $deadlineSeconds) { throw 'HTTP deadline exceeded' }
                     if ($memory.Length + $count -gt $Maximum) { throw 'HTTP response too large' }
                     $memory.Write($buffer, 0, $count)
                 }
@@ -354,7 +356,7 @@ function Save-AgentRemoteUpdate([string]$Root, [string]$Stage, $Context = $null,
                 if ($version -lt 20261201130000) { return $false }
                 $state = Read-AgentActionState $Root
                 if (($state -and -not $state.confirmed) -or [IO.File]::Exists((Join-Path $Root '.agent-update-journal.json'))) { return $false }
-                return Save-AgentReleaseFiles $Root $Stage 'https://raw.githubusercontent.com/Vihten/CODEX_firmware_esp8266/main/windows/agent' $version 0 '' $Receipt
+                return Save-AgentReleaseFiles $Root $Stage 'https://raw.githubusercontent.com/Vihten/CODEX_firmware_esp8266/main/windows/agent-v2' $version 0 '' $Receipt
             }
             Invoke-AgentBoundPoll $Root $Stage $Context $CheckRequested $Receipt
         } finally { $pollLock.Dispose() }

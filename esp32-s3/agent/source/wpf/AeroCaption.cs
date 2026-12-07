@@ -51,6 +51,7 @@ namespace OfficeChat {
             owner.WindowStyle=WindowStyle.None; owner.ResizeMode=ResizeMode.CanResize; owner.AllowsTransparency=false;
             owner.Background=LoadWallpaper(); RenderOptions.SetBitmapScalingMode(owner,BitmapScalingMode.HighQuality);
             WindowChrome.SetWindowChrome(owner,new WindowChrome {CaptionHeight=52,ResizeBorderThickness=new Thickness(6),GlassFrameThickness=new Thickness(0),CornerRadius=new CornerRadius(14),UseAeroCaptionButtons=false});
+            RoundedShape.Attach(owner,14);
             Background=Brushes.Transparent;
             RowDefinitions.Add(new RowDefinition {Height=new GridLength(52)}); RowDefinitions.Add(new RowDefinition {Height=new GridLength(1,GridUnitType.Star)});
 
@@ -64,7 +65,7 @@ namespace OfficeChat {
             // Glass gloss on the upper half of the capsule.
             capsule.Children.Add(new Border {Height=17,Margin=new Thickness(8,2,8,0),VerticalAlignment=VerticalAlignment.Top,CornerRadius=new CornerRadius(16,16,8,8),Background=SystemParameters.HighContrast ? Brushes.Transparent : (Brush)new LinearGradientBrush(Color.FromArgb(170,255,255,255),Color.FromArgb(18,255,255,255),90),IsHitTestVisible=false});
             var buttons=new StackPanel {Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0)};
-            AddButton(buttons,"Згорнути",Geo("M 3,8 L 13,8"),delegate { SystemCommands.MinimizeWindow(owner); });
+            AddButton(buttons,"Згорнути",Geo("M 3,8 L 13,8"),delegate { WindowFade.Minimize(owner); });
             var maximize=AddButton(buttons,"Розгорнути",Geo("M 3,3 L 13,3 L 13,13 L 3,13 Z"),delegate { ToggleWindow(); });
             owner.StateChanged+=delegate { bool max=owner.WindowState==WindowState.Maximized; var name=max ? "Відновити" : "Розгорнути"; AutomationProperties.SetName(maximize,name); maximize.ToolTip=name; glyphs[maximize].Data=max ? Geo("M 6,2 L 14,2 L 14,10 L 6,10 Z M 2,6 L 10,6 L 10,14 L 2,14 Z") : Geo("M 3,3 L 13,3 L 13,13 L 3,13 Z"); };
             AddButton(buttons,"Закрити",Geo("M 3,3 L 13,13 M 13,3 L 3,13"),delegate { SystemCommands.CloseWindow(owner); });
@@ -242,3 +243,34 @@ namespace OfficeChat {
     }
 }
 
+
+namespace OfficeChat {
+    // Cuts the real window to the same 14px rounded outline the chrome draws; Windows 11 alone rounds only ~8px.
+    static class RoundedShape {
+        [System.Runtime.InteropServices.DllImport("gdi32.dll")] static extern IntPtr CreateRoundRectRgn(int l,int t,int r,int b,int w,int h);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern int SetWindowRgn(IntPtr h,IntPtr rgn,bool redraw);
+        [System.Runtime.InteropServices.DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h,int attr,ref int value,int size);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h,int i);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h,int i,int v);
+        public static void Attach(System.Windows.Window w,double radius) {
+            // Caption + min/max box styles let Windows play its own minimize/restore animation; WindowChrome still hides the caption.
+            w.SourceInitialized+=delegate {
+                IntPtr hw=new System.Windows.Interop.WindowInteropHelper(w).Handle;
+                SetWindowLong(hw,-16,GetWindowLong(hw,-16)|0x00C00000|0x00020000|0x00010000);
+            };
+            EventHandler apply=null;
+            apply=delegate {
+                var src=System.Windows.PresentationSource.FromVisual(w); if (src==null) return;
+                IntPtr h=new System.Windows.Interop.WindowInteropHelper(w).Handle; if (h==IntPtr.Zero) return;
+                int none=1; DwmSetWindowAttribute(h,33,ref none,4);
+                var m=src.CompositionTarget.TransformToDevice;
+                if (w.WindowState==System.Windows.WindowState.Maximized) { SetWindowRgn(h,IntPtr.Zero,true); return; }
+                int pw=(int)Math.Round(w.ActualWidth*m.M11), ph=(int)Math.Round(w.ActualHeight*m.M22), d=(int)Math.Round(radius*2*m.M11);
+                SetWindowRgn(h,CreateRoundRectRgn(0,0,pw+1,ph+1,d,d),true);
+            };
+            w.SourceInitialized+=apply;
+            w.SizeChanged+=delegate { apply(null,EventArgs.Empty); };
+            w.StateChanged+=apply;
+        }
+    }
+}

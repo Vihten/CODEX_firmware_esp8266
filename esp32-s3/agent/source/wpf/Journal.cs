@@ -51,16 +51,22 @@ namespace OfficeChat {
         }
 
         sealed class JournalEntry {
-            public string Id, Sender, Text, File, Stamp, ConversationKey;
+            public string Id, Sender, Text, RawText, File, Stamp, ConversationKey;
             public string[] States;
             public JournalItem[] Items;
-            public bool Unread, HasFile, CanReply, MissingText;
+            public bool Unread, HasFile, CanReply, MissingText, Anonymous, Urgent;
             public DateTimeOffset Time;
 
             public JournalEntry(Dictionary<string,object> row) {
                 ConversationKey = Detail(row,"conversation_id");
                 Id = Detail(row,"id"); Sender = Detail(row,"sender_name");
                 Text = Detail(row,"text").Replace("\r\n","\n").Replace('\r','\n').Replace("\n",Environment.NewLine);
+                RawText = Text;
+                // A tapback reads as its plain tail ("Реагує ❤️") wherever it is shown as text, e.g. in a toast.
+                var mark = ReactionMark.Match(Text);
+                if (mark.Success) Text = Text.Substring(mark.Length);
+                Text = StripFlags(Text,out Anonymous,out Urgent);
+                if (Anonymous && !Yes(row,"outgoing")) Sender = "Анонім";
                 object fileName;
                 File = row.TryGetValue("attachment_name",out fileName) ? (fileName as string ?? "") : "";
                 States = JournalStrings(row,"status");
@@ -581,7 +587,15 @@ namespace OfficeChat {
             ShowInboxToast(sample);
         }
 
+        // Ctrl+Shift+U shows a sample URGENT banner.
+        internal void ShowSampleUrgent() {
+            var sample=new JournalEntry(new Dictionary<string,object> {{"sender_name","Олексій (тест)"},{"conversation_id",""},{"id","sample"},
+                {"text","⁣⟦u⟧⁣Негайно зайдіть у переговорну — клієнт уже тут! 🔥"}});
+            ShowInboxToast(sample);
+        }
+
         void ShowInboxToast(JournalEntry msg) {
+            if(msg.Urgent) { ShowUrgentBanner(msg); return; }
             var window=MakeWindow(msg.Sender,320,100);
             window.WindowStyle=WindowStyle.None; window.ResizeMode=ResizeMode.NoResize;
             window.Topmost=true; window.ShowInTaskbar=false; window.ShowActivated=false;
@@ -597,11 +611,8 @@ namespace OfficeChat {
             body.Margin=new Thickness(0,4,0,7);
             AutomationProperties.SetName(body,"Текст повідомлення");
             var header=new DockPanel();
-            var close=ActionButton("×",window.Close);
-            JournalActionFace(close);close.Width=close.Height=32;
-            var cross=JournalGlyph(close,MaterialIcons.Close);
-            cross.Width=cross.Height=14;close.Content=cross;
-            AutomationProperties.SetName(close,"Закрити");close.ToolTip="Закрити";
+            var close=GlassClose(window,window.Close,26);
+            close.Margin=new Thickness(4,0,0,0);
             DockPanel.SetDock(close,Dock.Right);header.Children.Add(close);
             if(msg.Text.Length>0) {
                 var copy=JournalId(JournalCopy(body,13),"ToastCopy");

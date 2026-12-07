@@ -48,7 +48,7 @@ namespace OfficeChat {
             label.FontWeight=FontWeights.SemiBold;
             title.Children.Add(label);
             face.Children.Add(title);
-            var detail=ComposerLabel("Поза мережею",Muted);
+            var detail=ComposerLabel("Не підключено",Muted);
             detail.FontSize=14;
             label.FontSize=board ? 16 : 17;
             detail.TextAlignment=TextAlignment.Center;
@@ -304,7 +304,7 @@ namespace OfficeChat {
                 string status=Detail(row,"status");
                 bool self=id.Length>0 && id==Detail(roster,"self_id");
                 if (self) desk.Binding.Eligible=false;
-                desk.Detail.Text=self ? "Ваш стіл" : status.Length>0 ? status : "Поза мережею";
+                desk.Detail.Text=self ? "Ваш стіл" : status.Length>0 ? status : "Не підключено";
                 System.Windows.Shapes.Ellipse deskDot;
                 if (deskDots.TryGetValue(desk.Name,out deskDot)) {
                     bool live=self || status=="У мережі";

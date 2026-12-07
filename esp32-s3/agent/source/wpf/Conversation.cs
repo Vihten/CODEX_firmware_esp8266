@@ -26,6 +26,7 @@ namespace OfficeChat {
                 Entry=new JournalEntry(row);
                 Thread=Detail(row,"conversation_id");
                 Outgoing=ComposerFlag(row,"outgoing");
+                if(Entry.Anonymous && !Outgoing) Thread="all"; // never filed under the real sender's conversation
                 CanRecover=ComposerFlag(row,"can_recover");
                 Targets=DetailRows(row,"targets").ToArray();
                 var serializer=new JavaScriptSerializer {MaxJsonLength=Int32.MaxValue};
@@ -41,6 +42,8 @@ namespace OfficeChat {
         Border threadFrame;
         StackPanel threadFeed;
         TextBlock threadHint, threadError;
+        FrameworkElement threadSkeleton, threadEmpty;
+        Grid threadLayers;
         List<ThreadMessage> threadMessages=new List<ThreadMessage>();
         readonly Dictionary<string,int> threadUnread=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string,ThreadCard> threadCards=new Dictionary<string,ThreadCard>();
@@ -145,7 +148,9 @@ namespace OfficeChat {
             threadScroll=JournalId(new ScrollViewer {Content=threadFeed,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled},"ConversationScroll");
             AeroTheme.ApplyScrollbars(threadScroll);
-            threadFrame=new Border {Child=threadScroll,Background=Brushes.Transparent,
+            threadSkeleton=ThreadSkeleton();
+            var feedLayers=new Grid(); threadLayers=feedLayers; feedLayers.Children.Add(threadScroll); feedLayers.Children.Add(threadSkeleton); threadEmpty=ThreadEmptyState(); feedLayers.Children.Add(threadEmpty);
+            threadFrame=new Border {Child=feedLayers,Background=Brushes.Transparent,
                 BorderBrush=opticalEdge,BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(14),
                 Margin=new Thickness(6,0,6,4),Padding=new Thickness(2)};
             threadPane.Children.Add(threadFrame);
@@ -275,7 +280,9 @@ namespace OfficeChat {
             return changed;
         }
 
-        List<ThreadMessage> SelectedThread() {
+        List<ThreadMessage> SelectedThread() { return FoldReactions(SelectedThreadRaw()); }
+
+        List<ThreadMessage> SelectedThreadRaw() {
             var messages=threadMessages.Where(m=>threadPeer!="" && String.Equals(m.Thread,threadPeer,StringComparison.OrdinalIgnoreCase)).ToList();
             var received=new HashSet<string>(messages.Where(m=>!m.Outgoing).Select(m=>m.Entry.Id));
             return messages.Concat(threadProgress.Values.Where(m=>m.Thread==threadPeer && !received.Contains(Detail(m.Progress,"id"))))
@@ -333,6 +340,7 @@ namespace OfficeChat {
                     if(animate && !rebuilt) fresh.Add(card);
                 }
                 else if(((ThreadMessage)card.Tag).Signature!=m.Signature) UpdateThreadBubble(card,m);
+                ApplyReactionBadge(card,m);
                 PlaceThreadElement(card,position++);
             }
             foreach(var obsolete in threadDays.Keys.Where(day=>!days.Contains(day)).ToArray()) {
@@ -341,7 +349,12 @@ namespace OfficeChat {
             bool hasPeer=!String.IsNullOrEmpty(threadPeer);
             threadFrame.Visibility=hasPeer ? Visibility.Visible : Visibility.Collapsed;
             threadHint.Text=threadPeer=="" ? "Оберіть розмову" : threadRevision==null ? "Завантаження…" : "Ще немає повідомлень";
-            threadHint.Visibility=hasPeer && messages.Count==0 ? Visibility.Visible : Visibility.Collapsed;
+            bool loading=hasPeer && threadPeer!="" && threadRevision==null && messages.Count==0;
+            bool empty=hasPeer && threadPeer!="" && !loading && messages.Count==0;
+            threadHint.Visibility=hasPeer && messages.Count==0 && !loading && !empty ? Visibility.Visible : Visibility.Collapsed;
+            if (empty && threadEmpty.Visibility!=Visibility.Visible) { threadEmpty.Visibility=Visibility.Visible; Motion.Appear(threadEmpty,0.9,0,12,new Point(0.5,0.6),320,true,true); }
+            else if (!empty) threadEmpty.Visibility=Visibility.Collapsed;
+            ShowThreadSkeleton(loading);
             if(bottom) threadScroll.ScrollToEnd();
             else if(anchor!=null && threadFeed.Children.Contains(anchor)) {
                 threadScroll.UpdateLayout();
@@ -349,16 +362,74 @@ namespace OfficeChat {
             }
             if(!threadIntroDone) {
                 // A conversation coming into view fades in as one surface. Only later arrivals get their own entrance.
-                if(visible.Length>0) Motion.Reveal(threadFeed);
+                if(visible.Length>0) {
+                    var cards=threadFeed.Children.OfType<FrameworkElement>().ToList();
+                    Motion.Cascade(cards,element=>{ var c=element as ThreadCard; return c!=null && ((ThreadMessage)c.Tag).Outgoing; });
+                }
                 threadIntroDone=visible.Length>0 || threadRevision!=null;
             } else if(fresh.Count>0) {
                 foreach(var card in fresh) Motion.Pop(card,((ThreadMessage)card.Tag).Outgoing);
+                foreach(var card in fresh) PlayTextEffect(threadLayers,((ThreadMessage)card.Tag).Entry.Text);
                 if(bottom) {
                     threadScroll.UpdateLayout();
                     Motion.Settle(threadFeed,Math.Min(120,fresh.Sum(card=>card.ActualHeight+card.Margin.Top+card.Margin.Bottom)));
                 }
             }
             ScheduleThreadReads();
+        }
+
+        // Loading placeholders: soft glass bubbles in a chat-like rhythm, breathing until the conversation arrives.
+        FrameworkElement ThreadSkeleton() {
+            var stack=new StackPanel {VerticalAlignment=VerticalAlignment.Bottom,Margin=new Thickness(18,10,18,14),IsHitTestVisible=false,Visibility=Visibility.Collapsed,Opacity=0};
+            var shapes=new[] { new[]{0,210,44}, new[]{1,150,40}, new[]{0,280,62}, new[]{1,240,44}, new[]{0,120,40}, new[]{1,190,44} };
+            int i=0;
+            foreach (var s in shapes) {
+                bool mine=s[0]==1;
+                var bubble=new Border {Width=s[1],Height=s[2],Margin=new Thickness(0,0,0,10),CornerRadius=new CornerRadius(16,16,mine ? 5 : 16,mine ? 16 : 5),
+                    HorizontalAlignment=mine ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                    Background=SystemParameters.HighContrast ? SystemColors.ControlBrush : (Brush)new LinearGradientBrush(Color.FromArgb(mine ? (byte)150 : (byte)170,mine ? (byte)120 : (byte)255,mine ? (byte)180 : (byte)255,255),Color.FromArgb(mine ? (byte)110 : (byte)120,mine ? (byte)70 : (byte)215,mine ? (byte)140 : (byte)236,mine ? (byte)220 : (byte)252),90),
+                    BorderBrush=new SolidColorBrush(Color.FromArgb(200,255,255,255)),BorderThickness=new Thickness(1)};
+                var line=new Border {Height=8,Width=s[1]*0.62,CornerRadius=new CornerRadius(4),Margin=new Thickness(14,0,14,0),HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Center,
+                    Background=new SolidColorBrush(Color.FromArgb(mine ? (byte)110 : (byte)90,mine ? (byte)255 : (byte)120,mine ? (byte)255 : (byte)170,mine ? (byte)255 : (byte)215))};
+                bubble.Child=line;
+                var pulse=new System.Windows.Media.Animation.DoubleAnimation(0.45,1,TimeSpan.FromMilliseconds(900)) {AutoReverse=true,RepeatBehavior=System.Windows.Media.Animation.RepeatBehavior.Forever,
+                    BeginTime=TimeSpan.FromMilliseconds(i*120),EasingFunction=new System.Windows.Media.Animation.SineEase {EasingMode=System.Windows.Media.Animation.EasingMode.EaseInOut}};
+                bubble.Opacity=0.45; bubble.Tag=pulse;
+                stack.Children.Add(bubble); i++;
+            }
+            return stack;
+        }
+
+        // Empty conversation: a centred glass card with a colour emoji, instead of a bare label in the corner.
+        FrameworkElement ThreadEmptyState() {
+            var card=new Border {HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,Padding=new Thickness(28,20,28,22),
+                CornerRadius=new CornerRadius(22),BorderThickness=new Thickness(1.2),IsHitTestVisible=false,Visibility=Visibility.Collapsed,
+                Background=SystemParameters.HighContrast ? SystemColors.WindowBrush : (Brush)new LinearGradientBrush(Color.FromArgb(215,255,255,255),Color.FromArgb(150,214,238,255),90),
+                BorderBrush=SystemParameters.HighContrast ? SystemColors.WindowTextBrush : (Brush)new SolidColorBrush(Color.FromArgb(240,255,255,255)),
+                Effect=new System.Windows.Media.Effects.DropShadowEffect {Color=Color.FromRgb(30,90,150),Opacity=0.18,BlurRadius=24,ShadowDepth=4,Direction=270}};
+            var stack=new StackPanel {HorizontalAlignment=HorizontalAlignment.Center};
+            var art=CachedEmojiArt("💬");
+            if (art!=null) { var icon=new Image {Source=art,Width=48,Height=48,Margin=new Thickness(0,0,0,10),HorizontalAlignment=HorizontalAlignment.Center}; RenderOptions.SetBitmapScalingMode(icon,BitmapScalingMode.HighQuality); stack.Children.Add(icon); }
+            stack.Children.Add(new TextBlock {Text="Ще немає повідомлень",FontSize=17,FontWeight=FontWeights.SemiBold,Foreground=Ink,HorizontalAlignment=HorizontalAlignment.Center});
+            stack.Children.Add(new TextBlock {Text="Напишіть перше — воно з'явиться тут",FontSize=13,Margin=new Thickness(0,4,0,0),Foreground=Muted,HorizontalAlignment=HorizontalAlignment.Center});
+            card.Child=stack;
+            return card;
+        }
+
+        void ShowThreadSkeleton(bool on) {
+            var skeleton=threadSkeleton; if (skeleton==null) return;
+            bool shown=skeleton.Visibility==Visibility.Visible;
+            if (on==shown) return;
+            var panel=(StackPanel)skeleton;
+            if (on) {
+                skeleton.Visibility=Visibility.Visible;
+                foreach (Border b in panel.Children) b.BeginAnimation(UIElement.OpacityProperty,Motion.Enabled ? (System.Windows.Media.Animation.AnimationTimeline)b.Tag : null);
+                skeleton.BeginAnimation(UIElement.OpacityProperty,new System.Windows.Media.Animation.DoubleAnimation(1,TimeSpan.FromMilliseconds(Motion.Enabled ? 180 : 0)));
+            } else {
+                var fade=new System.Windows.Media.Animation.DoubleAnimation(0,TimeSpan.FromMilliseconds(Motion.Enabled ? 160 : 0));
+                fade.Completed+=delegate { if (skeleton.Opacity<0.01) { skeleton.Visibility=Visibility.Collapsed; foreach (Border b in panel.Children) b.BeginAnimation(UIElement.OpacityProperty,null); } };
+                skeleton.BeginAnimation(UIElement.OpacityProperty,fade);
+            }
         }
 
         void PlaceThreadElement(UIElement element,int position) {
@@ -369,6 +440,7 @@ namespace OfficeChat {
         sealed class ThreadCard : Border {
             public TextBlock Sender, Stamp;
             public StackPanel Receipts;
+            public Grid ReactionHost;
             readonly Dictionary<string,TransferIndicator> indicators=new Dictionary<string,TransferIndicator>();
 
             // A finished transfer keeps its capsule only if it was watched live; history shows just the file.
@@ -439,7 +511,8 @@ namespace OfficeChat {
         ThreadCard ThreadBubble(ThreadMessage message) {
             var entry=message.Entry;
             var stack=new StackPanel();
-            var card=JournalId(new ThreadCard {Child=stack,MaxWidth=580,
+            var layers=new Grid(); layers.Children.Add(stack);
+            var card=JournalId(new ThreadCard {Child=layers,MaxWidth=580,
                 HorizontalAlignment=message.Outgoing ? HorizontalAlignment.Right : HorizontalAlignment.Left,
                 Margin=message.Outgoing ? new Thickness(34,5,0,5) : new Thickness(0,5,34,5),
                 CornerRadius=message.Outgoing ? new CornerRadius(17,17,6,17) : new CornerRadius(6,17,17,17),
@@ -455,11 +528,19 @@ namespace OfficeChat {
                 body.Foreground=ThreadInk(message.Outgoing);
                 body.Margin=new Thickness(0,4,0,2); stack.Children.Add(body);
             }
+            var gif=GifPreview(entry);
+            if(gif!=null) stack.Children.Add(gif);
             if(entry.Items.Length>0) {
                 stack.Children.Add(JournalFiles(entry,false));
             }
             else if(message.Outgoing && entry.File.Length>0) stack.Children.Add(JournalLabel(entry.File,ThreadInk(true)));
             card.Receipts=new StackPanel(); stack.Children.Add(card.Receipts); stack.Children.Add(stamp);
+            // Tapback badge rides on the bubble's top corner, half outside it, like iMessage.
+            card.ReactionHost=new Grid {VerticalAlignment=VerticalAlignment.Top,
+                HorizontalAlignment=message.Outgoing ? HorizontalAlignment.Left : HorizontalAlignment.Right,
+                Margin=message.Outgoing ? new Thickness(-30,-30,0,0) : new Thickness(0,-30,-30,0)};
+            layers.Children.Add(card.ReactionHost);
+            WireTapbacks(card);
             UpdateThreadBubble(card,message);
             return card;
         }

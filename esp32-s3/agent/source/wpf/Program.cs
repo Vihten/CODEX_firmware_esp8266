@@ -43,6 +43,14 @@ namespace OfficeChat {
                 new System.Windows.FrameworkPropertyMetadata(false));
             System.Windows.FrameworkElement.FocusVisualStyleProperty.OverrideMetadata(typeof(System.Windows.Controls.Control),
                 new System.Windows.FrameworkPropertyMetadata(null));
+            // Theme styles set their own FocusVisualStyle, which beats the metadata default above; clear it on
+            // every element the moment it takes keyboard focus, so no dashed rectangle is ever drawn.
+            System.Windows.EventManager.RegisterClassHandler(typeof(System.Windows.FrameworkElement),
+                System.Windows.UIElement.GotKeyboardFocusEvent,
+                new System.Windows.Input.KeyboardFocusChangedEventHandler(delegate(object sender,System.Windows.Input.KeyboardFocusChangedEventArgs e) {
+                    var element=sender as System.Windows.FrameworkElement;
+                    if (element!=null && element.FocusVisualStyle!=null) element.FocusVisualStyle=null;
+                }),true);
             string root = null;
             try {
                 var options = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);

@@ -45,14 +45,14 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
         else {
             $bound = $ready -and $peer.trusted -is [bool] -and $peer.trusted -and
                 $peer.online -is [bool] -and $peer.fingerprint -cne $roster.self_fingerprint -and (Test-WpfBoundPeer $peer)
-            $status = if (!$bound) { 'Не перевірено' } elseif ($peer.online) { 'У мережі' } else { 'Очікує мережу' }
+            $status = if (!$bound) { 'Не перевірено' } elseif ($peer.online) { 'У мережі' } else { 'Не на роботі' }
         }
         [pscustomobject]@{name=$peer.name;id=$peer.id;fingerprint=[string]$peer.fingerprint;enabled=[bool]$bound;status=$status}
     })
     $boardRows = @($rows | Where-Object id -ceq 'board')
     $boardReady = [bool]($roster.self_id -cmatch '\A[0-9A-F]{8}\z' -and $boardRows.Count -eq 1 -and
         $boardRows[0].online -is [bool] -and $boardRows[0].online)
-    $result += [pscustomobject]@{id='board';name='Табло';fingerprint='';enabled=$boardReady;status=$(if ($boardReady) {'У мережі'} else {'Поза мережею'})}
+    $result += [pscustomobject]@{id='board';name='Табло';fingerprint='';enabled=$boardReady;status=$(if ($boardReady) {'У мережі'} else {'Не підключено'})}
     $counts = @{}
     if ($WithUnread) {
         foreach ($id in (Get-UnreadJournalIds).Keys) {
@@ -70,7 +70,7 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
         $names = @($desk.Name) + $desk.Aliases
         $matches = @($rows | Where-Object { $_.id -and $_.id -cne 'board' -and $names -contains ([string]$_.name).Trim() })
         $row = $null
-        $status = 'Поза мережею'
+        $status = 'Не підключено'
         if ($matches.Count -gt 1) { $status = "Неоднозначне ім’я" }
         elseif ($matches.Count -eq 1) {
             $row = $result | Where-Object id -ceq $matches[0].id

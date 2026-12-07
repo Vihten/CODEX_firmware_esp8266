@@ -47,6 +47,8 @@ namespace OfficeChat {
         AvatarView headerFigure;
         FrameworkElement headerGroupIcon;
         TextBox composerText;
+        Panel composerGlyphs;
+        int sampleEffect=-1;
         TextBlock composerStatus, composerCount, composerHint, composerHeading, composerBindingHint, composerGroupTitle;
         StackPanel composerRoster;
         ToggleButton composerAll;
@@ -456,6 +458,8 @@ namespace OfficeChat {
             composerWindow=MakeWindow("Офісний чат",900,610);
             composerWindow.PreviewKeyDown+=delegate(object s,KeyEventArgs e) {
                 if (e.Key==Key.T && (Keyboard.Modifiers&(ModifierKeys.Control|ModifierKeys.Shift))==(ModifierKeys.Control|ModifierKeys.Shift)) {e.Handled=true; ShowSampleToast(); return;}
+                if (e.Key==Key.U && (Keyboard.Modifiers&(ModifierKeys.Control|ModifierKeys.Shift))==(ModifierKeys.Control|ModifierKeys.Shift)) {e.Handled=true; ShowSampleUrgent(); return;}
+                if (e.Key==Key.E && (Keyboard.Modifiers&(ModifierKeys.Control|ModifierKeys.Shift))==(ModifierKeys.Control|ModifierKeys.Shift)) {e.Handled=true; sampleEffect=(sampleEffect+1)%EffectWords.Length; PlayTextEffect(threadLayers,EffectWords[sampleEffect][1]); return;}
                 HandleSelectAllKey(e);
             };
             composerWindow.MinWidth=Math.Min(520,SystemParameters.WorkArea.Width);
@@ -603,6 +607,7 @@ namespace OfficeChat {
             ComposerId(composerText,"MessageText");
             AutomationProperties.SetName(composerText,"Повідомлення");
             input.Children.Add(composerText);
+            ColorEmojiMirror(composerText,input,Ink);
             composerHint=ComposerLabel("Повідомлення…",Muted);
             composerHint.Margin=new Thickness(5,0,0,0);
             composerHint.VerticalAlignment=VerticalAlignment.Center;
@@ -698,7 +703,7 @@ namespace OfficeChat {
             dockGrid.Children.Add(composerDropInner);
             var neckLayer=new System.Windows.Controls.Canvas {ClipToBounds=false};
             composerNeckFill=new System.Windows.Shapes.Path {Fill=composerDropTint};
-            composerNeckEdge=new System.Windows.Shapes.Path {Stroke=composerDropEdge,StrokeThickness=1.6,StrokeDashArray=dash,StrokeLineJoin=PenLineJoin.Round};
+            composerNeckEdge=new System.Windows.Shapes.Path {Stroke=composerDropEdge,StrokeThickness=1.6,StrokeLineJoin=PenLineJoin.Round};
             var neckRim=new System.Windows.Shapes.Path {Stroke=Brushes.White,StrokeThickness=10,StrokeLineJoin=PenLineJoin.Round,Opacity=0.92};
             composerNeckRim=neckRim;
             neckLayer.Children.Add(neckRim); neckLayer.Children.Add(composerNeckFill); neckLayer.Children.Add(composerNeckEdge);
@@ -743,6 +748,16 @@ namespace OfficeChat {
                 }),System.Windows.Threading.DispatcherPriority.Input);
             };
             glyphs.Children.Add(emojiButton);
+            // GIF: pick an animated GIF; it travels as a file and plays inline in the conversation.
+            Popup gifPanel=null;
+            var gifButton=ComposerGlyph("GIF",MaterialIcons.Attach,delegate { gifPanel.IsOpen=!gifPanel.IsOpen; });
+            gifPanel=BuildGifPanel(gifButton);
+            gifButton.Content=new TextBlock {Text="GIF",FontSize=12.5,FontWeight=FontWeights.Bold,Foreground=Tone("#FF2E5E86",SystemColors.ControlTextBrush),
+                HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
+            ComposerId(gifButton,"GifPicker");
+            glyphs.Children.Insert(glyphs.Children.IndexOf(emojiButton),gifButton);
+            AddMessageFlagButtons(glyphs,glyphs.Children.IndexOf(gifButton));
+            composerGlyphs=glyphs;
             var footer=new DockPanel {Margin=new Thickness(3,2,3,0)};
             page.Children.Add(footer);
             composerBoard=new CheckBox {Content="На табло",Foreground=Ink,VerticalAlignment=VerticalAlignment.Center,
@@ -809,10 +824,11 @@ namespace OfficeChat {
             views.Children.Add(officeMap);
             composerDebounce=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(220)};
             composerDebounce.Tick += delegate { composerDebounce.Stop(); FlushComposerEdits(); };
+            composerWindow.StateChanged+=delegate { if (composerWindow.WindowState!=WindowState.Minimized) WindowFade.Restore(composerWindow); };
             composerWindow.Closing += delegate(object sender,System.ComponentModel.CancelEventArgs e) {
                 if (composerExit) return;
                 e.Cancel=true;
-                composerWindow.Hide();
+                WindowFade.Hide(composerWindow,composerWindow.Hide);
                 composerDebounce.Stop();
                 FlushComposerEdits();
             };
@@ -842,8 +858,8 @@ namespace OfficeChat {
 
         void ShowComposerWindow() {
             if (!composerWindow.IsVisible) Motion.Reveal(composerWindow.Content as FrameworkElement);
-            composerWindow.Show();
-            BringForward(composerWindow);
+            if (composerWindow.IsVisible) BringForward(composerWindow);
+            else WindowFade.Show(composerWindow,delegate { composerWindow.Show(); BringForward(composerWindow); });
             if (!composerLoaded) LoadComposer(false);
             else PollComposer();
         }
@@ -894,7 +910,7 @@ namespace OfficeChat {
         void ApplyComposerDraft(Dictionary<string,object> data) {
             composerApplying=true;
             try {
-                composerText.Text=Detail(data,"text").Replace("\r\n","\n").Replace("\n",Environment.NewLine);
+                bool draftAnon,draftUrgent; composerText.Text=StripFlags(Detail(data,"text"),out draftAnon,out draftUrgent).Replace("\r\n","\n").Replace("\n",Environment.NewLine);
                 composerSelection.Clear();
                 pinnedDesks.Clear();
                 foreach (var item in DetailRows(data,"recipients")) {
@@ -1092,9 +1108,9 @@ namespace OfficeChat {
             UpdateMapControls();
         }
 
-        string ComposerSnapshot() {
+        string ComposerSnapshot(string prefix="") {
             var data=new Dictionary<string,object> {
-                {"text",composerText.Text},{"conversation_id",draftConversation=="" && composerSelection.Count==1 && composerSelection.ContainsKey("board") ? "board" : draftConversation},
+                {"text",prefix+composerText.Text},{"conversation_id",draftConversation=="" && composerSelection.Count==1 && composerSelection.ContainsKey("board") ? "board" : draftConversation},
                 {"recipients",composerSelection.Select(p=>new {id=p.Key,fingerprint=p.Value,seat=pinnedDesks.ContainsKey(p.Key) ? pinnedDesks[p.Key] : null}).ToArray()},
                 {"attachments",composerSources.Select(f=>new {f.Path,f.Name,f.Kind}).ToArray()},
                 {"recovered_id",composerOrigin},{"delivery_id",composerDelivery}
@@ -1170,7 +1186,7 @@ namespace OfficeChat {
             var d=TimeSpan.FromMilliseconds(220);
             composerDropTint.BeginAnimation(SolidColorBrush.ColorProperty,new ColorAnimation(near ? Color.FromArgb(245,0xD4,0xEC,0xFC) : Color.FromArgb(240,0xEC,0xF3,0xF9),d));
             composerDropEdge.BeginAnimation(SolidColorBrush.ColorProperty,new ColorAnimation(near ? Color.FromRgb(0x3A,0x9A,0xE0) : Color.FromRgb(0x9C,0xC6,0xE4),d));
-            composerDropInner.StrokeDashArray=near ? new DoubleCollection(new double[]{2.6,2}) : null;
+            
             composerDropHint.Text=near ? "Відпустіть, щоб прикріпити" : "Перетягніть файл сюди";
         }
 
@@ -1206,7 +1222,7 @@ namespace OfficeChat {
             }
             fill.Freeze();
             composerNeckRim.Data=edge; composerNeckFill.Data=fill; composerNeckEdge.Data=edge;
-            composerNeckEdge.StrokeDashArray=composerDropNear ? new DoubleCollection(new double[]{2.6,2}) : null;
+            
         }
 
         void ShowAttachDock(bool show) {
@@ -1344,7 +1360,7 @@ namespace OfficeChat {
 
         async void SendComposer() {
             if (composerBusy || !composerSend.IsEnabled || composerExit) return;
-            string json=ComposerSnapshot();
+            string json=ComposerSnapshot(FlagPrefix());
             composerBusy=true;
             composerCommitPending=true;
             composerEpoch++;
@@ -1364,6 +1380,7 @@ namespace OfficeChat {
                 if (!Guid.TryParseExact(id,"D",out parsed))
                     throw new InvalidOperationException("Перевірте результат надсилання.");
                 ResetComposerDraft();
+                if (composerGlyphs!=null) ResetMessageFlags(composerGlyphs);
                 SetComposerDelivery(id);
                 composerStatus.Text="";
             } catch (Exception ex) {
@@ -1434,7 +1451,7 @@ namespace OfficeChat {
             historyComposerRoster=history.Where(row=>IsPeerId(Detail(row,"id")) || Detail(row,"id")=="board").Select(row=>
                 new Dictionary<string,object> {
                     {"id",Detail(row,"id")},{"name",Detail(row,"name")},{"color",Detail(row,"color")},
-                    {"unread",Detail(row,"unread")},{"status","Поза мережею"}
+                    {"unread",Detail(row,"unread")},{"status","Не підключено"}
                 }).ToList();
             if (composerRoster!=null) UpdateComposerRoster();
         }

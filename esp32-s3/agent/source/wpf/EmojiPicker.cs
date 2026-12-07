@@ -153,6 +153,7 @@ namespace OfficeChat {
             var scroller=new ScrollViewer {Content=cells,Height=cell*6,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,
                 Background=Brushes.Transparent,Focusable=false};
             AeroTheme.ApplyScrollbars(scroller);
+            Motion.SmoothScroll(scroller);
             var tray=new Border {Child=scroller,CornerRadius=new CornerRadius(16),Padding=new Thickness(2,4,2,4),BorderThickness=new Thickness(1),
                 Background=hc ? SystemColors.WindowBrush : (Brush)new SolidColorBrush(Color.FromArgb(200,255,255,255)),BorderBrush=hc ? SystemColors.WindowTextBrush : (Brush)new SolidColorBrush(Color.FromArgb(200,255,255,255))};
             panel.Children.Add(tray);

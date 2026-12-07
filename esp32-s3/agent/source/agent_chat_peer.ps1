@@ -52,6 +52,7 @@ public sealed class PeerWireV1 : IDisposable {
 
     public sealed class Row {
         public string id, name, pin, address;
+        public string avatar_style, avatar_palette;
         public string contact_utc, agent_version, last_error;
         public bool? file_capable, file2_capable;
         public bool online;
@@ -136,7 +137,10 @@ public sealed class PeerWireV1 : IDisposable {
         public IPAddress Route;
         public string Contact, Release, LastError;
         public bool? Files, Files2;
-        public long InfoStamp;
+        public bool SignalsSupported;
+        public DateTime NextSignalProbe;
+        public long InfoStamp, AvatarStamp;
+        public string AvatarStyle, AvatarPalette;
     }
     readonly Dictionary<string, Binding> trust = new Dictionary<string, Binding>();
     readonly Dictionary<string, Location> locations = new Dictionary<string, Location>();
@@ -272,6 +276,12 @@ public sealed class PeerWireV1 : IDisposable {
                 receivers[i] = new Thread(Serve) { IsBackground = true };
                 receivers[i].Start();
             }
+            foreach (string sub in new[]{"typing","read-outgoing","peer-read"})
+                Directory.CreateDirectory(Path.Combine(root,sub));
+            typingWorker=new Thread(()=>SignalLoop(SendPulse)) { IsBackground=true };
+            readWorker=new Thread(()=>SignalLoop(SendPendingRead)) { IsBackground=true };
+            typingWorker.Start();
+            readWorker.Start();
             discovery.Start();
             stageMaintenance=new Timer(SweepStages,null,60000,60000);
         } catch { Dispose(); throw; }
@@ -316,6 +326,7 @@ public sealed class PeerWireV1 : IDisposable {
     }
     public Row[] Roster() {
         lock (gate) return trust.Select(x => new Row {id=x.Key, name=x.Value.Name, pin=x.Value.Pin,
+            avatar_style=x.Value.AvatarStyle, avatar_palette=x.Value.AvatarPalette,
             contact_utc=x.Value.Contact, agent_version=x.Value.Release, file_capable=x.Value.Files, file2_capable=x.Value.Files2, last_error=x.Value.LastError,
             address=x.Value.Route == null ? null : x.Value.Route.ToString(), online=Find(x.Key,x.Value)!=null}).ToArray();
     }
@@ -325,13 +336,23 @@ public sealed class PeerWireV1 : IDisposable {
         }).ToArray();
     }
 
-    byte[] Beacon(bool reply = false, bool info = false) {
+    static bool ValidAvatar(string style, string palette) {
+        return style != null && style.Length <= 10 && palette != null && palette.Length <= 2 &&
+            Regex.IsMatch(style, @"\A(?:headset|glasses|sunglasses|cap|beanie|crown|hair|bun|bow|flower|mustache|tie|scarf)?\z") &&
+            Regex.IsMatch(palette, @"\A(?:[0-9]|1[0-5])?\z");
+    }
+    volatile string localAvatar = "AVATAR1||";
+    public void SetAvatar(string style, string palette) {
+        localAvatar = ValidAvatar(style,palette) ? "AVATAR1|" + style + "|" + palette : "AVATAR1||";
+    }
+    byte[] Beacon(bool reply = false, bool info = false, bool avatar = false) {
         // A leading '+' marks a terminal reply inside the signature. Legacy LFPEER1
         // readers parse the same positive Int64 and accept it as ordinary presence.
         string data = String.Join("|", Version, id, B64(name), TcpPort.ToString(),
             (reply ? "+" : "") + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(),
             Convert.ToBase64String(cert.RawData));
-        if (info) data += "|" + Release + "|FILE2";
+        if (avatar) data += "|" + localAvatar;
+        else if (info) data += "|" + Release + "|FILE2";
         using (RSA key = cert.GetRSAPrivateKey()) {
             byte[] signature = key.SignData(Utf8.GetBytes(data),HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
             return Utf8.GetBytes(data + "|" + Convert.ToBase64String(signature));
@@ -343,7 +364,8 @@ public sealed class PeerWireV1 : IDisposable {
         try { data = Utf8.GetString(packet,0,size); } catch (ArgumentException) { return; }
         var p = data.Split('|');
         bool info = p.Length == 9 && ValidRelease(p[6]) && (p[7] == "FILE2" || p[7] == "FILE1" || p[7] == "NONE");
-        if ((!info && p.Length != 7) || p[0] != Version) return;
+        bool avatar = p.Length == 10 && p[6] == "AVATAR1" && ValidAvatar(p[7],p[8]);
+        if ((!info && !avatar && p.Length != 7) || p[0] != Version) return;
         if (p[1] == id) return;
         if (!LocalPeer(source.Address)) {
             NoteBeacon(p, source.Address, "outside-lan", "source is not a host in this PC's LAN subnet");
@@ -373,9 +395,9 @@ public sealed class PeerWireV1 : IDisposable {
             bool terminal = p[4][0] == '+';
             lock (gate) {
                 Location old;
-                if (info) {
+                if (info || avatar) {
                     Binding b;
-                    if (!trust.TryGetValue(p[1],out b) || b.Name != displayName || b.Pin != pin || stamp <= b.InfoStamp) return;
+                    if (!trust.TryGetValue(p[1],out b) || b.Name != displayName || b.Pin != pin || stamp <= (avatar ? b.AvatarStamp : b.InfoStamp)) return;
                 } else if (locations.TryGetValue(pin,out old) && stamp <= old.Stamp) return;
             }
             using (var key = remote.GetRSAPublicKey()) {
@@ -395,6 +417,14 @@ public sealed class PeerWireV1 : IDisposable {
                 // Check the current bindings when committing discovery, including terminal replies.
                 var other = trust.FirstOrDefault(x=>x.Value.Pin == pin && x.Key != p[1]);
                 trust.TryGetValue(p[1],out b);
+                if (avatar) {
+                    if (other.Value == null && b != null && b.Pin == pin && b.Name == displayName && stamp > b.AvatarStamp) {
+                        b.AvatarStamp = stamp;
+                        b.AvatarStyle = p[7];
+                        b.AvatarPalette = p[8];
+                    }
+                    return;
+                }
                 if (info) {
                     if (b != null && b.Pin == pin && b.Name == displayName && stamp > b.InfoStamp) {
                         b.InfoStamp = stamp;
@@ -505,6 +535,8 @@ public sealed class PeerWireV1 : IDisposable {
                     var info = Beacon(false,true);
                     Announce(packet);
                     Announce(info);
+                    var avatar = Beacon(false,false,true);
+                    Announce(avatar);
                     if (clock.ElapsedMilliseconds >= nextDirect) {
                         nextDirect = clock.ElapsedMilliseconds + 12000;
                         IPAddress[] targets;
@@ -513,7 +545,7 @@ public sealed class PeerWireV1 : IDisposable {
                             Location loc = Find(x.Key,x.Value);
                             return loc == null || loc.Age.ElapsedMilliseconds >= 8000;
                         }).Select(x => x.Value.Route).Distinct().ToArray();
-                        foreach (var target in targets) { Announce(packet,target); Announce(info,target); }
+                        foreach (var target in targets) { Announce(packet,target); Announce(info,target); Announce(avatar,target); }
                     }
                 }
                 if (!udp.Client.Poll(250000,SelectMode.SelectRead)) continue;
@@ -906,12 +938,12 @@ public sealed class PeerWireV1 : IDisposable {
         }
     }
     string FileJournal(string uuid) { return Path.Combine(root,"file-"+uuid+".pending"); }
-    static T ReadFileRecord<T>(string path) where T:class {
+    static T ReadFileRecord<T>(string path,int limit=8192) where T:class {
         try {
             using (var f=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete)) {
-                Require(f.Length>0 && f.Length<=8192 && (File.GetAttributes(path)&FileAttributes.ReparsePoint)==0,
+                Require(f.Length>0 && f.Length<=limit && (File.GetAttributes(path)&FileAttributes.ReparsePoint)==0,
                     "Invalid attachment record");
-                return new JavaScriptSerializer {MaxJsonLength=8192,RecursionLimit=6}
+                return new JavaScriptSerializer {MaxJsonLength=limit,RecursionLimit=6}
                     .Deserialize<T>(Utf8.GetString(Exact(f,(int)f.Length)).TrimStart('\uFEFF'));
             }
         } catch (FileNotFoundException) { return null; }
@@ -1090,6 +1122,18 @@ public sealed class PeerWireV1 : IDisposable {
                 Frame(tls,Version,p[1]+"_ACK",id,sender,p[4],Release,p[1]=="INFO2" ? "FILE2" : "FILE1");
                 return;
             }
+            if (p[1]=="READ1" || p[1]=="TYPING1" || p[1]=="SIGNAL_INFO1") {
+                Require(p.Length==6,"Invalid signal");
+                CheckUuid(p[4]);
+                string pin=Fingerprint(tls.RemoteCertificate);
+                lock (signalGate) {
+                    lock (gate) Require(AssertBinding(sender,pin)==Decode(p[5]),"Sender name mismatch");
+                    if (p[1]=="READ1") StoreRead(sender,pin,p[4]);
+                    else if (p[1]=="TYPING1") StoreTyping(sender,pin,p[4]);
+                }
+                Frame(tls,Version,p[1]+"_ACK",id,sender,p[4]);
+                return;
+            }
             if (p[1]=="FILE2") { ReceiveBatch(client,tls,p,deadline); return; }
             if (p[1]=="FILE1") { ReceiveFile(tls,p,deadline); return; }
             if (p[1]=="CHIME_QUERY_V2" || p[1]=="CHIME_QUERY" || p[1]=="CHIME") {
@@ -1114,6 +1158,150 @@ public sealed class PeerWireV1 : IDisposable {
                 Deliver(p[4],sender,trustedName,pin,body);
             }
             Frame(tls,Version,"ACK",id,sender,p[4]);
+        }
+    }
+    readonly object signalGate=new object();
+    readonly Thread typingWorker, readWorker;
+    string lastTypingToken;
+    sealed class Signal {
+        public string id { get; set; }
+        public string fingerprint { get; set; }
+        public string token { get; set; }
+        public string messageId { get; set; }
+        public string senderId { get; set; }
+        public string senderPin { get; set; }
+        public string readerId { get; set; }
+        public string readerPin { get; set; }
+        public long issued_ms { get; set; }
+        public long expires_ms { get; set; }
+        public int attempts { get; set; }
+    }
+    sealed class DeliveryTargets {
+        public string id { get; set; }
+        public Target[] targets { get; set; }
+        public sealed class Target {
+            public string id { get; set; }
+            public string pin { get; set; }
+        }
+    }
+    void StoreTyping(string sender,string pin,string token) {
+        string folder=Path.Combine(root,"typing");
+        WithDirectory(folder,()=>{
+            string path=Path.Combine(folder,sender+".json");
+            var old=ReadFileRecord<Signal>(path);
+            long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (old!=null && old.fingerprint==pin && (old.token==token || old.expires_ms>now+3000)) return;
+            if (old==null) {
+                var expired=Directory.EnumerateFiles(folder,"*.json").Take(MaxPeers).ToArray();
+                if (expired.Length==MaxPeers) {
+                    string victim=expired.OrderBy(File.GetLastWriteTimeUtc).First();
+                    Require(File.GetLastWriteTimeUtc(victim)<DateTime.UtcNow.AddSeconds(-4),"Typing table full");
+                    File.Delete(victim);
+                }
+            }
+            lock (gate) {
+                AssertBinding(sender,pin);
+                CreateRecord(path,new {id=sender,fingerprint=pin,token=token,expires_ms=now+4000},old!=null);
+            }
+        });
+    }
+    void StoreRead(string reader,string pin,string uuid) {
+        string journals=Path.Combine(root,"deliveries");
+        WithDirectory(journals,()=>{
+            var journal=ReadFileRecord<DeliveryTargets>(Path.Combine(journals,uuid+".json"),2*1024*1024);
+            Require(journal!=null && journal.id==uuid && journal.targets!=null &&
+                journal.targets.Any(t=>t!=null && t.id==reader && t.pin==pin),"Unknown delivery target");
+        });
+        string parent=Path.Combine(root,"peer-read");
+        WithDirectory(parent,()=>{
+            string folder=Path.Combine(parent,uuid);
+            if (!Directory.Exists(folder)) {
+                var dirs=Directory.EnumerateDirectories(parent).Take(512).ToArray();
+                if (dirs.Length==512) {
+                    string oldest=dirs.OrderBy(Directory.GetLastWriteTimeUtc).First();
+                    WithDirectory(oldest,()=>{
+                        foreach (string f in Directory.EnumerateFiles(oldest,"*.json")) File.Delete(f);
+                    });
+                    Directory.Delete(oldest);
+                }
+                Directory.CreateDirectory(folder);
+            }
+            WithDirectory(folder,()=>{
+                string path=Path.Combine(folder,reader+".json");
+                var existing=ReadFileRecord<Signal>(path);
+                if (existing!=null && existing.messageId==uuid && existing.readerId==reader && existing.readerPin==pin) return;
+                lock (gate) {
+                    AssertBinding(reader,pin);
+                    CreateRecord(path,new {messageId=uuid,readerId=reader,readerPin=pin,readAtUtc=DateTime.UtcNow.ToString("o")},existing!=null);
+                }
+            });
+        });
+    }
+    // Older peers close an unknown operation. Probe once per pinned binding and
+    // cool down on failure, including when several intents share that peer.
+    bool SignalReady(string peer,string pin) {
+        lock (gate) {
+            Binding b;
+            if (!trust.TryGetValue(peer,out b) || b.Pin!=pin || Find(peer,b)==null) return false;
+            if (b.SignalsSupported) return true;
+            if (b.NextSignalProbe>DateTime.UtcNow) return false;
+            b.NextSignalProbe=DateTime.UtcNow.AddMinutes(10);
+        }
+        IPAddress target;
+        Exchange(peer,Guid.NewGuid().ToString(),null,out target,"SIGNAL_INFO1",null,pin,1500);
+        lock (gate) {
+            AssertBinding(peer,pin);
+            trust[peer].SignalsSupported=true;
+        }
+        return true;
+    }
+    void SendPulse() {
+        var pulse=ReadFileRecord<Signal>(Path.Combine(root,"typing-outgoing.json"));
+        long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (pulse==null || pulse.token==lastTypingToken || pulse.issued_ms<now-2000 || pulse.issued_ms>now) return;
+        CheckUuid(pulse.token);
+        lastTypingToken=pulse.token;
+        if (!ValidId(pulse.id) || !SignalReady(pulse.id,pulse.fingerprint) ||
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()-pulse.issued_ms>2000) return;
+        IPAddress target;
+        Exchange(pulse.id,pulse.token,null,out target,"TYPING1",null,pulse.fingerprint,1500);
+    }
+    void SendPendingRead() {
+        string folder=Path.Combine(root,"read-outgoing");
+        WithDirectory(folder,()=>{
+            DateTime now=DateTime.UtcNow;
+            string path=Directory.EnumerateFiles(folder,"*.json").Take(256)
+                .FirstOrDefault(f=>File.GetLastWriteTimeUtc(f)<=now);
+            if (path==null) return;
+            if (File.GetCreationTimeUtc(path)<now.AddDays(-7)) { File.Delete(path); return; }
+            try {
+                var r=ReadFileRecord<Signal>(path);
+                string uuid=Path.GetFileNameWithoutExtension(path);
+                CheckUuid(uuid);
+                Require(r!=null && r.messageId==uuid && ValidId(r.senderId) && r.senderPin!=null,"Invalid read intent");
+                if (r.attempts>=8) { File.Delete(path); return; }
+                if (!SignalReady(r.senderId,r.senderPin)) {
+                    File.SetLastWriteTimeUtc(path,now.AddSeconds(30));
+                    return;
+                }
+                // Reserve the attempt durably before I/O, even if we lose power after sending.
+                r.attempts++;
+                CreateRecord(path,new {r.messageId,r.senderId,r.senderPin,r.attempts},true);
+                File.SetLastWriteTimeUtc(path,now.AddSeconds(30*(1 << (r.attempts-1))));
+                IPAddress target;
+                Exchange(r.senderId,uuid,null,out target,"READ1",null,r.senderPin,1800);
+                File.Delete(path);
+            } catch (Exception) {
+                // The timestamp persists retry pacing across process restarts and skips unavailable peers.
+                if (File.Exists(path) && File.GetLastWriteTimeUtc(path)<=now)
+                    File.SetLastWriteTimeUtc(path,now.AddSeconds(30));
+            }
+        });
+    }
+    void SignalLoop(Action poll) {
+        while (!stopped) {
+            try { poll(); } catch (Exception) { }
+            Thread.Sleep(250);
         }
     }
     static void Close(object obj) {
@@ -1197,6 +1385,13 @@ public sealed class PeerWireV1 : IDisposable {
                         string pin = Fingerprint(tls.RemoteCertificate);
                         lock (gate) AssertBinding(recipient,pin);
                         Require(selectedPin==null || selectedPin==pin,"Selected peer certificate changed");
+                        if (op=="READ1" || op=="TYPING1" || op=="SIGNAL_INFO1") {
+                            Frame(tls,Version,op,id,recipient,uuid,B64(name));
+                            var reply=ReadFrame(tls);
+                            Require(reply.SequenceEqual(new[]{Version,op+"_ACK",recipient,id,uuid}),"Invalid signal receipt");
+                            lock (gate) AssertBinding(recipient,pin);
+                            return uuid;
+                        }
                         if (op=="FILE2") return SendBatch(tls,deadline,transfer,pin);
                         if (op=="INFO1" || op=="INFO2") {
                             Frame(tls,Version,op,id,recipient,uuid,B64(name));
@@ -1912,6 +2107,8 @@ public sealed class PeerWireV1 : IDisposable {
         listener.Stop();
         udp.Close();
         foreach (Thread receiver in receivers) if (receiver != null && receiver.IsAlive) receiver.Join();
+        if (typingWorker!=null && typingWorker.IsAlive) typingWorker.Join();
+        if (readWorker!=null && readWorker.IsAlive) readWorker.Join();
         if (discovery != null && discovery.IsAlive) discovery.Join();
     }
 }

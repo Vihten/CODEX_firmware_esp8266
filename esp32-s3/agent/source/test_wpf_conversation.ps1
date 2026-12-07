@@ -31,7 +31,7 @@ function Pump {
 function Until([scriptblock]$condition,[string]$failure) {
     $timer=[Diagnostics.Stopwatch]::StartNew()
     do { Pump; if (& $condition) {return}; Start-Sleep -Milliseconds 15 } while($timer.Elapsed.TotalSeconds -lt 12)
-    throw "$failure ($((Field 'threadError').Text))"
+    throw "$failure (active=$($window.IsActive), read=$($read.Count), offset=$((Field 'threadScroll').VerticalOffset), $((Field 'threadError').Text))"
 }
 function Check($value,[string]$failure){if(!$value){throw $failure}}
 function Field($name){ ,$type.GetField($name,'Instance,NonPublic').GetValue($app) }
@@ -71,7 +71,7 @@ $rows+=@{id=$other;conversation_id=$other;sender_name='Інший';text='При�
 $boardCopy='sent-'+[guid]::NewGuid().ToString()
 $legacyCopy='sent-'+[guid]::NewGuid().ToString()
 $rows+=@{id=$boardCopy;conversation_id=$other;outgoing=$true;text='Копія';received=[datetimeoffset]::Now.ToString('o');targets=@(
-    @{id=$other;name='ПК';state='delivered'},@{id='board';name='Табло';state='failed';can_retry=$true})}
+    @{id=$other;name='ПК';state='delivered';read=$true},@{id='board';name='Табло';state='failed';can_retry=$true})}
 $rows+=@{id=$legacyCopy;conversation_id=$other;outgoing=$true;text='Архів';received=[datetimeoffset]::Now.ToString('o');
     status=@('ПК — доставлено','Табло — не доставлено')}
 $groupTransfer='sent-'+[guid]::NewGuid().ToString()
@@ -114,24 +114,30 @@ try {
     Until { (Field 'threadCards').ContainsKey($sent) -and !(Field 'threadLoading') } 'Initial snapshot missing'
     Check ($read.Count -eq 0) 'Hidden pane acknowledged unread rows'
     $window.Show(); $null=$window.Activate()
-    Until { $read.Count -gt 0 -and !(Field 'threadLoading') -and !(Field 'threadMarking') } 'Active viewport did not acknowledge read'
+    $window.UpdateLayout()
+    $initialScroll=Field 'threadScroll'
+    $initialScroll.ScrollToVerticalOffset($initialScroll.ScrollableHeight/2)
+    $window.UpdateLayout()
+    Until { $app.RefreshConversation(); $read.Count -gt 0 -and !(Field 'threadMarking') } 'Active viewport did not acknowledge read'
     Check (!$read.ContainsKey($rows[0].id) -and !$read.ContainsKey($other) -and !$read.ContainsKey($group)) 'Read leaked outside selected viewport'
+    $initialScroll.ScrollToEnd(); $window.UpdateLayout(); Pump
+    Until {!(Field 'threadLoading') -and !(Field 'threadMarking')} 'Viewport did not settle'
     $cards=Field 'threadCards'
     $out=$cards[$sent]; $scroll=Field 'threadScroll'
     Check ($out.HorizontalAlignment -eq 'Right' -and $cards[$rows[45].id].HorizontalAlignment -eq 'Left') 'Wrong bubble alignment'
     Check ($out.ActualWidth -le $scroll.ViewportWidth) 'Bubble overflows narrow pane'
-    $actionable=$out.Child.Children | Where-Object {$_ -is [Windows.Controls.DockPanel]} | Select-Object -Last 1
-    Check (@($actionable.Children | Where-Object {$_ -is [Windows.Controls.Button]}).Count -ge 2) 'Outgoing keyed attachment lost its actions'
+    $actionable=ById $out 'OpenAttachment'
+    Check ($actionable -and (ById $out 'RevealAttachment')) 'Outgoing keyed attachment lost its actions'
     $legacy=$cards[$rows[44].id]
     Check (ById $legacy 'RecoverDraft') 'Legacy failed bubble lacks recovery action'
-    $oldFile=$legacy.Child.Children | Where-Object {$_ -is [Windows.Controls.DockPanel]} | Select-Object -Last 1
-    Check (@($oldFile.Children | Where-Object {$_ -is [Windows.Controls.Button]}).Count -eq 0) 'Unkeyed outgoing attachment offered a file action'
+    $oldFile=ById $legacy 'OpenAttachment'
+    Check (!$oldFile) 'Unkeyed outgoing attachment offered a file action'
     $active=$cards["incoming-$peer-$transferId"]
     Check ($active -and $active.Parent -eq (Field 'threadFeed')) 'Incoming transfer is outside the scrollable history'
     Check ($out.Sender.Visibility -eq 'Collapsed' -and $active.Sender.Visibility -eq 'Collapsed') 'Direct bubbles expose sender names'
     Check ((ById $out 'TargetStatus').Text -notmatch $peer) 'Direct receipt shows peer name'
     Check ($out.Stamp.Text -match '^\d{2}:\d{2}$') 'Time contains a date or extra metadata'
-    $days=@((Field 'threadFeed').Children | Where-Object {$_ -is [Windows.Controls.TextBlock]})
+    $days=@((Field 'threadDays').GetEnumerator() | Sort-Object Key | ForEach-Object Value)
     $today=[datetime]::Today
     Check ($days.Count -eq 2 -and $days[0].Text -ceq $today.AddDays(-2).ToString('dd.MM.yyyy') -and
         $days[1].Text -ceq 'Сьогодні') 'Expected a dated history separator and Сьогодні'
@@ -148,10 +154,12 @@ try {
     Check ([Windows.Automation.AutomationProperties]::GetName($bar) -match 'КБ/с') 'Missing humanized transfer speed'
     $body=ById $out 'MessageBody'
     $null=$body.Focus(); $body.Select(0,3)
+    $window.UpdateLayout(); Pump
+    Until {!(Field 'threadLoading') -and !(Field 'threadMarking')} 'Focused viewport still updating'
     $before=$calls['ConversationSnapshot']; $offset=$scroll.VerticalOffset
     1..4 | ForEach-Object {$app.RefreshConversation(); Pump}
     Check ($calls['ConversationSnapshot'] -eq $before -and $body.IsKeyboardFocused -and $body.SelectionLength -eq 3 -and
-        $scroll.VerticalOffset -eq $offset) 'Idle refresh changed snapshot, scroll, selection or focus'
+        $scroll.VerticalOffset -eq $offset) "Idle refresh changed snapshot ($before/$($calls['ConversationSnapshot'])), scroll ($offset/$($scroll.VerticalOffset)), selection ($($body.SelectionLength)) or focus ($($body.IsKeyboardFocused))"
     $null=[IO.Directory]::CreateDirectory((Join-Path $Fixture 'inbox'))
     $app.RefreshConversation()
     Until {$calls['ConversationSnapshot'] -gt $before -and !(Field 'threadLoading')} 'Changed mailbox did not refresh'
@@ -191,9 +199,44 @@ try {
     Until {$cards.ContainsKey($boardCopy) -and $cards.ContainsKey($legacyCopy)} 'Missing direct chat with a board copy'
     $mixed=$cards[$boardCopy]
     $labels=@($mixed.Receipts.Children | Where-Object {$_ -is [Windows.Controls.TextBlock]} | ForEach-Object Text)
-    Check ($mixed.Sender.Visibility -eq 'Collapsed' -and $labels -ccontains 'ПК · ✓✓ доставлено' -and
+    Check ($mixed.Sender.Visibility -eq 'Collapsed' -and $labels -ccontains 'ПК · ✓✓ прочитано' -and
         $labels -ccontains 'Табло · не доставлено') 'Direct chat lost multi-target receipt attribution'
     Check ((ById $cards[$legacyCopy] 'TargetStatus').Text -ceq ("ПК — ✓✓ доставлено"+[Environment]::NewLine+"Табло — не доставлено")) 'Legacy multi-target labels were stripped'
+    $readFolder=Join-Path $Fixture ('peer-read/'+$boardCopy.Substring(5))
+    $null=[IO.Directory]::CreateDirectory($readFolder)
+    $revisionMethod=$type.GetMethod('JournalRevision',[Reflection.BindingFlags]'Instance,NonPublic')
+    $revisionBefore=$revisionMethod.Invoke($app,@())
+    [IO.File]::WriteAllText((Join-Path $readFolder "$other.json"),'{}')
+    Check ($revisionMethod.Invoke($app,@()) -cne $revisionBefore) 'Nested read marker failed to invalidate conversation history'
+
+    Until {!(Field 'threadLoading') -and !(Field 'threadMarking')} 'History still updating'
+    function SetField($name,$value){$type.GetField($name,'Instance,NonPublic').SetValue($app,$value.PSObject.BaseObject)}
+    $typingLabel=[Windows.Controls.TextBlock]::new()
+    SetField 'composerWindow' $window
+    SetField 'composerLoaded' $true
+    SetField 'typingStatus' $typingLabel
+    SetField 'typingReading' $true  # Simulate an outstanding slow bridge call.
+    $seatType=$type.GetNestedType('ComposerSeat','NonPublic')
+    foreach ($id in $peer,$other) {
+        $seat=[Activator]::CreateInstance($seatType,$true)
+        $seat.Id=$id; $seat.Pin='A'*64; $seat.Eligible=$true
+        (Field 'composerSeats').Add($seat)
+    }
+    $refreshTyping=$type.GetMethod('RefreshTypingStatus',[Reflection.BindingFlags]'Instance,NonPublic')
+    SetField 'typingPeer' $other
+    SetField 'typingPin' ('A'*64)
+    SetField 'typingExpires' ([DateTimeOffset]::UtcNow.AddSeconds(3).ToUnixTimeMilliseconds())
+    SetField 'typingActive' $true
+    $refreshTyping.Invoke($app,@())
+    Check ($typingLabel.Visibility -eq 'Visible' -and $typingLabel.Text) 'Fresh typing pulse hidden'
+    SetField 'typingExpires' ([DateTimeOffset]::UtcNow.AddSeconds(-1).ToUnixTimeMilliseconds())
+    $refreshTyping.Invoke($app,@())
+    Check ($typingLabel.Visibility -eq 'Collapsed') 'Typing remained visible past expiry during outstanding poll'
+    SetField 'typingExpires' ([DateTimeOffset]::UtcNow.AddSeconds(3).ToUnixTimeMilliseconds())
+    SetField 'typingActive' $true
+    $type.GetProperty('ConversationId').GetSetMethod($true).Invoke($app,@($peer))
+    $refreshTyping.Invoke($app,@())
+    Check ($typingLabel.Visibility -eq 'Collapsed') 'Previous peer typing survived conversation switch'
     Write-Output 'Conversation pane WPF checks passed.'
 } finally {
     if($window){$window.Close()}

@@ -25,7 +25,7 @@ namespace OfficeChat {
             public TextBlock Title, Caption, Unread, Initial;
             public Border Color, Presence;
             public AvatarView Avatar;
-            public string Hue="";
+            public string Hue="", AvatarStyle="", AvatarPalette="";
             public string Name, Id = "", Pin = "", Status = "";
             public bool Eligible;
         }
@@ -1086,7 +1086,8 @@ namespace OfficeChat {
             if (group) {headerAvatar.Background=AeroTheme.Ice; headerAvatar.BorderThickness=new Thickness(0); headerAvatar.Child=headerGroupIcon;}
             else {
                 if (headerFigure==null) headerFigure=MakeAvatar(34,false);
-                PaintAvatar(headerFigure,current!=null ? current.Name : "",current!=null ? current.Hue : null,"","");
+                PaintAvatar(headerFigure,current!=null ? current.Name : "",current!=null ? current.Hue : null,
+                    current!=null ? current.AvatarStyle : "",current!=null ? current.AvatarPalette : "");
                 headerFigure.Root.Width=headerFigure.Root.Height=34;
                 if (headerAvatar.Child!=headerFigure.Root) {headerAvatar.Child=null; headerAvatar.Child=headerFigure.Root;}
                 headerAvatar.Background=Brushes.Transparent;
@@ -1493,9 +1494,14 @@ namespace OfficeChat {
                 seat.Presence.BorderBrush=online ? Accent : Muted;
                 seat.Presence.Background=online ? Accent : Brushes.Transparent;
                 string color=Detail(row,"color");
-                if (Regex.IsMatch(color,@"^#[a-fA-F0-9]{6}$")) {
-                    if (!Equals(seat.Color.Tag,color)) {seat.Hue=color; PaintAvatar(seat.Avatar,seat.Name,color,"",""); seat.Color.Tag=color;}
-                } else if (seat.Color.Tag!=null || seat.Avatar.Figure.Child==null) {seat.Hue=""; PaintAvatar(seat.Avatar,seat.Name,null,"",""); seat.Color.Tag=null;}
+                string style=Detail(row,"avatar_style"), palette=Detail(row,"avatar_palette");
+                if (seat.Hue!=color || seat.AvatarStyle!=style || seat.AvatarPalette!=palette ||
+                    seat.Avatar.Figure.Child==null) {
+                    seat.Hue=color;
+                    seat.AvatarStyle=style;
+                    seat.AvatarPalette=palette;
+                    PaintAvatar(seat.Avatar,seat.Name,color,style,palette);
+                }
                 SetTyping(FigureOf(seat.Avatar),online && PeerAiWorking(row));
                 int unread;
                 if (!Int32.TryParse(Detail(row,"unread"),out unread)) unread=ConversationUnreadCount(id);

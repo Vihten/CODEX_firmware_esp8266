@@ -104,18 +104,19 @@ namespace OfficeChat {
             public AiHalo Halo;
         }
 
-        static string ProfilePath() {
-            return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"CodexLanAgent","chat","profile.json");
+        string ProfilePath() {
+            return System.IO.Path.Combine(Root,"profile.json");
         }
 
         void LoadProfile() {
             try {
                 var path=ProfilePath();
-                if (!File.Exists(path)) return;
+                var file=new FileInfo(path);
+                if (!file.Exists || file.Length>1024) return;
                 var data=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(File.ReadAllText(path));
                 object v;
                 if (data.TryGetValue("style",out v) && v is string && Array.IndexOf(AvatarEmoji,(string)v)>=0) selfEmoji=(string)v;
-                if (data.TryGetValue("palette",out v) && v is string) selfPalette=(string)v;
+                if (data.TryGetValue("palette",out v) && v is string && System.Text.RegularExpressions.Regex.IsMatch((string)v,@"\A(?:[0-9]|1[0-5])?\z")) selfPalette=(string)v;
             } catch (Exception) {}
         }
 
@@ -124,7 +125,12 @@ namespace OfficeChat {
                 var path=ProfilePath();
                 Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
                 var data=new Dictionary<string,object> {{"style",selfEmoji},{"palette",selfPalette}};
-                File.WriteAllText(path,new JavaScriptSerializer().Serialize(data));
+                var temp=path+"."+Guid.NewGuid().ToString("N");
+                try {
+                    File.WriteAllText(temp,new JavaScriptSerializer().Serialize(data));
+                    if (File.Exists(path)) File.Replace(temp,path,null);
+                    else File.Move(temp,path);
+                } finally { File.Delete(temp); }
             } catch (Exception) {}
         }
 

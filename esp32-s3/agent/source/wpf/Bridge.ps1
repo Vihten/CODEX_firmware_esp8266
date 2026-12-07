@@ -47,7 +47,14 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
                 $peer.online -is [bool] -and $peer.fingerprint -cne $roster.self_fingerprint -and (Test-WpfBoundPeer $peer)
             $status = if (!$bound) { 'Не перевірено' } elseif ($peer.online) { 'У мережі' } else { 'Не на роботі' }
         }
-        [pscustomobject]@{name=$peer.name;id=$peer.id;fingerprint=[string]$peer.fingerprint;enabled=[bool]$bound;status=$status}
+        $seat = [ordered]@{name=$peer.name;id=$peer.id;fingerprint=[string]$peer.fingerprint;enabled=[bool]$bound;status=$status}
+        if ($bound -and $peer.avatar_style -is [string] -and $peer.avatar_style.Length -le 10 -and
+            $peer.avatar_style -cmatch '\A(?:headset|glasses|sunglasses|cap|beanie|crown|hair|bun|bow|flower|mustache|tie|scarf)?\z' -and
+            $peer.avatar_palette -is [string] -and $peer.avatar_palette -cmatch '\A(?:[0-9]|1[0-5])?\z') {
+            $seat.avatar_style = $peer.avatar_style
+            $seat.avatar_palette = $peer.avatar_palette
+        }
+        [pscustomobject]$seat
     })
     $boardRows = @($rows | Where-Object id -ceq 'board')
     $boardReady = [bool]($roster.self_id -cmatch '\A[0-9A-F]{8}\z' -and $boardRows.Count -eq 1 -and
@@ -77,6 +84,7 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
             $status = if ($row) { $row.status } else { 'Не перевірено' }
         } elseif (@($roster.candidates | Where-Object { $names -contains $_.name }).Count) { $status = 'Не перевірено' }
         [pscustomobject]@{name=$desk.Name;id=[string]$row.id;fingerprint=[string]$row.fingerprint
+            avatar_style=$row.avatar_style;avatar_palette=$row.avatar_palette
             enabled=[bool]$row.enabled;status=$status;color=$row.color;unread=[int]$row.unread}
     })
     $mapSeats += $result | Where-Object id -ceq 'board'
@@ -159,6 +167,20 @@ function ConvertTo-WpfDraft($value) {
     $draft
 }
 
+function Test-WpfPeerRead($messageId,$target) {
+    if (!$messageId -or $messageId -cnotmatch $chatUuid -or $target.state -cne 'delivered' -or
+        $target.id -cnotmatch '\A[0-9A-F]{8}\z' -or !(Test-PeerFingerprint $target.pin)) { return $false }
+    $path = Join-Path $MailboxRoot "peer-read/$messageId/$($target.id).json"
+    if (![IO.File]::Exists($path)) { return $false }
+    try {
+        $receipt = Read-ChatObject $path 2048
+        $when = [DateTimeOffset]::MinValue
+        return $receipt.messageId -is [string] -and $receipt.readerId -is [string] -and $receipt.readerPin -is [string] -and
+            $receipt.messageId -ceq $messageId -and $receipt.readerId -ceq $target.id -and
+            $receipt.readerPin -ceq $target.pin -and [DateTimeOffset]::TryParse([string]$receipt.readAtUtc,[ref]$when)
+    } catch { return $false }
+}
+
 function Get-WpfTargetRows($record) {
     $retrySource = $false
     if ($record.digest -and $record.id -cmatch $chatUuid -and @($record.targets | Where-Object { Test-ChatRetryState $_ }).Count) {
@@ -166,7 +188,7 @@ function Get-WpfTargetRows($record) {
             [IO.File]::Exists((Join-Path $MailboxRoot "failed/$($record.id).json"))
     }
     foreach ($t in $record.targets) {
-        @{id=$t.id;name=$(if ($t.name) {$t.name} else {$t.id});state=$t.state;file_bytes=[long]$t.file_bytes
+        @{id=$t.id;name=$(if ($t.name) {$t.name} else {$t.id});state=$t.state;read=(Test-WpfPeerRead $record.id $t);file_bytes=[long]$t.file_bytes
           file_total=$t.file_total;bytes_per_second=[double]$t.bytes_per_second;can_cancel=[bool]($record.items -and $t.state -ceq 'pending')
           text_error=$t.text_error;file_error=$t.file_error;file_phase=$t.file_phase;can_retry=[bool]($retrySource -and (Test-ChatRetryState $t))}
     }
@@ -660,7 +682,7 @@ function Get-WpfDiagnostic($id,$token,[bool]$probe) {
 
 # Typing pulses are transient direct-peer hints. Only the peer ID and pinned
 # fingerprint cross this boundary, and the LAN agent supplies the receive expiry.
-function Test-WpfTypingPeer([string]$id,[string]$fingerprint) {
+function Test-WpfSignalPeer([string]$id,[string]$fingerprint) {
     if ($id -cnotmatch '\A[0-9A-F]{8}\z' -or !(Test-PeerFingerprint $fingerprint)) { return $false }
     Assert-AgentPlainPath (Join-Path $MailboxRoot 'roster.json')
     $roster = Get-TrustRoster
@@ -673,12 +695,16 @@ function Test-WpfTypingPeer([string]$id,[string]$fingerprint) {
 }
 
 function Read-WpfTypingPulse([string]$id,[string]$fingerprint) {
-    if (!(Test-WpfTypingPeer $id $fingerprint)) { return $false }
+    if (!(Test-WpfSignalPeer $id $fingerprint)) { return 0L }
     try {
         $pulse = Read-ChatObject (Join-Path $MailboxRoot "typing/$id.json") 2048
         $remaining = [long]$pulse.expires_ms - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-        return $pulse.id -ceq $id -and $pulse.fingerprint -ceq $fingerprint -and $remaining -gt 0 -and $remaining -le 6000
-    } catch { return $false }
+        if ($pulse.id -is [string] -and $pulse.fingerprint -is [string] -and $pulse.expires_ms -is [long] -and
+            $pulse.id -ceq $id -and $pulse.fingerprint -ceq $fingerprint -and $remaining -gt 0 -and $remaining -le 6000) {
+            return $pulse.expires_ms
+        }
+    } catch {}
+    return 0L
 }
 
 function Invoke-WpfChatAction {
@@ -699,13 +725,13 @@ function Invoke-WpfChatAction {
         }
         $data = @{}
         $stage = Join-Path $MailboxRoot 'wpf-pending'
-        if ($Action -in 'composer-save','composer-clear','composer-send','composer-load','composer-recover','composer-recover-id','ConversationEnsure','Reply') {
+        if ($Action -in 'composer-save','composer-clear','composer-send','composer-load','composer-recover','composer-recover-id','ConversationEnsure','Reply','MarkRead') {
             Assert-AgentPlainPath $stage
             [void][IO.Directory]::CreateDirectory($stage)
             $lockPath = Join-Path $stage 'writer.lock'
             Assert-AgentPlainPath $lockPath
             $lock = [IO.File]::Open($lockPath,'OpenOrCreate','ReadWrite','None')
-            Sync-WpfPublications $stage
+            if ($Action -ne 'MarkRead') { Sync-WpfPublications $stage }
         }
         switch ($Action) {
             'composer-roster' { $data = Get-WpfSeatRoster -WithUnread }
@@ -754,14 +780,17 @@ function Invoke-WpfChatAction {
             'ConversationEnsure' { $data = Save-WpfConversation $first }
             'ConversationSnapshot' { $data = Get-WpfConversationSnapshot }
             'TypingStart' {
-                if (Test-WpfTypingPeer $first $second) {
+                if (Test-WpfSignalPeer $first $second) {
                     Write-ChatObject (Join-Path $MailboxRoot 'typing-outgoing.json') @{
                         id=$first;fingerprint=$second;token=[guid]::NewGuid().ToString()
                         issued_ms=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
                     }
                 }
             }
-            'TypingSnapshot' { $data = @{active=(Read-WpfTypingPulse $first $second)} }
+            'TypingSnapshot' {
+                $expiry = Read-WpfTypingPulse $first $second
+                $data = @{active=($expiry -gt 0);expires_ms=$expiry}
+            }
             'Journal' { $data = Get-WpfJournal }
             'UnreadCount' { $data = @{count=(Get-UnreadJournalIds).Count} }
             'InboxNext' { $data = Get-WpfNextInbox }
@@ -781,11 +810,23 @@ function Invoke-WpfChatAction {
                 }
             }
             'MarkRead' {
-                $null = Get-WpfIncoming $first
+                $message = Get-WpfIncoming $first
                 $mark = Join-Path $MailboxRoot "read/$first.json"
                 $ticket = Join-Path $MailboxRoot "unread/$first.json"
                 Assert-AgentPlainPath $mark
                 Assert-AgentPlainPath $ticket
+                if (![IO.File]::Exists($mark) -and (Test-WpfSignalPeer $message.sender_id $message.sender_fingerprint)) {
+                    $queue = Join-Path $MailboxRoot "read-outgoing/$first.json"
+                    Assert-AgentPlainPath $queue
+                    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($queue))
+                    if (![IO.File]::Exists($queue)) {
+                        $pending = @(Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($queue)) -Filter '*.json' -File |
+                            Where-Object { $_.BaseName -cmatch $chatUuid } | Select-Object -First 256)
+                        if ($pending.Count -lt 256) {
+                            Write-ChatObject $queue @{messageId=$first;senderId=$message.sender_id;senderPin=$message.sender_fingerprint}
+                        }
+                    }
+                }
                 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($mark))
                 [IO.File]::WriteAllText($mark,'')
                 if ([IO.File]::Exists($ticket)) { [IO.File]::Delete($ticket) }

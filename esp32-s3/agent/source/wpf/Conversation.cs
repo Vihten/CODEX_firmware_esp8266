@@ -208,6 +208,7 @@ namespace OfficeChat {
             string peer=ConversationId ?? "";
             if(peer!=threadPeer) {
                 threadPeer=peer; threadError.Text="";
+                if(typingStatus!=null) RefreshTypingStatus();
                 PaintThread(true);
             }
             if(threadLoading) return;
@@ -465,6 +466,7 @@ namespace OfficeChat {
             card.Sender.Visibility=group ? Visibility.Visible : Visibility.Collapsed;
             card.BorderBrush=entry.Unread ? Accent : JournalEdge;
             card.Stamp.Text=entry.Time==default(DateTimeOffset) ? "" : entry.Time.LocalDateTime.ToString("HH:mm",CultureInfo.InvariantCulture);
+            card.Stamp.ToolTip=null; AutomationProperties.SetHelpText(card.Stamp,"");
             card.Receipts.Children.Clear();
             var meta=ThreadMeta(message.Outgoing);
             if(message.Progress!=null) {
@@ -566,14 +568,18 @@ namespace OfficeChat {
             var stack=card.Receipts;
             string peer=Detail(target,"id"), name=ComposerTargetName(target);
             string state=Detail(target,"state");
-            string label=ComposerReceiptText(target);
+            bool read=state=="delivered" && ComposerFlag(target,"read");
+            string label=read ? "✓✓ прочитано" : ComposerReceiptText(target);
             var status=JournalId(JournalLabel((showRecipient ? name+" · " : "")+label,ThreadMeta(outgoing)),"TargetStatus");
             status.FontSize=12; status.Margin=new Thickness(0,4,0,0);
             // A one-to-one message carries its state as quiet ticks beside the time, like any messenger;
             // words appear only for states that need attention (failed, cancelled, sending phases).
             string phaseNow=Detail(target,"file_phase");
             bool quiet=!showRecipient && (state=="delivered" || (state=="pending" && (phaseNow.Length==0 || phaseNow=="waiting")));
-            if(quiet) { card.Stamp.Text=card.Stamp.Text+(state=="delivered" ? "  ✓✓" : "  ✓"); AutomationProperties.SetHelpText(card.Stamp,label); }
+            if(quiet) {
+                card.Stamp.Text+="  "+(read ? label : state=="delivered" ? "✓✓" : "✓");
+                card.Stamp.ToolTip=label; AutomationProperties.SetHelpText(card.Stamp,label);
+            }
             else stack.Children.Add(status);
             bool active=state=="pending" && Detail(target,"file_phase")!="cancelled" && Detail(target,"file_phase")!="canceled";
             bool hasTransfer=Detail(target,"file_total").Length>0 || Detail(target,"file_phase").Length>0;
@@ -618,14 +624,16 @@ namespace OfficeChat {
         async void MarkVisibleThreadRead() {
             var pane=threadPane;
             var window=Window.GetWindow(pane);
-            if(threadMarking || composerExit || threadPeer!=ConversationId || !pane.IsVisible || window==null || !window.IsActive ||
+            if(threadMarking || composerExit || showingMap || threadPeer!=ConversationId || !pane.IsVisible || window==null || !window.IsActive ||
                 window.WindowState==WindowState.Minimized || threadScroll.ViewportHeight<=0) return;
             var ids=new List<string>();
             foreach(var card in threadCards.Values) {
                 var m=(ThreadMessage)card.Tag;
-                if(!m.Entry.Unread || m.Outgoing || !card.IsVisible) continue;
-                double y=card.TranslatePoint(new Point(),threadScroll).Y;
-                if(y<threadScroll.ViewportHeight && y+card.ActualHeight>0) ids.Add(m.Entry.Id);
+                if(m.Thread!=threadPeer || !m.Entry.Unread || m.Outgoing || !card.IsVisible || card.Opacity<=0 ||
+                    card.ActualHeight<=0 || card.ActualWidth<=0) continue;
+                var bounds=card.TransformToAncestor(threadScroll).TransformBounds(new Rect(card.RenderSize));
+                bounds.Intersect(new Rect(0,0,threadScroll.ViewportWidth,threadScroll.ViewportHeight));
+                if(!bounds.IsEmpty && bounds.Width>0 && bounds.Height>0) ids.Add(m.Entry.Id);
             }
             if(ids.Count==0) return;
             threadMarking=true;

@@ -426,7 +426,10 @@ namespace OfficeChat {
 
         string JournalRevision() {
             // Worker publishes via atomic replacement. A roster heartbeat alone does not invalidate history.
-            return String.Join("/",new[] {"inbox","seen","read","unread","failed","outbox","deliveries","recovered","trusted"}
+            string receipts=Path.Combine(Root,"peer-read");
+            var readerFolders=Directory.Exists(receipts) ? Directory.GetDirectories(receipts) : new string[0];
+            return String.Join("/",readerFolders.OrderBy(path=>path,StringComparer.Ordinal)
+                .Select(path=>Path.GetFileName(path)+":"+Directory.GetLastWriteTimeUtc(path).Ticks))+"/"+String.Join("/",new[] {"inbox","seen","read","unread","failed","outbox","deliveries","recovered","trusted"}
                 .Select(dir=>Directory.GetLastWriteTimeUtc(Path.Combine(Root,dir)).Ticks.ToString(CultureInfo.InvariantCulture)));
         }
 

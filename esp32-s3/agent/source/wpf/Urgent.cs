@@ -32,25 +32,107 @@ namespace OfficeChat {
             Func<string,string,Func<bool>,Action<bool>,Button> make=delegate(string label,string emoji,Func<bool> get,Action<bool> set) {
                 Button b=null;
                 b=ComposerGlyph(label,MaterialIcons.Close,delegate {
-                    set(!get());
+                    set(!get()); UpdateFlagVisuals();
                     b.Background=get() ? (Brush)new LinearGradientBrush(Color.FromArgb(255,190,228,255),Color.FromArgb(255,92,168,232),90) : Brushes.Transparent;
                     b.ToolTip=label+(get() ? " · увімкнено" : "");
                 });
-                var art=CachedEmojiArt(emoji);
+                var art=emoji==null ? null : CachedEmojiArt(emoji);
+                if (emoji==null) { b.Content=IncognitoIcon(Tone("#FF2E5E86",SystemColors.ControlTextBrush),20); b.FocusVisualStyle=null; ComposerId(b,"AnonymousToggle"); return b; }
+                b.FocusVisualStyle=null;
                 b.Content=art!=null ? (object)new Image {Source=art,Width=20,Height=20} : (object)new TextBlock {Text=emoji};
                 if (b.Content is Image) RenderOptions.SetBitmapScalingMode((Image)b.Content,BitmapScalingMode.HighQuality);
                 ComposerId(b,label=="Анонімно" ? "AnonymousToggle" : "UrgentToggle");
                 return b;
             };
             glyphs.Children.Insert(at,make("Терміново","‼️",delegate { return composeUrgent; },delegate(bool v) { composeUrgent=v; }));
-            glyphs.Children.Insert(at,make("Анонімно","\U0001F3AD",delegate { return composeAnonymous; },delegate(bool v) { composeAnonymous=v; }));
+            glyphs.Children.Insert(at,make("Анонімно",null,delegate { return composeAnonymous; },delegate(bool v) { composeAnonymous=v; }));
         }
 
         void ResetMessageFlags(Panel glyphs) {
-            composeAnonymous=composeUrgent=false;
+            composeAnonymous=composeUrgent=false; UpdateFlagVisuals();
             foreach (var b in glyphs.Children.OfType<Button>()) {
                 var id=System.Windows.Automation.AutomationProperties.GetAutomationId(b);
                 if (id=="AnonymousToggle" || id=="UrgentToggle") b.Background=Brushes.Transparent;
+            }
+        }
+
+        // The usual incognito mark: a brimmed hat over a pair of round glasses.
+        static FrameworkElement IncognitoIcon(Brush ink,double size) {
+            var g=new GeometryGroup {FillRule=FillRule.Nonzero};
+            g.Children.Add(Geometry.Parse("M5,9 L7.5,3.2 C7.8,2.5 8.5,2.3 9.2,2.7 L12,4.2 L14.8,2.7 C15.5,2.3 16.2,2.5 16.5,3.2 L19,9 Z"));
+            g.Children.Add(Geometry.Parse("M1.5,10.2 L22.5,10.2 L22.5,11.8 L1.5,11.8 Z"));
+            var glasses=Geometry.Parse("M3.2,17 A3.6,3.6 0 1 1 10.4,17 A3.6,3.6 0 1 1 3.2,17 Z M13.6,17 A3.6,3.6 0 1 1 20.8,17 A3.6,3.6 0 1 1 13.6,17 Z");
+            var canvas=new Grid {Width=24,Height=24};
+            canvas.Children.Add(new System.Windows.Shapes.Path {Data=g,Fill=ink});
+            canvas.Children.Add(new System.Windows.Shapes.Path {Data=glasses,Stroke=ink,StrokeThickness=1.9});
+            canvas.Children.Add(new System.Windows.Shapes.Path {Data=Geometry.Parse("M10.4,16.4 C11.4,15.6 12.6,15.6 13.6,16.4"),Stroke=ink,StrokeThickness=1.6});
+            return new Viewbox {Child=canvas,Width=size,Height=size,VerticalAlignment=VerticalAlignment.Center};
+        }
+
+        // While a mode is on the composer says so plainly. Each mode has its own capsule inside the field that pops in and
+        // out on its own, so switching one never rebuilds the other. Urgent also lights the field red and makes it glow.
+        Border anonChip, urgentChip; StackPanel flagChips; Brush fieldNormalBackground; Effect fieldNormalEffect; DropShadowEffect urgentGlow;
+        Border flagChip;
+
+        Border ModeChip(FrameworkElement icon,string label,Color top,Color bottom) {
+            var row=new StackPanel {Orientation=Orientation.Horizontal};
+            row.Children.Add(icon);
+            row.Children.Add(new TextBlock {Text=label,FontSize=12.5,FontWeight=FontWeights.Bold,Foreground=Brushes.White,Margin=new Thickness(5,0,0,1),VerticalAlignment=VerticalAlignment.Center});
+            var chip=new Border {Child=row,Padding=new Thickness(9,4,11,4),Margin=new Thickness(0,0,6,0),CornerRadius=new CornerRadius(13),BorderThickness=new Thickness(1),
+                BorderBrush=new SolidColorBrush(Color.FromArgb(220,255,255,255)),VerticalAlignment=VerticalAlignment.Center,Visibility=Visibility.Collapsed,
+                Background=new LinearGradientBrush(top,bottom,90),RenderTransformOrigin=new Point(0.5,0.5),RenderTransform=new ScaleTransform(1,1),
+                Effect=new DropShadowEffect {BlurRadius=8,ShadowDepth=1.5,Opacity=0.3,Direction=270,Color=bottom}};
+            return chip;
+        }
+
+        static void ToggleChip(Border chip,bool on) {
+            bool shown=chip.Visibility==Visibility.Visible && chip.Tag==null;
+            if (on==shown) return;
+            var s=(ScaleTransform)chip.RenderTransform;
+            if (on) {
+                chip.Tag=null; chip.Visibility=Visibility.Visible;
+                var grow=new DoubleAnimation(0.3,1,TimeSpan.FromMilliseconds(Motion.Enabled ? 420 : 0)) {EasingFunction=new ElasticEase {Oscillations=1,Springiness=5,EasingMode=EasingMode.EaseOut}};
+                s.BeginAnimation(ScaleTransform.ScaleXProperty,grow); s.BeginAnimation(ScaleTransform.ScaleYProperty,grow);
+                chip.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(0,1,TimeSpan.FromMilliseconds(Motion.Enabled ? 180 : 0)));
+            } else {
+                chip.Tag="leaving";
+                var shrink=new DoubleAnimation(0.3,TimeSpan.FromMilliseconds(Motion.Enabled ? 180 : 0)) {EasingFunction=new BackEase {Amplitude=0.4,EasingMode=EasingMode.EaseIn}};
+                shrink.Completed+=delegate { if ((string)chip.Tag=="leaving") { chip.Visibility=Visibility.Collapsed; chip.Tag=null; } };
+                s.BeginAnimation(ScaleTransform.ScaleXProperty,shrink); s.BeginAnimation(ScaleTransform.ScaleYProperty,shrink);
+                chip.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(0,TimeSpan.FromMilliseconds(Motion.Enabled ? 180 : 0)));
+            }
+        }
+
+        void UpdateFlagVisuals() {
+            if (composerFieldFrame==null || composerHint==null) return;
+            if (fieldNormalBackground==null) { fieldNormalBackground=composerFieldFrame.Background; fieldNormalEffect=composerFieldFrame.Effect; }
+            if (flagChips==null) {
+                flagChips=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,4,0)};
+                anonChip=ModeChip(IncognitoIcon(Brushes.White,16),"Анонімно",Color.FromRgb(0xA8,0x84,0xF0),Color.FromRgb(0x6A,0x3F,0xC8));
+                var siren=CachedEmojiArt("\U0001F6A8");
+                FrameworkElement sirenIcon=siren!=null ? (FrameworkElement)new Image {Source=siren,Width=16,Height=16} : new TextBlock {Text="!",Foreground=Brushes.White};
+                urgentChip=ModeChip(sirenIcon,"ТЕРМІНОВО",Color.FromRgb(0xFF,0x6B,0x6B),Color.FromRgb(0xC8,0x14,0x28));
+                flagChips.Children.Add(anonChip); flagChips.Children.Add(urgentChip);
+                var dock=composerFieldFrame.Child as DockPanel;
+                if (dock!=null) { DockPanel.SetDock(flagChips,Dock.Left); dock.Children.Insert(0,flagChips); }
+                urgentGlow=new DropShadowEffect {Color=Color.FromRgb(0xE8,0x1E,0x32),BlurRadius=22,ShadowDepth=0,Opacity=0};
+            }
+            ToggleChip(anonChip,composeAnonymous);
+            ToggleChip(urgentChip,composeUrgent);
+            string hint="Повідомлення…";
+            if (composeAnonymous) hint="Ваше ім'я не покажеться…";
+            if (composeUrgent) hint="З'явиться на весь екран…";
+            composerHint.Text=hint;
+            var t=TimeSpan.FromMilliseconds(Motion.Enabled ? 260 : 0);
+            if (composeUrgent) {
+                composerFieldFrame.Background=new LinearGradientBrush(Color.FromArgb(150,0xFF,0xE4,0xE4),Color.FromArgb(170,0xFF,0xBE,0xBE),90);
+                composerFieldFrame.Effect=urgentGlow;
+                urgentGlow.BeginAnimation(DropShadowEffect.OpacityProperty,Motion.Enabled ? new DoubleAnimation(0.35,0.95,TimeSpan.FromMilliseconds(850)) {AutoReverse=true,RepeatBehavior=RepeatBehavior.Forever,EasingFunction=new SineEase()} : null);
+                if (!Motion.Enabled) urgentGlow.Opacity=0.8;
+            } else {
+                urgentGlow.BeginAnimation(DropShadowEffect.OpacityProperty,null);
+                composerFieldFrame.Effect=fieldNormalEffect;
+                composerFieldFrame.Background=composeAnonymous ? new LinearGradientBrush(Color.FromArgb(120,0xEE,0xE6,0xFF),Color.FromArgb(150,0xD6,0xC8,0xF6),90) : fieldNormalBackground;
             }
         }
 

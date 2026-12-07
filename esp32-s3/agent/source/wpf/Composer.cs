@@ -459,6 +459,8 @@ namespace OfficeChat {
             composerWindow.PreviewKeyDown+=delegate(object s,KeyEventArgs e) {
                 if (e.Key==Key.T && (Keyboard.Modifiers&(ModifierKeys.Control|ModifierKeys.Shift))==(ModifierKeys.Control|ModifierKeys.Shift)) {e.Handled=true; ShowSampleToast(); return;}
                 if (e.Key==Key.U && (Keyboard.Modifiers&(ModifierKeys.Control|ModifierKeys.Shift))==(ModifierKeys.Control|ModifierKeys.Shift)) {e.Handled=true; ShowSampleUrgent(); return;}
+                if (e.Key==Key.P && (Keyboard.Modifiers&(ModifierKeys.Control|ModifierKeys.Shift))==(ModifierKeys.Control|ModifierKeys.Shift)) {e.Handled=true; PlayUploadSent("Звіт.pdf"); return;}
+                if (e.Key==Key.D && (Keyboard.Modifiers&(ModifierKeys.Control|ModifierKeys.Shift))==(ModifierKeys.Control|ModifierKeys.Shift)) {e.Handled=true; LiquidDemo(); return;}
                 if (e.Key==Key.E && (Keyboard.Modifiers&(ModifierKeys.Control|ModifierKeys.Shift))==(ModifierKeys.Control|ModifierKeys.Shift)) {e.Handled=true; sampleEffect=(sampleEffect+1)%EffectWords.Length; PlayTextEffect(threadLayers,EffectWords[sampleEffect][1]); return;}
                 HandleSelectAllKey(e);
             };
@@ -476,6 +478,7 @@ namespace OfficeChat {
             shell.Children.Add(root);
             AeroTheme.ApplyScrollbars(composerWindow);
             composerWindow.Content=new AeroCaption(composerWindow,shell);
+            InitLiquid();
             root.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1,GridUnitType.Star),MinWidth=164,MaxWidth=224});
             root.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(3,GridUnitType.Star)});
             var rail=new DockPanel {Background=Brushes.Transparent};
@@ -644,6 +647,7 @@ namespace OfficeChat {
                     composerNeckTargetH=above>2 ? Math.Min(110,above-2) : 0;
                     if (fresh) { composerNeckC=composerNeckTargetC; composerNeckH=0; }
                     SetDropNear(above<140);
+                    LiquidAim(e.GetPosition(liquidLayer),name,above<140);
                 }
                 e.Handled=true;
             };
@@ -662,6 +666,7 @@ namespace OfficeChat {
                 if (e.Effects==DragDropEffects.Copy) {
                     var paths=e.Data.GetData(DataFormats.FileDrop) as string[];
                     AbsorbDrop();
+                    if (paths!=null && paths.Length>0) LiquidDropped(paths.Length==1 ? Path.GetFileName(paths[0].TrimEnd('\\','/')) : paths.Length+" файли");
                     if (paths!=null) ChooseComposerSources(paths);
                 } else RestoreAttachmentCapsule();
             };
@@ -734,6 +739,7 @@ namespace OfficeChat {
             CompositionTarget.Rendering+=follow;
             composerAttachDock.SetBinding(FrameworkElement.HeightProperty,new Binding("ActualHeight") {Source=composerFieldFrame});
             composerFieldSlot.Children.Add(composerAttachDock);
+            dockGrid.Visibility=Visibility.Hidden; // the liquid layer draws the drop zone now
             Popup emojiPicker=null;
             var emojiButton=ComposerGlyph("Емодзі",MaterialIcons.Emoji,delegate {emojiPicker.IsOpen=!emojiPicker.IsOpen;});
             ComposerId(emojiButton,"EmojiPicker");
@@ -1239,6 +1245,7 @@ namespace OfficeChat {
                 composerAttachDock.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(1,swap));
                 composerFieldFrame.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(0,swap));
             } else {
+                LiquidHide();
                 var fade=new DoubleAnimation(0,swap);
                 fade.Completed+=delegate {
                     if (composerAttachShown) return;
@@ -1361,6 +1368,7 @@ namespace OfficeChat {
         async void SendComposer() {
             if (composerBusy || !composerSend.IsEnabled || composerExit) return;
             string json=ComposerSnapshot(FlagPrefix());
+            string sentFiles=composerSources.Count==0 ? null : composerSources.Count==1 ? composerSources[0].Name : composerSources.Count+" файли";
             composerBusy=true;
             composerCommitPending=true;
             composerEpoch++;
@@ -1379,6 +1387,7 @@ namespace OfficeChat {
                 Guid parsed;
                 if (!Guid.TryParseExact(id,"D",out parsed))
                     throw new InvalidOperationException("Перевірте результат надсилання.");
+                if (sentFiles!=null) PlayUploadSent(sentFiles);
                 ResetComposerDraft();
                 if (composerGlyphs!=null) ResetMessageFlags(composerGlyphs);
                 SetComposerDelivery(id);

@@ -287,19 +287,41 @@ namespace OfficeChat {
             var arms=figure==null ? null : figure.Tag as FigureArms;
             if (arms==null || arms.On==on) return;
             arms.On=on;
-            arms.Resting.Visibility=on ? Visibility.Collapsed : Visibility.Visible;
-            arms.Typing.Visibility=on ? Visibility.Visible : Visibility.Collapsed;
+            int ms=Motion.Enabled ? 260 : 0;
+            UIElement show=on ? arms.Typing : arms.Resting, hide=on ? arms.Resting : arms.Typing;
+            show.Visibility=Visibility.Visible;
+            show.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(0,1,TimeSpan.FromMilliseconds(ms)) {EasingFunction=new SineEase {EasingMode=EasingMode.EaseInOut}});
+            var gone=new DoubleAnimation(0,TimeSpan.FromMilliseconds(ms)) {EasingFunction=new SineEase {EasingMode=EasingMode.EaseInOut}};
+            bool want=on;
+            gone.Completed+=delegate { if (arms.On==want) hide.Visibility=Visibility.Collapsed; };
+            hide.BeginAnimation(UIElement.OpacityProperty,gone);
             if (on && Motion.Enabled) {
-                var left=new DoubleAnimation(0,-0.7,TimeSpan.FromMilliseconds(220)) {AutoReverse=true,RepeatBehavior=RepeatBehavior.Forever,
-                    EasingFunction=new SineEase {EasingMode=EasingMode.EaseInOut}};
-                var right=new DoubleAnimation(-0.7,0,TimeSpan.FromMilliseconds(260)) {AutoReverse=true,RepeatBehavior=RepeatBehavior.Forever,
-                    EasingFunction=new SineEase {EasingMode=EasingMode.EaseInOut}};
-                arms.Left.BeginAnimation(TranslateTransform.YProperty,left);
-                arms.Right.BeginAnimation(TranslateTransform.YProperty,right);
+                arms.Left.BeginAnimation(TranslateTransform.YProperty,TapLoop(0));
+                arms.Right.BeginAnimation(TranslateTransform.YProperty,TapLoop(430));
+                arms.Left.BeginAnimation(TranslateTransform.XProperty,SwayLoop(1.0,1900));
+                arms.Right.BeginAnimation(TranslateTransform.XProperty,SwayLoop(-0.9,2300));
             } else {
-                arms.Left.BeginAnimation(TranslateTransform.YProperty,null);
-                arms.Right.BeginAnimation(TranslateTransform.YProperty,null);
+                foreach (var t in new[] {arms.Left,arms.Right}) {
+                    t.BeginAnimation(TranslateTransform.YProperty,new DoubleAnimation(0,TimeSpan.FromMilliseconds(ms)));
+                    t.BeginAnimation(TranslateTransform.XProperty,new DoubleAnimation(0,TimeSpan.FromMilliseconds(ms)));
+                }
             }
+        }
+
+        // A soft key press: the hand eases down, rests a moment, lifts gently; two quick taps then a pause.
+        static AnimationTimeline TapLoop(int offset) {
+            var k=new DoubleAnimationUsingKeyFrames {RepeatBehavior=RepeatBehavior.Forever,Duration=TimeSpan.FromMilliseconds(1100),BeginTime=TimeSpan.FromMilliseconds(offset)};
+            var soft=new KeySpline(0.45,0,0.55,1);
+            k.KeyFrames.Add(new SplineDoubleKeyFrame(0,KeyTime.FromTimeSpan(TimeSpan.Zero)));
+            k.KeyFrames.Add(new SplineDoubleKeyFrame(-0.8,KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(170)),soft));
+            k.KeyFrames.Add(new SplineDoubleKeyFrame(0.25,KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(330)),soft));
+            k.KeyFrames.Add(new SplineDoubleKeyFrame(-0.6,KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(500)),soft));
+            k.KeyFrames.Add(new SplineDoubleKeyFrame(0,KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(700)),soft));
+            k.KeyFrames.Add(new SplineDoubleKeyFrame(0,KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(1100))));
+            return k;
+        }
+        static AnimationTimeline SwayLoop(double by,int ms) {
+            return new DoubleAnimation(-by*0.5,by*0.5,TimeSpan.FromMilliseconds(ms)) {AutoReverse=true,RepeatBehavior=RepeatBehavior.Forever,EasingFunction=new SineEase {EasingMode=EasingMode.EaseInOut}};
         }
 
         static Geometry G(string data) { var g=Geometry.Parse(data); g.Freeze(); return g; }
@@ -495,7 +517,7 @@ namespace OfficeChat {
 
         void ToggleSelfPicker(FrameworkElement anchor) {
             if (selfPicker!=null && selfPicker.IsOpen) {selfPicker.IsOpen=false; return;}
-            var page=new StackPanel {Margin=new Thickness(12)};
+            var page=new StackPanel {Margin=new Thickness(16,14,16,16)};
             var title=ComposerLabel("Ваш аватар",Ink);
             title.FontSize=16; title.FontWeight=FontWeights.SemiBold; title.Margin=new Thickness(2,0,0,8);
             page.Children.Add(title);
@@ -511,31 +533,44 @@ namespace OfficeChat {
                 Motion.Appear(preview.Bubble,0.8,0,0,new Point(0.5,0.5),Motion.Bubble,true,false);
             };
             PaintAvatar(preview,selfName,selfColor,selfEmoji,selfPalette); SetTyping((FrameworkElement)preview.Figure.Child,aiShownWorking);
-            var emojis=new WrapPanel {Width=7*40};
-            emojis.Children.Clear();
+            var figureCells=new List<KeyValuePair<string,Border>>(); var dotCells=new List<KeyValuePair<string,Border>>();
+            Action marks=delegate {
+                foreach (var c in figureCells) PickerMark(c.Value,c.Key==selfEmoji,17);
+                foreach (var c in dotCells) PickerMark(c.Value,c.Key==selfPalette,15);
+            };
+            Action old=refresh; refresh=delegate { old(); marks(); };
+            page.Children.Add(PickerCaption("Образ"));
+            var emojis=new UniformGrid {Columns=7,Width=7*44,HorizontalAlignment=HorizontalAlignment.Center};
             foreach (var e in AvatarEmoji) {
                 string chosen=e;
                 Color l,d;
                 FigureColors(selfColor,selfPalette,out l,out d);
-                var cell=PickerCell(AeroFigure(l,d,e));
+                Border ring;
+                var cell=PickerCell(AeroFigure(l,d,e),out ring);
+                figureCells.Add(new KeyValuePair<string,Border>(e,ring));
                 cell.Click+=delegate {selfEmoji=chosen; refresh();};
                 emojis.Children.Add(cell);
             }
             page.Children.Add(emojis);
-            var swatches=new UniformGrid {Margin=new Thickness(0,10,0,0),Rows=2,Width=7*40};
+            var colorCaption=PickerCaption("Колір"); colorCaption.Margin=new Thickness(4,12,0,6); page.Children.Add(colorCaption);
+            var swatches=new UniformGrid {Columns=9,Width=9*34,HorizontalAlignment=HorizontalAlignment.Center};
             for (int i=-1;i<AvatarPalettes.Length;i++) {
                 string key=i<0 ? "" : i.ToString();
                 var dot=new Border {Width=26,Height=26,CornerRadius=new CornerRadius(13),
                     Background=i<0 ? (selfColor.Length==7 ? Tone(selfColor,SystemColors.HighlightBrush) : Accent) : PaletteBrush(key),
                     BorderBrush=Brushes.White,BorderThickness=new Thickness(2)};
-                dot.Width=dot.Height=22; dot.CornerRadius=new CornerRadius(11);
-                var swatch=new Button {Content=dot,Height=30,Template=BareTemplate(),Cursor=Cursors.Hand,
+                dot.Width=dot.Height=24; dot.CornerRadius=new CornerRadius(12);
+                dot.Effect=new System.Windows.Media.Effects.DropShadowEffect {BlurRadius=6,ShadowDepth=1.5,Direction=270,Opacity=0.3,Color=Color.FromRgb(0x0B,0x4F,0x8A)};
+                var dotRing=new Border {Width=30,Height=30,CornerRadius=new CornerRadius(15),BorderThickness=new Thickness(2),Child=dot};
+                dotCells.Add(new KeyValuePair<string,Border>(key,dotRing));
+                var swatch=new Button {Content=dotRing,Height=34,Template=BareTemplate(),Cursor=Cursors.Hand,
                     ToolTip=i<0 ? "Колір агента" : null,Focusable=false};
                 swatch.MouseEnter+=delegate {Motion.Appear(dot,0.88,0,0,new Point(0.5,0.5),Motion.Bubble,false,false);};
                 swatch.Click+=delegate {selfPalette=key; refresh();};
                 swatches.Children.Add(swatch);
             }
             page.Children.Add(swatches);
+            marks();
             var frosted=new LinearGradientBrush(Color.FromArgb(250,0xF7,0xFC,0xFF),Color.FromArgb(246,0xD6,0xEE,0xFB),90);
             frosted.Freeze();
             var frame=new Border {Child=page,CornerRadius=new CornerRadius(20),Background=frosted,BorderBrush=opticalEdge,
@@ -548,14 +583,27 @@ namespace OfficeChat {
             Motion.Appear(frame,0.84,0,-10,new Point(0.1,0),Motion.Bubble,true,true);
         }
 
-        Button PickerCell(FrameworkElement face) {
-            face.Width=30; face.Height=30; face.Margin=new Thickness(0,3,0,0);
-            var bubble=new Border {Child=face,Width=34,Height=34,CornerRadius=new CornerRadius(17),Background=AeroTheme.Pearl,
-                BorderBrush=opticalEdge,BorderThickness=new Thickness(1),Clip=new EllipseGeometry(new Point(17,17),17,17)};
+        static TextBlock PickerCaption(string text) {
+            return new TextBlock {Text=text,FontSize=12,FontWeight=FontWeights.SemiBold,Foreground=new SolidColorBrush(Color.FromRgb(0x4A,0x6E,0x8E)),Margin=new Thickness(4,0,0,6)};
+        }
+
+        // Selection ring: a glowing Aero-blue rim around the chosen cell.
+        static void PickerMark(Border ring,bool on,double r) {
+            ring.BorderBrush=on ? new SolidColorBrush(Color.FromRgb(0x2A,0x8C,0xE0)) : Brushes.Transparent;
+            ring.Effect=on ? new System.Windows.Media.Effects.DropShadowEffect {BlurRadius=10,ShadowDepth=0,Opacity=0.7,Color=Color.FromRgb(0x4C,0xB4,0xF4)} : null;
+        }
+
+        Button PickerCell(FrameworkElement face) { Border ring; return PickerCell(face,out ring); }
+        Button PickerCell(FrameworkElement face,out Border ring) {
+            face.Width=28; face.Height=31.5; face.Margin=new Thickness(0,0,0,-1);
             face.HorizontalAlignment=HorizontalAlignment.Center;
-            face.VerticalAlignment=VerticalAlignment.Center;
-            var cell=new Button {Content=bubble,Width=40,Height=40,Template=BareTemplate(),Cursor=Cursors.Hand,Focusable=false};
-            cell.MouseEnter+=delegate {Motion.Appear(bubble,0.86,0,0,new Point(0.5,0.5),Motion.Bubble,false,false);};
+            face.VerticalAlignment=VerticalAlignment.Bottom;
+            var bubble=new Border {Child=face,Width=36,Height=36,CornerRadius=new CornerRadius(18),Background=AeroTheme.Pearl,
+                BorderBrush=opticalEdge,BorderThickness=new Thickness(1),Clip=new EllipseGeometry(new Point(18,18),18,18)};
+            var halo=new Border {Child=bubble,Width=42,Height=42,CornerRadius=new CornerRadius(21),BorderThickness=new Thickness(2),Padding=new Thickness(1)};
+            ring=halo;
+            var cell=new Button {Content=halo,Width=44,Height=46,Template=BareTemplate(),Cursor=Cursors.Hand,Focusable=false};
+            cell.MouseEnter+=delegate {Motion.Appear(halo,0.86,0,0,new Point(0.5,0.5),Motion.Bubble,false,false);};
             return cell;
         }
 

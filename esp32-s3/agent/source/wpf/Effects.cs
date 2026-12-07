@@ -11,6 +11,7 @@ namespace OfficeChat {
             new[] {"balloons","з днем народження","з днюхою","з др ","happy birthday","с днем рождения"},
             new[] {"fireworks","з новим роком","новим роком","happy new year","с новым годом"},
             new[] {"confetti","вітаю","поздоровляю","congratulations","congrats","ура!","поздравляю"},
+            new[] {"sparkles","дякую","дякуємо","спасибі","thank you","thanks","дяки"},
             new[] {"hearts","кохаю","люблю тебе","love you","❤️❤️"},
         };
 
@@ -21,7 +22,7 @@ namespace OfficeChat {
             return null;
         }
 
-        sealed class Particle { public FrameworkElement View; public TranslateTransform Move; public RotateTransform Turn; public double X,Y,VX,VY,Spin,Life,Age,Gravity,Drag,Wobble,Phase; }
+        sealed class Particle { public FrameworkElement View; public TranslateTransform Move; public RotateTransform Turn; public ScaleTransform Size; public double X,Y,VX,VY,Spin,Life,Age,Gravity,Drag,Wobble,Phase; public bool Twinkle; }
 
         void PlayTextEffect(Grid host,string text) {
             string kind=EffectFor(text);
@@ -33,8 +34,8 @@ namespace OfficeChat {
             var parts=new List<Particle>();
             Color[] palette={Color.FromRgb(255,82,82),Color.FromRgb(255,196,0),Color.FromRgb(64,196,255),Color.FromRgb(105,240,174),Color.FromRgb(224,64,251),Color.FromRgb(255,145,0)};
             Func<FrameworkElement,double,double,Particle> add=delegate(FrameworkElement v,double x,double y) {
-                var p=new Particle {View=v,Move=new TranslateTransform(x,y),Turn=new RotateTransform(),X=x,Y=y,Drag=1};
-                var g=new TransformGroup(); g.Children.Add(p.Turn); g.Children.Add(p.Move); v.RenderTransform=g; v.RenderTransformOrigin=new Point(0.5,0.5);
+                var p=new Particle {View=v,Move=new TranslateTransform(x,y),Turn=new RotateTransform(),Size=new ScaleTransform(),X=x,Y=y,Drag=1};
+                var g=new TransformGroup(); g.Children.Add(p.Size); g.Children.Add(p.Turn); g.Children.Add(p.Move); v.RenderTransform=g; v.RenderTransformOrigin=new Point(0.5,0.5);
                 layer.Children.Add(v); parts.Add(p); return p;
             };
             if (kind=="confetti") {
@@ -60,6 +61,16 @@ namespace OfficeChat {
                     FrameworkElement v=art!=null ? (FrameworkElement)new Image {Source=art,Width=28+rnd.Next(26),Height=28+rnd.Next(26)} : new TextBlock {Text="❤",FontSize=30,Foreground=Brushes.Red};
                     var p=add(v,rnd.NextDouble()*w,h+10+rnd.NextDouble()*h*0.7);
                     p.VY=-(90+rnd.NextDouble()*90); p.Life=4.2; p.Wobble=22; p.Phase=rnd.NextDouble()*6; p.Spin=(rnd.NextDouble()-0.5)*40;
+                }
+            } else if (kind=="sparkles") {
+                var art=CachedEmojiArt("✨");
+                for (int i=0;i<44;i++) {
+                    double s=18+rnd.Next(26);
+                    FrameworkElement v=art!=null ? (FrameworkElement)new Image {Source=art,Width=s,Height=s} :
+                        new System.Windows.Shapes.Path {Data=Geometry.Parse("M10,0 L12.5,7.5 L20,10 L12.5,12.5 L10,20 L7.5,12.5 L0,10 L7.5,7.5 Z"),Fill=Brushes.Gold,Width=s,Height=s,Stretch=Stretch.Fill};
+                    v.Effect=new System.Windows.Media.Effects.DropShadowEffect {Color=Color.FromRgb(255,220,120),BlurRadius=12,ShadowDepth=0,Opacity=0.9};
+                    var p=add(v,rnd.NextDouble()*(w-s),rnd.NextDouble()*(h-s));
+                    p.VY=-(8+rnd.NextDouble()*18); p.Life=1.1+rnd.NextDouble()*0.9; p.Age=-rnd.NextDouble()*1.6; p.Spin=(rnd.NextDouble()-0.5)*90; p.Twinkle=true; v.Opacity=0;
                 }
             } else if (kind=="fireworks") {
                 for (int b=0;b<6;b++) {
@@ -89,6 +100,7 @@ namespace OfficeChat {
                     double sway=p.Wobble*Math.Sin(p.Age*2.4+p.Phase);
                     p.Move.X=p.X+sway; p.Move.Y=p.Y; p.Turn.Angle+=p.Spin*dt;
                     p.View.Opacity=Math.Min(1,Math.Min(p.Age*6,left/0.6));
+                    if (p.Twinkle) { double k=Math.Sin(Math.PI*Math.Min(1,p.Age/p.Life)); p.View.Opacity=k; p.Size.ScaleX=p.Size.ScaleY=0.4+0.8*k; }
                 }
                 if (!alive || now>7) { CompositionTarget.Rendering-=tick; host.Children.Remove(layer); }
             };

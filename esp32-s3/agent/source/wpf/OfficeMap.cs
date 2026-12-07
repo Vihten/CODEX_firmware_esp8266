@@ -321,7 +321,7 @@ namespace OfficeChat {
                     // Offline colleagues stay visible but recede, so the reachable ones read first.
                     desk.Avatar.Bubble.Opacity=self || status=="У мережі" ? 1 : 0.55;
                     // A colleague whose AI is spending tokens right now types at the desk, like the own figure does.
-                    if (!self) SetTyping(FigureOf(desk.Avatar),status=="У мережі" && PeerAiWorking(row));
+                    desk.Binding.AiWorking=!self && desk.Binding.Eligible && status=="У мережі" && ComposerFlag(row,"ai_working");
                 }
                 desk.Button.Tag=self ? "OwnDesk" : null;
                 desk.Button.BorderBrush=self ? Accent : opticalEdge;

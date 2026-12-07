@@ -17,6 +17,30 @@ try {
     $roster = @{self_id='FFFFFFFF';self_name='Me';self_fingerprint=('C'*64);agents=@($peer,$other);candidates=@()}
     Write-ChatObject "$MailboxRoot\roster.json" $roster
     foreach ($r in $roster.agents) { Write-ChatObject "$MailboxRoot\trusted\$($r.id).json" $r }
+    $roster.self_ai_working=$true
+    $peer.ai_working=$true
+    $other.ai_working=$true
+    $other.name='Nestor'
+    Write-ChatObject "$MailboxRoot/roster.json" $roster
+    $activity=Action composer-roster
+    Check ($activity.self_ai_working -and ($activity.seats | Where-Object id -ceq $peer.id).ai_working -and
+        ($activity.map_seats | Where-Object id -ceq $peer.id).ai_working -and !($activity.seats | Where-Object id -ceq $other.id).ai_working) 'Active peer missing or offline peer marked active'
+    [IO.File]::SetLastWriteTimeUtc("$MailboxRoot/roster.json",[datetime]::UtcNow.AddSeconds(-31))
+    $activity=Action composer-roster
+    Check (!$activity.self_ai_working -and !$activity.activity_expires_ms -and !($activity.seats | Where-Object ai_working)) 'Stale roster still advertises activity'
+    foreach ($change in 'untrusted','conflict','nonboolean','absent') {
+        $peer.trusted=$change -ne 'untrusted'
+        $roster.candidates=if ($change -eq 'conflict') {@(@{id=$peer.id;fingerprint=$other.fingerprint})} else {@()}
+        $peer.ai_working=if ($change -eq 'nonboolean') {'true'} else {$true}
+        if ($change -eq 'absent') {$peer.Remove('ai_working')}
+        Write-ChatObject "$MailboxRoot/roster.json" $roster
+        $activity=Action composer-roster
+        Check (!($activity.seats | Where-Object ai_working) -and !($activity.map_seats | Where-Object ai_working)) "Invalid activity accepted for $change"
+    }
+    $roster.Remove('self_ai_working'); $other.Remove('ai_working'); $other.name='Alex'
+    $roster.candidates=@()
+    Write-ChatObject "$MailboxRoot/roster.json" $roster
+    Check ($null -eq (Action composer-roster).self_ai_working) 'Legacy roster falsely claims self telemetry'
     $pulseArgs=@($peer.id,$peer.fingerprint)
     $null=Action TypingStart $pulseArgs
     $pulse=Read-ChatObject "$MailboxRoot/typing-outgoing.json"

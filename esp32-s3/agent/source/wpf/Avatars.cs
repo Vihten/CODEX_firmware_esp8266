@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.IO;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -234,25 +235,26 @@ namespace OfficeChat {
             public int CatchSide; public bool CatchBoth; public double Look;
         }
 
-        // Remote AI activity of a colleague, read from the peer row the bridge delivers.
-        //
-        // TODO(protocol): the peer layer does not send this yet. To light it up, the owner of
-        // agent_chat_peer.ps1 / agent_chat_ipc.ps1 needs to:
-        //   1. publish the local state (the same signal as StartAiWatch: a Codex/Claude session file
-        //      written within the last ~6 s, released after ~20 s of quiet) in the presence beacon,
-        //      in a way old peers tolerate (they reject unknown beacon fields today);
-        //   2. pass it through IPC into each roster row as  "ai" = "1" (working) / "0" or absent,
-        //      optionally "ai_since" = unix seconds of the last activity.
-        // Rows without the key stay idle, so this is safe to ship before the protocol change.
-        static bool PeerAiWorking(IDictionary<string,object> row) {
-            string flag=Detail(row,"ai");
-            if (flag!="1" && !String.Equals(flag,"true",StringComparison.OrdinalIgnoreCase)) return false;
-            long since;
-            if (Int64.TryParse(Detail(row,"ai_since"),out since)) {
-                long now=(long)(DateTime.UtcNow-new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalSeconds;
-                if (now-since>30) return false;
-            }
-            return true;
+        long activityExpiresMs;
+        // Null selects transcript hints only after a legacy worker has identified itself.
+        bool? selfTelemetry=false;
+
+        bool RosterActivityFresh {
+            get { return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()<activityExpiresMs; }
+        }
+
+        void RefreshAvatarActivity() {
+            bool fresh=RosterActivityFresh;
+            foreach (var seat in composerSeats)
+                SetTyping(FigureOf(seat.Avatar),fresh && seat.AiWorking);
+            foreach (var desk in mapDesks)
+                if (desk.Binding!=null && !selfViews.Contains(desk.Avatar))
+                    SetTyping(FigureOf(desk.Avatar),fresh && desk.Binding.AiWorking);
+            var current=composerSeats.FirstOrDefault(seat=>seat.Id==ConversationId);
+            SetTyping(FigureOf(headerFigure),fresh && current!=null && current.AiWorking);
+            bool working=AiWorkingNow();
+            foreach (var halo in selfHalos) halo.Working=working;
+            foreach (var view in selfViews) SetTyping(FigureOf(view),working);
         }
 
         static FrameworkElement FigureOf(AvatarView view) {
@@ -510,7 +512,11 @@ namespace OfficeChat {
             AutomationProperties.SetName(button,"Ваш аватар");
             button.MouseEnter+=delegate {Motion.Appear(view.Bubble,0.92,0,0,new Point(0.5,0.5),Motion.Bubble,false,false);};
             button.Click+=delegate {ToggleSelfPicker(button);};
-            StartAiWatch();
+            if (aiTimer==null) {
+                aiTimer=new DispatcherTimer {Interval=TimeSpan.FromSeconds(1)};
+                aiTimer.Tick+=delegate { RefreshAvatarActivity(); };
+                aiTimer.Start();
+            }
             return button;
         }
 
@@ -527,8 +533,7 @@ namespace OfficeChat {
             var title=ComposerLabel("Ваш аватар",Ink);
             title.FontSize=16; title.FontWeight=FontWeights.SemiBold; title.Margin=new Thickness(2,0,0,8);
             page.Children.Add(title);
-            var preview=MakeAvatar(56,true);
-            preview.Halo.Working=AiWorkingNow();
+            var preview=AddSelfAvatar(56);
             preview.Root.HorizontalAlignment=HorizontalAlignment.Center;
             preview.Root.Margin=new Thickness(0,0,0,10);
             page.Children.Add(preview.Root);
@@ -585,6 +590,7 @@ namespace OfficeChat {
             if (AeroCaption.UiScale>1) shell.LayoutTransform=new ScaleTransform(AeroCaption.UiScale,AeroCaption.UiScale);
             selfPicker=new Popup {Child=shell,PlacementTarget=anchor,Placement=PlacementMode.Bottom,StaysOpen=false,
                 AllowsTransparency=true,PopupAnimation=PopupAnimation.None,HorizontalOffset=-14};
+            selfPicker.Closed+=delegate { selfViews.Remove(preview); selfHalos.Remove(preview.Halo); };
             selfPicker.IsOpen=true;
             Motion.Appear(frame,0.84,0,-10,new Point(0.1,0),Motion.Bubble,true,true);
         }
@@ -614,8 +620,16 @@ namespace OfficeChat {
         }
 
         // Local AI activity: a Codex or Claude transcript on this PC was written moments ago.
-        void StartAiWatch() {
-            if (aiTimer!=null) return;
+        void UpdateLegacyAiWatch() {
+            if (selfTelemetry.HasValue) {
+                if (aiWatchers!=null) {
+                    foreach (var watcher in aiWatchers) watcher.Dispose();
+                    aiWatchers=null;
+                    Interlocked.Exchange(ref aiLastWriteTicks,0);
+                }
+                return;
+            }
+            if (aiWatchers!=null) return;
             string home=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             string codexHome=Environment.GetEnvironmentVariable("CODEX_HOME");
             var roots=new[] {
@@ -635,18 +649,12 @@ namespace OfficeChat {
                 } catch (Exception) {}
             }
             aiWatchers=watchers.ToArray();
-            aiTimer=new DispatcherTimer {Interval=TimeSpan.FromSeconds(1)};
-            aiTimer.Tick+=delegate {
-                bool working=AiWorkingNow();
-                foreach (var halo in selfHalos) halo.Working=working;
-                foreach (var v in selfViews) SetTyping(v.Figure.Child as FrameworkElement,working);
-            };
-            aiTimer.Start();
         }
 
         // Hysteresis: a fresh write turns the halo on; it stays on through short pauses between steps.
         bool aiShownWorking;
         bool AiWorkingNow() {
+            if (selfTelemetry.HasValue) return aiShownWorking=RosterActivityFresh && selfTelemetry.Value;
             long ticks=Interlocked.Read(ref aiLastWriteTicks);
             if (ticks==0) return aiShownWorking=false;
             var quiet=DateTime.UtcNow-new DateTime(ticks,DateTimeKind.Utc);

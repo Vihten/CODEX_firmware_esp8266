@@ -55,7 +55,7 @@ public sealed class PeerWireV1 : IDisposable {
         public string avatar_style, avatar_palette;
         public string contact_utc, agent_version, last_error;
         public bool? file_capable, file2_capable;
-        public bool online;
+        public bool online, ai_working;
     }
     // Diagnostics only. Claimed fields of rejected beacons are unverified and never
     // influence trust, routing or delivery.
@@ -129,7 +129,7 @@ public sealed class PeerWireV1 : IDisposable {
     sealed class Location {
         public string Id, Name, Pin;
         public IPEndPoint Endpoint;
-        public long Stamp;
+        public long Stamp, AiClockStamp;
         public readonly Stopwatch Age = Stopwatch.StartNew();
     }
     sealed class Binding {
@@ -139,7 +139,8 @@ public sealed class PeerWireV1 : IDisposable {
         public bool? Files, Files2;
         public bool SignalsSupported;
         public DateTime NextSignalProbe;
-        public long InfoStamp, AvatarStamp;
+        public long InfoStamp, AvatarStamp, AiStamp;
+        public long AiUntil; // Local monotonic milliseconds. Zero means idle.
         public string AvatarStyle, AvatarPalette;
     }
     readonly Dictionary<string, Binding> trust = new Dictionary<string, Binding>();
@@ -324,8 +325,14 @@ public sealed class PeerWireV1 : IDisposable {
         return locations.TryGetValue(b.Pin, out loc) && loc.Id == peer && loc.Name == b.Name &&
             loc.Age.ElapsedMilliseconds < 40000 ? loc : null;
     }
+    const int AiLifetimeMs = 12000;
+    readonly Stopwatch aiClock = Stopwatch.StartNew();
+    volatile bool localAiWorking;
+    public void SetAiWorking(bool working) { localAiWorking = working; }
+
     public Row[] Roster() {
         lock (gate) return trust.Select(x => new Row {id=x.Key, name=x.Value.Name, pin=x.Value.Pin,
+            ai_working=x.Value.AiUntil>aiClock.ElapsedMilliseconds,
             avatar_style=x.Value.AvatarStyle, avatar_palette=x.Value.AvatarPalette,
             contact_utc=x.Value.Contact, agent_version=x.Value.Release, file_capable=x.Value.Files, file2_capable=x.Value.Files2, last_error=x.Value.LastError,
             address=x.Value.Route == null ? null : x.Value.Route.ToString(), online=Find(x.Key,x.Value)!=null}).ToArray();
@@ -348,11 +355,12 @@ public sealed class PeerWireV1 : IDisposable {
     byte[] Beacon(bool reply = false, bool info = false, bool avatar = false) {
         // A leading '+' marks a terminal reply inside the signature. Legacy LFPEER1
         // readers parse the same positive Int64 and accept it as ordinary presence.
+        return SignedBeacon(reply,avatar ? "|" + localAvatar : info ? "|" + Release + "|FILE2" : "");
+    }
+    byte[] SignedBeacon(bool reply,string suffix) {
         string data = String.Join("|", Version, id, B64(name), TcpPort.ToString(),
             (reply ? "+" : "") + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(),
-            Convert.ToBase64String(cert.RawData));
-        if (avatar) data += "|" + localAvatar;
-        else if (info) data += "|" + Release + "|FILE2";
+            Convert.ToBase64String(cert.RawData)) + suffix;
         using (RSA key = cert.GetRSAPrivateKey()) {
             byte[] signature = key.SignData(Utf8.GetBytes(data),HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
             return Utf8.GetBytes(data + "|" + Convert.ToBase64String(signature));
@@ -365,7 +373,8 @@ public sealed class PeerWireV1 : IDisposable {
         var p = data.Split('|');
         bool info = p.Length == 9 && ValidRelease(p[6]) && (p[7] == "FILE2" || p[7] == "FILE1" || p[7] == "NONE");
         bool avatar = p.Length == 10 && p[6] == "AVATAR1" && ValidAvatar(p[7],p[8]);
-        if ((!info && !avatar && p.Length != 7) || p[0] != Version) return;
+        bool ai = p.Length == 9 && p[6] == "AI1" && (p[7] == "ACTIVE" || p[7] == "IDLE");
+        if ((!info && !avatar && !ai && p.Length != 7) || p[0] != Version) return;
         if (p[1] == id) return;
         if (!LocalPeer(source.Address)) {
             NoteBeacon(p, source.Address, "outside-lan", "source is not a host in this PC's LAN subnet");
@@ -395,9 +404,9 @@ public sealed class PeerWireV1 : IDisposable {
             bool terminal = p[4][0] == '+';
             lock (gate) {
                 Location old;
-                if (info || avatar) {
+                if (info || avatar || ai) {
                     Binding b;
-                    if (!trust.TryGetValue(p[1],out b) || b.Name != displayName || b.Pin != pin || stamp <= (avatar ? b.AvatarStamp : b.InfoStamp)) return;
+                    if (!trust.TryGetValue(p[1],out b) || b.Name != displayName || b.Pin != pin || stamp <= (ai ? b.AiStamp : avatar ? b.AvatarStamp : b.InfoStamp)) return;
                 } else if (locations.TryGetValue(pin,out old) && stamp <= old.Stamp) return;
             }
             using (var key = remote.GetRSAPublicKey()) {
@@ -417,6 +426,19 @@ public sealed class PeerWireV1 : IDisposable {
                 // Check the current bindings when committing discovery, including terminal replies.
                 var other = trust.FirstOrDefault(x=>x.Value.Pin == pin && x.Key != p[1]);
                 trust.TryGetValue(p[1],out b);
+                if (ai) {
+                    if (b!=null && b.Pin==pin && b.Name==displayName && stamp>b.AiStamp) {
+                        // Both signed stamps are on the sender's clock. Project the
+                        // latest ordinary presence forward using only local elapsed time.
+                        Location presence=Find(p[1],b);
+                        if (presence==null || !Fresh(presence)) return;
+                        long age=presence.AiClockStamp+presence.Age.ElapsedMilliseconds-stamp;
+                        if (age>=AiLifetimeMs || age < -2000) return;
+                        b.AiStamp=stamp; // Duplicates never renew an expired lease.
+                        b.AiUntil=p[7]=="ACTIVE" ? aiClock.ElapsedMilliseconds+AiLifetimeMs-Math.Max(0,age) : 0;
+                    }
+                    return;
+                }
                 if (avatar) {
                     if (other.Value == null && b != null && b.Pin == pin && b.Name == displayName && stamp > b.AvatarStamp) {
                         b.AvatarStamp = stamp;
@@ -455,8 +477,19 @@ public sealed class PeerWireV1 : IDisposable {
                     }
                 }
                 if (rejected == null) {
+                    // A delayed but increasing presence stamp must not rewind the AI
+                    // clock and make a sequence of old activity packets fresh again.
+                    long aiClockStamp=stamp;
+                    Location previous;
+                    if (locations.TryGetValue(pin,out previous) && previous.Id==p[1] && previous.Name==displayName) {
+                        long elapsed=previous.Age.ElapsedMilliseconds;
+                        if (elapsed<MaxClockSkewMs) {
+                            // Allow the peer clock to run slightly slower between observations.
+                            aiClockStamp=Math.Max(stamp,previous.AiClockStamp+elapsed-elapsed/1000);
+                        }
+                    }
                     locations[pin] = new Location {Id=p[1],Name=displayName,Pin=pin,
-                        Endpoint=new IPEndPoint(source.Address,port),Stamp=stamp};
+                        Endpoint=new IPEndPoint(source.Address,port),Stamp=stamp,AiClockStamp=aiClockStamp};
                     reply = !terminal && ReserveReply(pin);
                 } else reply = false;
             }
@@ -521,7 +554,8 @@ public sealed class PeerWireV1 : IDisposable {
     }
     void Discover() {
         var clock = Stopwatch.StartNew();
-        long next = 0, nextDirect = 0;
+        long next = 0, nextDirect = 0, nextAi = 0, earliestAi = 0;
+        bool lastAiWorking = false;
         var buffer = new byte[4097];
         while (!stopped) {
             try {
@@ -546,6 +580,19 @@ public sealed class PeerWireV1 : IDisposable {
                             return loc == null || loc.Age.ElapsedMilliseconds >= 8000;
                         }).Select(x => x.Value.Route).Distinct().ToArray();
                         foreach (var target in targets) { Announce(packet,target); Announce(info,target); Announce(avatar,target); }
+                    }
+                }
+                bool working = localAiWorking;
+                long elapsed = clock.ElapsedMilliseconds;
+                if (elapsed >= nextAi || (working != lastAiWorking && elapsed >= earliestAi)) {
+                    lastAiWorking = working;
+                    earliestAi = elapsed + 250;
+                    nextAi = elapsed + 4000;
+                    IPAddress[] peers;
+                    lock (gate) peers = trust.Values.Select(b=>b.Route).Where(ip=>ip!=null && LocalPeer(ip)).Distinct().ToArray();
+                    if (peers.Length!=0) {
+                        byte[] activity=SignedBeacon(false,working ? "|AI1|ACTIVE" : "|AI1|IDLE");
+                        foreach (var ip in peers) Announce(activity,ip);
                     }
                 }
                 if (!udp.Client.Poll(250000,SelectMode.SelectRead)) continue;

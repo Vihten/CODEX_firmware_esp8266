@@ -27,7 +27,13 @@ function Get-WpfConversationColor([string]$id) {
 }
 
 function Get-WpfSeatRoster([switch]$WithUnread) {
-    Assert-AgentPlainPath (Join-Path $MailboxRoot 'roster.json')
+    $path = Join-Path $MailboxRoot 'roster.json'
+    Assert-AgentPlainPath $path
+    $stamp = [IO.File]::GetLastWriteTimeUtc($path)
+    $now = [datetime]::UtcNow
+    $expires = if ($stamp -le $now -and $stamp -gt $now.AddSeconds(-30)) {
+        ([DateTimeOffset]$stamp.AddSeconds(30)).ToUnixTimeMilliseconds()
+    } else { 0L }
     $roster = Get-TrustRoster
     $ready = $roster.self_id -cmatch '\A[0-9A-F]{8}\z' -and (Test-PeerFingerprint $roster.self_fingerprint)
     $rows = @($roster.agents)
@@ -48,6 +54,7 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
             $status = if (!$bound) { 'Не перевірено' } elseif ($peer.online) { 'У мережі' } else { 'Не на роботі' }
         }
         $seat = [ordered]@{name=$peer.name;id=$peer.id;fingerprint=[string]$peer.fingerprint;enabled=[bool]$bound;status=$status}
+        $seat.ai_working = [bool]($expires -and $bound -and $peer.online -and $peer.ai_working -is [bool] -and $peer.ai_working)
         if ($bound -and $peer.avatar_style -is [string] -and $peer.avatar_style.Length -le 10 -and
             $peer.avatar_style -cmatch '\A(?:headset|glasses|sunglasses|cap|beanie|crown|hair|bun|bow|flower|mustache|tie|scarf)?\z' -and
             $peer.avatar_palette -is [string] -and $peer.avatar_palette -cmatch '\A(?:[0-9]|1[0-5])?\z') {
@@ -84,11 +91,15 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
             $status = if ($row) { $row.status } else { 'Не перевірено' }
         } elseif (@($roster.candidates | Where-Object { $names -contains $_.name }).Count) { $status = 'Не перевірено' }
         [pscustomobject]@{name=$desk.Name;id=[string]$row.id;fingerprint=[string]$row.fingerprint
-            avatar_style=$row.avatar_style;avatar_palette=$row.avatar_palette
+            avatar_style=$row.avatar_style;avatar_palette=$row.avatar_palette;ai_working=[bool]$row.ai_working
             enabled=[bool]$row.enabled;status=$status;color=$row.color;unread=[int]$row.unread}
     })
     $mapSeats += $result | Where-Object id -ceq 'board'
-    @{ready=[bool]($ready -or $boardReady);seats=$result;map_seats=$mapSeats;self_id=$roster.self_id}
+    $data = @{ready=[bool]($ready -or $boardReady);seats=$result;map_seats=$mapSeats;self_id=$roster.self_id;activity_expires_ms=$expires}
+    if ($roster.PSObject.Properties['self_ai_working']) {
+        $data.self_ai_working = [bool]($expires -and $roster.self_ai_working -is [bool] -and $roster.self_ai_working)
+    }
+    $data
 }
 
 function Test-WpfBoundPeer($peer) {

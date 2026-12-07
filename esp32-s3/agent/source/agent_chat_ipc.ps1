@@ -412,11 +412,21 @@ function Sync-ChatTrust($Root,$Context) {
     $Context.Bindings = $bindings
 }
 
+# A stalled telemetry loop must stop advertising work. Only a monotonic deadline
+# crosses runspaces; the transport never reads a session transcript.
+function Set-ChatCometActivity($Session,[bool]$Working) {
+    $Session.Transport.AiWorkingUntil = if ($Working) {
+        [Diagnostics.Stopwatch]::GetTimestamp() + 15L * [Diagnostics.Stopwatch]::Frequency
+    } else { 0L }
+}
+
 function Publish-ChatRoster($Root,$Context,$EndpointPath) {
     $Context.Online = @{}
+    $working = [long]$Context.Transport.AiWorkingUntil -gt [Diagnostics.Stopwatch]::GetTimestamp()
     $rows = @([ordered]@{id=$Context.Client;name=$Context.Name;online=$true})
     $candidates = @()
     if ($Context.Peer) {
+        if ($Context.Peer.PSObject.Methods['SetAiWorking']) { $Context.Peer.SetAiWorking($working) }
         if ($Context.Peer.PSObject.Methods['SetAvatar']) {
             $profile = $null
             try { $profile = Read-ChatObject (Join-Path $Root 'profile.json') 1024 } catch {}
@@ -435,7 +445,10 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
                 }
                 if ($peer.online) { $Context.Online[$peer.id] = $true }
                 $row = [ordered]@{id=$peer.id;name=$binding.name;online=[bool]$peer.online;trusted=$true;fingerprint=$binding.fingerprint}
-                if ($peer.pin -ceq $binding.fingerprint -and $peer.name -ceq $binding.name -and $peer.avatar_style -is [string]) {
+                $sameIdentity = $peer.pin -ceq $binding.fingerprint -and $peer.name -ceq $binding.name
+                $row.ai_working = $sameIdentity -and $peer.online -is [bool] -and $peer.online -and
+                    $peer.ai_working -is [bool] -and $peer.ai_working
+                if ($sameIdentity -and $peer.avatar_style -is [string]) {
                     $row.avatar_style = $peer.avatar_style
                     $row.avatar_palette = $peer.avatar_palette
                 }
@@ -452,11 +465,14 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
     $Context.Endpoint = $ep
     $boardReady = $ep -and [IO.File]::Exists((Join-Path $Root "chat-key-$($ep.Device)-$($Context.Client).bin"))
     $rows += [ordered]@{id='board';name='Табло';online=[bool]$boardReady}
-    $snapshot = [ordered]@{self_id=$Context.Client;self_fingerprint=$Context.Peer.Pin;agents=$rows;candidates=$candidates}
+    $snapshot = [ordered]@{self_id=$Context.Client;self_ai_working=$working;self_fingerprint=$Context.Peer.Pin;agents=$rows;candidates=$candidates}
     $json = ConvertTo-Json -InputObject $snapshot -Depth 5 -Compress
-    if ($json -cne $Context.LastSnapshot) {
+    $active = $working -or ($rows.ai_working -contains $true)
+    $refresh = $active -and (!$Context.RosterClock -or $Context.RosterClock.Elapsed.TotalSeconds -ge 8)
+    if ($json -cne $Context.LastSnapshot -or $refresh) {
         Write-AgentDurable (Join-Path $Root 'roster.json') ($chatUtf8.GetBytes($json))
         $Context.LastSnapshot = $json
+        $Context.RosterClock = [Diagnostics.Stopwatch]::StartNew()
     }
 }
 
@@ -1706,7 +1722,8 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
     $lock = [IO.File]::Open($lockPath,'OpenOrCreate','ReadWrite','None')
     $session = @{ Lock=$lock; Stop=[Threading.ManualResetEvent]::new($false); Jobs=@() }
     $displayQueue = [Collections.Concurrent.ConcurrentQueue[object]]::new()
-    $chimeTransport = [hashtable]::Synchronized(@{})
+    $transport = [hashtable]::Synchronized(@{AiWorkingUntil=0L})
+    $session.Transport = $transport
     try {
         Write-ChatObject (Join-Path $Root 'roster.json') @{self_id=$Client;agents=@()}
         foreach ($role in 'transport','board','tray','speaker') {
@@ -1719,7 +1736,7 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
             $space.Open()
             $ps.Runspace = $space
             [void]$ps.AddScript({
-                param($role,$directory,$endpoint,$client,$root,$stop,$name,$peerOptions,$logPath,$displayQueue,$chimeTransport)
+                param($role,$directory,$endpoint,$client,$root,$stop,$name,$peerOptions,$logPath,$displayQueue,$transport)
                 $ErrorActionPreference = 'Stop'
                 . (Join-Path $directory 'agent_update.ps1')
                 . (Join-Path $directory 'agent_chat_ipc.ps1')
@@ -1731,9 +1748,10 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                 try { $version = ([IO.File]::ReadAllText((Join-Path $directory 'agent-version.txt'))).Trim() } catch { }
                 $ctx = @{Client=$client; Name=$name; Seq=0L; Stop=$stop; Root=$root; SeparateBoard=$true; LogPath=$logPath; AgentVersion=$version}
                 $ctx.DisplayQueue = $displayQueue
+                $ctx.Transport = $transport
                 if ($role -eq 'speaker') {
                     while (-not $stop.WaitOne(0)) {
-                        $ctx.Peer = $chimeTransport.Peer
+                        $ctx.Peer = $transport.Peer
                         if ($ctx.Peer) {
                             try {
                                 Update-ChatPeerChime $ctx.Peer $ctx
@@ -1789,7 +1807,7 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                             try {
                                 $ctx.Peer = Start-ChatPeerRuntime -Root $root -Client $client -Name $name @peerOptions
                                 $ctx.Peer.AgentVersion = $ctx.AgentVersion
-                                $chimeTransport.Peer = $ctx.Peer
+                                $transport.Peer = $ctx.Peer
                                 if ($ctx.PeerError) { Write-ChatDiagnosticLog $ctx 'direct chat started after earlier failure' }
                                 $ctx.PeerError = $null; $ctx.PeerErrorUtc = $null
                             } catch {
@@ -1821,7 +1839,7 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                     foreach ($prep in $ctx.ManifestJobs.Values) { $prep.Shell.Stop(); $prep.Shell.Dispose() }
                     if ($ctx.Peer) { Stop-ChatPeerRuntime $ctx.Peer }
                 }
-            }).AddArgument($role).AddArgument($Directory).AddArgument($EndpointPath).AddArgument($Client).AddArgument($Root).AddArgument($session.Stop).AddArgument($Name).AddArgument($PeerOptions).AddArgument($LogPath).AddArgument($displayQueue).AddArgument($chimeTransport)
+            }).AddArgument($role).AddArgument($Directory).AddArgument($EndpointPath).AddArgument($Client).AddArgument($Root).AddArgument($session.Stop).AddArgument($Name).AddArgument($PeerOptions).AddArgument($LogPath).AddArgument($displayQueue).AddArgument($transport)
             $job.Task = $ps.BeginInvoke()
         }
         $session

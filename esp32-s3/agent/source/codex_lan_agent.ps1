@@ -1865,6 +1865,7 @@ try {
         }
 
         $activity = Get-CurrentActivity
+        if ($chatSession) { Set-ChatCometActivity $chatSession ($activity -gt 0) }
         Send-Heartbeat
         Read-DirectAcknowledgements
         Recover-DirectController

@@ -27,7 +27,7 @@ namespace OfficeChat {
             public AvatarView Avatar;
             public string Hue="", AvatarStyle="", AvatarPalette="";
             public string Name, Id = "", Pin = "", Status = "";
-            public bool Eligible;
+            public bool Eligible, AiWorking;
         }
 
 
@@ -1092,6 +1092,7 @@ namespace OfficeChat {
                 if (headerAvatar.Child!=headerFigure.Root) {headerAvatar.Child=null; headerAvatar.Child=headerFigure.Root;}
                 headerAvatar.Background=Brushes.Transparent;
             }
+            SetTyping(FigureOf(headerFigure),RosterActivityFresh && current!=null && current.AiWorking);
             headerInitial.Text=current!=null && current.Initial!=null ? current.Initial.Text : "";
             headerStatus.Text=group ? "Групова розмова" : current!=null ? current.Status : "";
             headerStatus.Visibility=showAvatar ? Visibility.Visible : Visibility.Collapsed;
@@ -1462,12 +1463,17 @@ namespace OfficeChat {
         void ApplyComposerRoster(Dictionary<string,object> data) {
             composerRosterReceived=true;
             composerRosterReady=ComposerFlag(data,"ready");
+            Int64.TryParse(Detail(data,"activity_expires_ms"),out activityExpiresMs);
+            if (data.ContainsKey("self_ai_working")) selfTelemetry=ComposerFlag(data,"self_ai_working");
+            else selfTelemetry=IsPeerId(Detail(data,"self_id")) ? (bool?)null : false;
+            UpdateLegacyAiWatch();
             ApplyMapRoster(data);
             liveComposerRoster=DetailRows(data,"seats").ToList();
             var selfRow=liveComposerRoster.FirstOrDefault(r=>Detail(r,"id")==Detail(data,"self_id"));
             if (selfRow!=null) UpdateSelfIdentity(Detail(selfRow,"name"),Detail(selfRow,"color"));
             rosterSelfId=Detail(data,"self_id");
             UpdateComposerRoster();
+            RefreshAvatarActivity();
         }
 
         void UpdateComposerRoster() {
@@ -1502,7 +1508,8 @@ namespace OfficeChat {
                     seat.AvatarPalette=palette;
                     PaintAvatar(seat.Avatar,seat.Name,color,style,palette);
                 }
-                SetTyping(FigureOf(seat.Avatar),online && PeerAiWorking(row));
+                seat.AiWorking=seat.Eligible && online && ComposerFlag(row,"ai_working");
+                SetTyping(FigureOf(seat.Avatar),RosterActivityFresh && seat.AiWorking);
                 int unread;
                 if (!Int32.TryParse(Detail(row,"unread"),out unread)) unread=ConversationUnreadCount(id);
                 string count=unread>0 ? unread.ToString() : "";
@@ -1516,6 +1523,7 @@ namespace OfficeChat {
                     (unread>0 ? " · Непрочитані: "+unread : ""));
             }
             foreach (var removed in composerSeats.Where(seat=>!seen.Contains(seat.Id)).ToArray()) {
+                SetTyping(FigureOf(removed.Avatar),false);
                 if (removed.Button!=null) composerRoster.Children.Remove(removed.Button);
                 composerSeats.Remove(removed);
             }

@@ -11,6 +11,7 @@ namespace OfficeChat {
         // own ink is made transparent and a mirror layer redraws the same text at the box's own character positions,
         // swapping each emoji for the colour picture the picker uses.
         void ColorEmojiMirror(TextBox box,Grid host,Brush ink) {
+            ConfigureClipboardPaste(host);
             var layer=new System.Windows.Controls.Canvas {IsHitTestVisible=false,ClipToBounds=true};
             host.Children.Add(layer);
             box.Foreground=Brushes.Transparent; box.CaretBrush=ink;

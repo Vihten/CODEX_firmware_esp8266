@@ -747,6 +747,20 @@ namespace OfficeChat {
             return button;
         }
 
+        // The sender's figure as the chat rail shows it, from the roster the chat already holds.
+        // An anonymous message or a peer the roster has not seen yet gets a plain figure.
+        FrameworkElement ToastAvatar(JournalEntry msg) {
+            var view=MakeAvatar(28,false);
+            Dictionary<string,object> seat=null;
+            if(!msg.Anonymous && IsPeerId(msg.ConversationKey))
+                seat=liveComposerRoster.Concat(historyComposerRoster).FirstOrDefault(row=>Detail(row,"id")==msg.ConversationKey);
+            if(seat!=null) PaintAvatar(view,msg.Sender,Detail(seat,"color"),Detail(seat,"avatar_style"),Detail(seat,"avatar_palette"));
+            else PaintAvatar(view,msg.Sender,null,"","");
+            JournalId(view.Root,"ToastAvatar");
+            view.Root.IsHitTestVisible=false;
+            return view.Root;
+        }
+
         // The hover rail floats over the card's right edge instead of taking a column of its own,
         // so the picture keeps the full card width.
         FrameworkElement ToastRailShell(StackPanel rail) {
@@ -884,12 +898,22 @@ namespace OfficeChat {
                 window.Close();
             };
             WireToastNavigation((FrameworkElement)window.Content,body,openConversation);
+            // The header reads as part of the card: the sender's avatar and name, with no hover chrome.
+            // It stays a button for the keyboard, which gets the same focus ring as the picture.
             var sender=JournalId(ActionButton(msg.Sender,openConversation),"ToastSender");
             JournalActionFace(sender);sender.Foreground=Ink;
-            sender.Content=new TextBlock{Text=msg.Sender,TextTrimming=TextTrimming.CharacterEllipsis,FontWeight=FontWeights.SemiBold};
+            if(!SystemParameters.HighContrast) sender.Template=ToastImageTemplate.Value;
+            var who=new DockPanel {LastChildFill=true};
+            var avatar=ToastAvatar(msg);
+            avatar.Margin=new Thickness(0,0,8,0);
+            who.Children.Add(avatar);
+            who.Children.Add(new TextBlock{Text=msg.Sender,TextTrimming=TextTrimming.CharacterEllipsis,FontWeight=FontWeights.SemiBold,
+                VerticalAlignment=VerticalAlignment.Center});
+            sender.Content=who;
             sender.ToolTip="Відкрити розмову";
-            sender.HorizontalContentAlignment=HorizontalAlignment.Left;
+            sender.HorizontalContentAlignment=HorizontalAlignment.Stretch;
             sender.BorderThickness=new Thickness(0);sender.Padding=new Thickness(0);
+            header.Margin=new Thickness(0,0,0,2);
             if(msg.Time!=default(DateTimeOffset)) {
                 var stamp=JournalId(JournalLabel(msg.Time.LocalDateTime.ToString("HH:mm",CultureInfo.InvariantCulture),Muted),"ToastTime");
                 stamp.FontSize=12; stamp.VerticalAlignment=VerticalAlignment.Center; stamp.Margin=new Thickness(8,0,0,0);

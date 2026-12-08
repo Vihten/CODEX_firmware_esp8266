@@ -258,6 +258,36 @@ try {
         Check ($report.peers[0].agent_version -ceq $b.AgentVersion -and $report.peers[0].last_error) 'Refreshed diagnostic report'
     }
     Check ((Get-ChatPeerRoster $a).agent_version -ceq $b.AgentVersion) 'Diagnostic version refresh'
+    # Exercise the actual TLS release query and pinned SEND against the same
+    # trusted identity as it reports an old, unknown and supported release.
+    & {
+        . (Join-Path $PSScriptRoot 'agent_update.ps1')
+        . (Join-Path $PSScriptRoot 'agent_chat_ipc.ps1')
+        $noticeId = [guid]::NewGuid().ToString()
+        $notice = @{id=$noticeId;text=(Get-ChatBoardNoticeText)}
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $record = [pscustomobject]@{queued=$now;attention=@{targets=@()}}
+        $ctx = @{Peer=$a;Client=$aId;Online=@{};Bindings=@{}}
+        $ctx.Online[$bId]=$true
+        $ctx.Bindings[$bId]=@{fingerprint=$b.Pin}
+        $savedVersion=$b.AgentVersion
+        try {
+            $b.AgentVersion = '20261208161500'
+            Reject { $a.SendBoardNotice($bId,$b.Pin,$noticeId,$notice.text) } 'receiver downgraded after release probe'
+            foreach ($version in '20261208161500','-','20261208161501') {
+                $b.AgentVersion = $version
+                $target = [pscustomobject]@{id=$bId;pin=$b.Pin;state='pending';started=0L;retry=0L}
+                $record.attention.targets=@($target)
+                Send-ChatTarget $a.MailboxRoot $ctx $notice $record $target "$root/notice-journal.json" $now $now -BoardNotice
+                $expected = switch ($version) { '-' {'pending'} '20261208161500' {'failed'} default {'delivered'} }
+                Check ($target.state -ceq $expected) "Release gate state for $version"
+                Check ([IO.File]::Exists("$root/$bId/inbox/$noticeId.json") -eq ($expected -ceq 'delivered')) "Release gate delivery for $version"
+            }
+            $received = Read-ChatObject "$root/$bId/inbox/$noticeId.json"
+            Check ($received.text.Equals((Get-ChatBoardNoticeText))) 'LAN notice payload changed'
+            [IO.File]::Delete("$root/$bId/inbox/$noticeId.json")
+        } finally { $b.AgentVersion=$savedVersion }
+    }
     # A paused TLS handshake must not occupy every receiver slot.
     $idle = [Net.Sockets.TcpClient]::new()
     try {

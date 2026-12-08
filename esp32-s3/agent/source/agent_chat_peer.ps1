@@ -1194,7 +1194,11 @@ public sealed class PeerWireV1 : IDisposable {
                 Frame(tls,Version,p[1]+"_ACK",id,sender,p[4],p[6],result);
                 return;
             }
-            Require(p.Length==7 && p[1]=="SEND","Invalid message frame");
+            // Older processes reject the extra field, including a rollback between
+            // the pinned INFO1 query and SEND. The inbox still stores ordinary text.
+            bool boardNotice=p.Length==8 && p[7]=="BOARD_NOTICE1" &&
+                String.CompareOrdinal(Release,"20261208161501")>=0;
+            Require((p.Length==7 || boardNotice) && p[1]=="SEND","Invalid message frame");
             var senderName = Decode(p[5]);
             var body = Decode(p[6]);
             CheckMessage(p[4],body);
@@ -1372,12 +1376,21 @@ public sealed class PeerWireV1 : IDisposable {
             }
         }
     }
+    public string AuthenticatedRelease(string recipient,string pin) {
+        IPAddress target;
+        return Exchange(recipient,Guid.NewGuid().ToString(),null,out target,"INFO1",null,pin,1500);
+    }
+    public string SendBoardNotice(string recipient,string pin,string uuid,string body) {
+        IPAddress target;
+        return Exchange(recipient,uuid,body,out target,"SEND_BOARD_NOTICE",null,pin);
+    }
     public Task<string> Probe(string recipient,string pin) {
         Require(pin != null && Regex.IsMatch(pin,@"\A[0-9A-F]{64}\z"),"Invalid diagnostic peer pin");
         return Task.Run(() => {
             IPAddress target;
             try {
-                return Exchange(recipient,Guid.NewGuid().ToString(),null,out target,"INFO1",null,pin);
+                Exchange(recipient,Guid.NewGuid().ToString(),null,out target,"INFO1",null,pin);
+                return "ok";
             } catch (Exception ex) {
                 lock (gate) {
                     Binding b;
@@ -1407,7 +1420,7 @@ public sealed class PeerWireV1 : IDisposable {
     string ExchangeCore(string recipient,string uuid,string body,out IPAddress target,string op,string device,string selectedPin,
                         int timeoutMs,FileStream source,FileOffer offer,Action<string,long> progress=null,BatchTransfer transfer=null,bool preDiagnostics=false) {
         target = null;
-        if (op=="SEND") CheckMessage(uuid,body);
+        if (op=="SEND" || op=="SEND_BOARD_NOTICE") CheckMessage(uuid,body);
         Binding b;
         IPEndPoint endpoint;
         using (var client = new TcpClient(new IPEndPoint(bind,0))) {
@@ -1454,7 +1467,7 @@ public sealed class PeerWireV1 : IDisposable {
                                 if (op=="INFO2") b.Files2=true;
                                 b.Contact = DateTime.UtcNow.ToString("o");
                             }
-                            return "ok";
+                            return info[5];
                         }
                         if (op=="FILE1") {
                             Require(pin==b.Pin,"Attachment recipient binding changed");
@@ -1471,7 +1484,7 @@ public sealed class PeerWireV1 : IDisposable {
                             if (progress!=null) progress("receipt",offer.size);
                             return uuid;
                         }
-                        if (op!="SEND") {
+                        if (op!="SEND" && op!="SEND_BOARD_NOTICE") {
                             Frame(tls,Version,op,id,recipient,uuid,B64(name),device);
                             var reply = ReadFrame(tls);
                             Require(reply.Length==7 && reply[0]==Version && reply[1]==op+"_ACK" && reply[2]==recipient &&
@@ -1480,7 +1493,9 @@ public sealed class PeerWireV1 : IDisposable {
                                 reply[6]==(op=="CHIME" ? "QUEUED" : "ELIGIBLE")),"Invalid chime receipt");
                             return reply[6];
                         }
-                        Frame(tls,Version,"SEND",id,recipient,uuid,B64(name),B64(body));
+                        if (op=="SEND_BOARD_NOTICE")
+                            Frame(tls,Version,"SEND",id,recipient,uuid,B64(name),B64(body),"BOARD_NOTICE1");
+                        else Frame(tls,Version,"SEND",id,recipient,uuid,B64(name),B64(body));
                         var ack = ReadFrame(tls);
                         Require(ack.Length==5 && ack[0]==Version && ack[1]=="ACK" &&
                             ack[2]==recipient && ack[3]==id && ack[4]==uuid, "Invalid peer receipt");

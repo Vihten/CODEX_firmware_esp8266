@@ -2571,6 +2571,7 @@ function Get-UnreadJournalIds {
             if ($folder -eq 'inbox') {
                 try { $m = Read-ChatJson $f.FullName } catch { continue }
                 if ($m.id -ne $f.BaseName -or !$m.sender_id -or !$m.sender_name -or $m.text -isnot [string]) { continue }
+                if (Test-ChatBoardNotice $m) { continue }
             }
             $ids[$f.BaseName] = $true
         }

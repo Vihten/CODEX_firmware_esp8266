@@ -469,6 +469,8 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
     $json = ConvertTo-Json -InputObject $snapshot -Depth 5 -Compress
     $active = $working -or ($rows.ai_working -contains $true)
     $refresh = $active -and (!$Context.RosterClock -or $Context.RosterClock.Elapsed.TotalSeconds -ge 8)
+    # Idle rosters also serve as the live selection lease for board notices.
+    $refresh = $refresh -or ($Context.RosterClock -and $Context.RosterClock.Elapsed.TotalSeconds -ge 20)
     if ($json -cne $Context.LastSnapshot -or $refresh) {
         Write-AgentDurable (Join-Path $Root 'roster.json') ($chatUtf8.GetBytes($json))
         $Context.LastSnapshot = $json
@@ -1023,11 +1025,11 @@ function New-ChatDelivery($Context,$Message,$Legacy) {
     $record
 }
 
-function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now) {
+function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now,$Queued=$Record.queued,[switch]$BoardNotice) {
     if ($Target.state -cne 'pending' -or ($Context.Stop -and $Context.Stop.WaitOne(0))) { return }
     if ($Target.started -and ($Now -lt $Target.started -or $Now - $Target.started -ge 590)) {
         $Target.state = 'uncertain'
-    } elseif (-not $Target.started -and ($Now -lt $Record.queued -or $Now - [Math]::Max([long]$Record.queued,[long]$Target.requeued) -ge 86400)) {
+    } elseif (-not $Target.started -and ($Now -lt $Queued -or $Now - [Math]::Max([long]$Queued,[long]$Target.requeued) -ge 86400)) {
         $Target.state = 'failed'
     } elseif ($Now -lt $Target.retry) { return }
     else {
@@ -1056,6 +1058,7 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now) 
                     if ($board) {
                         $reply = Invoke-ChatRest $Context send $Message.id 'board' $Message.text
                         if ($reply.ok -isnot [bool] -or -not $reply.ok) { throw 'Invalid board receipt' }
+                        $Target | Add-Member NoteProperty acknowledged ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) -Force
                         if ($null -ne $Context.DisplayQueue) {
                             $Context.PendingDisplay[$Message.id] = @{
                                 Device=$Context.Device; Boot=$Context.Boot; Clock=[Diagnostics.Stopwatch]::StartNew()
@@ -1075,6 +1078,19 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now) 
                                 if ($phase -cne 'receipt') { try { Write-ChatObject $Journal $Record } catch {} }
                             }
                             $receipt = Send-ChatPeerAttachment $Context.Peer $Target.id $Message.id $Message.AttachmentPath $a.name $a.size $a.sha256 $Message.text $progress
+                        } elseif ($BoardNotice) {
+                            # Query the selected certificate over TLS at dispatch. Discovery
+                            # hints and previously cached release numbers cannot authorize a nudge.
+                            $release = $Context.Peer.AuthenticatedRelease($Target.id,$Target.pin)
+                            if ($release -isnot [string] -or $release -cnotmatch '\A[0-9]{14}\z') { return }
+                            $clock = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                            if ([string]::CompareOrdinal($release,'20261208161501') -lt 0 -or
+                                $clock -lt $Queued -or $clock - $Queued -ge 60) {
+                                $Target.state = 'failed'
+                                Write-ChatObject $Journal $Record
+                                return
+                            }
+                            $receipt = $Context.Peer.SendBoardNotice($Target.id,$Target.pin,$Message.id,$Message.text)
                         } else {
                             $receipt = Send-ChatPeerMessage $Context.Peer $Target.id $Message.id $Message.text
                         }
@@ -1103,6 +1119,15 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now) 
         }
     }
     Write-ChatObject $Journal $Record
+}
+
+function Get-ChatBoardNoticeText {
+    [string][char]0x2063 + '⟦b⟧' + [char]0x2063 + 'Зверніть увагу на табло'
+}
+
+function Test-ChatBoardNotice($message) {
+    !$message.attachment -and !$message.attachments -and
+        [string]::Equals($message.text,(Get-ChatBoardNoticeText),[StringComparison]::Ordinal)
 }
 
 function Send-ChatBoardDraft($Root,$Context,$Message,$Record) {
@@ -1233,7 +1258,7 @@ function Invoke-ChatBoardCycle($Root,$EndpointPath,$Context) {
             $msg = Read-ChatObject $file
             if ($msg.id -cnotmatch $chatUuid -or $msg.id -cne [IO.Path]::GetFileNameWithoutExtension($file) -or
                 $msg.recipient_ids -cnotcontains 'board') { continue }
-            $record = Read-ChatObject (Join-Path $Root "deliveries/$($msg.id).json")
+            $record = Read-ChatObject (Join-Path $Root "deliveries/$($msg.id).json") 2MB
             $Context.Endpoint = $null
             try { $Context.Endpoint = Get-ChatEndpoint $EndpointPath } catch {}
             Send-ChatBoardDraft $Root $Context $msg $record
@@ -1581,9 +1606,31 @@ function Send-ChatOutbox($Root,$Context) {
                     ($progress.targets[0].state -ceq 'delivered' -or [long]$progress.targets[0].generation -eq [long]$board.generation) -and
                     $progress.targets[0].state -cin @('delivered','uncertain','failed')) {
                     $board.state = $progress.targets[0].state
+                    if ($board.state -ceq 'delivered' -and $record.attention) {
+                        $board | Add-Member NoteProperty acknowledged ([long]$progress.targets[0].acknowledged) -Force
+                    }
                     Write-ChatObject $journal $record
                 }
             }
+        }
+        # The parent journal commits both sets of receipts. Keep its outbox trigger
+        # until every released notice has either a receipt or a terminal state.
+        if ($board.state -ceq 'delivered' -and $record.attention) {
+            $notice = @{id=$record.attention.id;text=(Get-ChatBoardNoticeText)}
+            foreach ($target in $record.attention.targets) {
+                if ($target.state -cne 'pending') { continue }
+                $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                $released = [long]$board.acknowledged
+                if ($released -le 0 -or $now -lt $released -or $now - $released -ge 60 -or
+                    $target.id -cnotmatch '\A[0-9A-F]{8}\z' -or $target.id -ceq $Context.Client -or
+                    $target.pin -cnotmatch '\A[0-9A-F]{64}\z' -or $target.pin -ceq $Context.Peer.Pin) {
+                    $target.state = 'failed'
+                    Write-ChatObject $journal $record
+                    continue
+                }
+                Send-ChatTarget $Root $Context $notice $record $target $journal $now $released -BoardNotice
+            }
+            if ($record.attention.targets.state -ccontains 'pending') { continue }
         }
         if ($record.targets.state -ccontains 'pending') { continue }
         if (@($record.targets | Where-Object state -cne 'delivered').Count) {

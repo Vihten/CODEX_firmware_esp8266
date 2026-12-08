@@ -55,6 +55,9 @@ namespace OfficeChat {
         StackPanel composerRoster;
         ToggleButton composerAll;
         CheckBox composerBoard;
+        Button composerAttention;
+        ContextMenu attentionMenu;
+        readonly Dictionary<string,string> attentionRecipients=new Dictionary<string,string>(StringComparer.Ordinal);
         Button composerSend, composerClear, composerAttach, composerResume;
         TransferIndicator composerAttachIndicator;
         Border composerAttachDock, composerFieldFrame;
@@ -798,6 +801,10 @@ namespace OfficeChat {
             composerBoard.Checked+=changeBoard;
             composerBoard.Unchecked+=changeBoard;
             footer.Children.Add(composerBoard);
+            composerAttention=ComposerLink("Сповістити…",OpenAttentionMenu);
+            ComposerId(composerAttention,"BoardAttention");
+            composerAttention.HorizontalAlignment=HorizontalAlignment.Left;
+            footer.Children.Add(composerAttention);
             composerSend=ActionButton("Надіслати",SendComposer);
             ComposerId(composerSend,"SendMessage");
             AutomationProperties.SetAcceleratorKey(composerSend,"Enter");
@@ -947,6 +954,14 @@ namespace OfficeChat {
                         if (slot.Length>0) pinnedDesks[id]=slot;
                     }
                 }
+                attentionRecipients.Clear();
+                if (composerSelection.ContainsKey("board")) {
+                    foreach (var row in DetailRows(data,"attention_recipients")) {
+                        string id=Detail(row,"id"), pin=Detail(row,"fingerprint");
+                        if (IsPeerId(id) && id!=rosterSelfId && ValidComposerIdentity(id,pin))
+                            attentionRecipients[id]=pin;
+                    }
+                }
                 composerSources.Clear();
                 composerFiles.Children.Clear();
                 var sources=DetailRows(data,"attachments").ToList();
@@ -965,7 +980,7 @@ namespace OfficeChat {
                 var peers=composerSelection.Keys.Where(id=>id!="board").ToArray();
                 string saved=Detail(data,"conversation_id");
                 mapSubset=peers.Length>1 && saved!="all";
-                draftConversation=saved=="all" || (peers.Length==1 && saved==peers[0]) ? saved :
+                draftConversation=(saved=="board" && peers.Length==0 && composerSelection.ContainsKey("board")) || saved=="all" || (peers.Length==1 && saved==peers[0]) ? saved :
                     peers.Length==1 ? peers[0] : "";
                 ConversationId=draftConversation;
                 if (showingMap) mapExpanded=HasComposerDraft() || composerSelection.Count>0;
@@ -987,7 +1002,7 @@ namespace OfficeChat {
         }
 
         bool HasComposerDraft() {
-            return composerText.Text.Length>0 || composerSources.Count>0 || !String.IsNullOrEmpty(composerOrigin);
+            return attentionRecipients.Count>0 || composerText.Text.Length>0 || composerSources.Count>0 || !String.IsNullOrEmpty(composerOrigin);
         }
 
         bool CanEditConversation() {
@@ -996,6 +1011,7 @@ namespace OfficeChat {
 
         void BindComposerTargets(string id) {
             draftConversation=id;
+            attentionRecipients.Clear();
             pinnedDesks.Clear();
             mapSubset=false;
             composerSelection.Clear();
@@ -1015,6 +1031,7 @@ namespace OfficeChat {
         void ParkDraftFor(string id) {
             if (!HasComposerDraft() || !String.IsNullOrEmpty(composerOrigin)) return;
             string key=mapSubset ? MapDraftKey : draftConversation;
+            if (String.IsNullOrEmpty(key) && composerSelection.ContainsKey("board")) key="board";
             if (String.IsNullOrEmpty(key) || key==id) return;
             parkedDrafts[key]=ComposerSnapshot();
             ConversationId=id;
@@ -1140,6 +1157,63 @@ namespace OfficeChat {
                 (hasFile ? composerSources.All(f=>f.Available) : !String.IsNullOrWhiteSpace(body));
             composerReload.Visibility=!composerLoaded && !composerBusy ? Visibility.Visible : Visibility.Collapsed;
             UpdateMapControls();
+            UpdateAttentionControls(editable);
+        }
+
+        bool EligibleForAttention(ComposerSeat seat) {
+            return composerRosterReady && seat.Eligible && IsPeerId(seat.Id) && seat.Id!=rosterSelfId;
+        }
+
+        bool MatchesAttentionPin(string id,string pin) {
+            return composerSeats.Any(s=>s.Id==id && s.Pin==pin && EligibleForAttention(s));
+        }
+
+        void UpdateAttentionControls(bool editable) {
+            bool board=composerSelection.ContainsKey("board");
+            if (!board) attentionRecipients.Clear();
+            if (IsPeerId(rosterSelfId)) attentionRecipients.Remove(rosterSelfId);
+            composerAttention.Visibility=board ? Visibility.Visible : Visibility.Collapsed;
+            composerAttention.IsEnabled=editable && (attentionRecipients.Count>0 || composerSeats.Any(EligibleForAttention));
+            if ((!board || !editable) && attentionMenu!=null) attentionMenu.IsOpen=false;
+            composerAttention.Content="Сповістити… ("+attentionRecipients.Count+")";
+            AutomationProperties.SetName(composerAttention,(string)composerAttention.Content);
+            if (attentionRecipients.Any(p=>!MatchesAttentionPin(p.Key,p.Value))) {
+                composerSend.IsEnabled=false;
+                composerBindingHint.Text="Перевірте список сповіщень: отримувач недоступний або його прив’язка змінилася.";
+                composerBindingHint.Visibility=Visibility.Visible;
+            }
+        }
+
+        void OpenAttentionMenu() {
+            if (!composerAttention.IsEnabled || !composerSelection.ContainsKey("board")) return;
+            attentionMenu=new ContextMenu {PlacementTarget=composerAttention,Placement=PlacementMode.Bottom};
+            foreach (var seat in composerSeats.Where(EligibleForAttention)) {
+                string id=seat.Id, pin=seat.Pin, selectedPin;
+                bool selected=attentionRecipients.TryGetValue(id,out selectedPin);
+                var item=new MenuItem {Header=seat.Name,IsCheckable=true,IsChecked=selected && selectedPin==pin,
+                    IsEnabled=!selected || selectedPin==pin,StaysOpenOnClick=true};
+                ComposerId(item,"BoardAttention_"+id);
+                item.Click+=delegate {
+                    if (!CanEditConversation() || !composerSelection.ContainsKey("board") || !MatchesAttentionPin(id,pin)) {
+                        attentionMenu.IsOpen=false;
+                        return;
+                    }
+                    if (item.IsChecked) attentionRecipients[id]=pin;
+                    else attentionRecipients.Remove(id);
+                    ComposerEdited();
+                };
+                attentionMenu.Items.Add(item);
+            }
+            if (attentionRecipients.Any(p=>!MatchesAttentionPin(p.Key,p.Value))) {
+                var remove=new MenuItem {Header="Зняти вибір недоступних отримувачів"};
+                remove.Click+=delegate {
+                    foreach (var pair in attentionRecipients.ToArray())
+                        if (!MatchesAttentionPin(pair.Key,pair.Value)) attentionRecipients.Remove(pair.Key);
+                    ComposerEdited();
+                };
+                attentionMenu.Items.Add(remove);
+            }
+            attentionMenu.IsOpen=true;
         }
 
         string ComposerSnapshot(string prefix="") {
@@ -1149,6 +1223,8 @@ namespace OfficeChat {
                 {"attachments",composerSources.Select(f=>new {f.Path,f.Name,f.Kind}).ToArray()},
                 {"recovered_id",composerOrigin},{"delivery_id",composerDelivery}
             };
+            if (composerSelection.ContainsKey("board") && attentionRecipients.Count>0)
+                data["attention_recipients"]=attentionRecipients.Select(p=>new {id=p.Key,fingerprint=p.Value}).ToArray();
             return new JavaScriptSerializer().Serialize(data);
         }
 
@@ -1366,6 +1442,7 @@ namespace OfficeChat {
         void ResetComposerDraft() {
             composerApplying=true;
             try {
+                attentionRecipients.Clear();
                 composerText.Clear();
                 SetComposerContext("","","",false);
                 composerSelection.Clear();

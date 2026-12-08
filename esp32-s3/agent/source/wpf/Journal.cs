@@ -67,7 +67,7 @@ namespace OfficeChat {
             public string QuoteId="", QuoteLine="", ForwardFrom="";
             public string[] States;
             public JournalItem[] Items;
-            public bool Unread, HasFile, CanReply, MissingText, Anonymous, Urgent;
+            public bool Unread, HasFile, CanReply, MissingText, Anonymous, Urgent, BoardNotice;
             public DateTimeOffset Time;
 
             public JournalEntry(Dictionary<string,object> row) {
@@ -79,6 +79,9 @@ namespace OfficeChat {
                 var mark = ReactionMark.Match(Text);
                 if (mark.Success) Text = Text.Substring(mark.Length);
                 Text = StripFlags(Text,out Anonymous,out Urgent);
+                string noticeHeader=BoardNoticeMark+BoardNoticeTitle;
+                BoardNotice=Text==noticeHeader;
+                if(BoardNotice) Text=Text.Substring(BoardNoticeMark.Length);
                 Text = StripContext(Text,out QuoteId,out QuoteLine,out ForwardFrom);
                 // The real author stays hidden everywhere: name, avatar, and the chat a click opens.
                 if (Anonymous && !Yes(row,"outgoing")) { Sender = "Анонім"; ConversationKey = AnonThread; }
@@ -910,6 +913,23 @@ namespace OfficeChat {
             return button;
         }
 
+        const string BoardNoticeMark="\u2063⟦b⟧\u2063";
+        const string BoardNoticeTitle="Зверніть увагу на табло";
+
+        void ShowBoardNoticeContents(Window window) {
+            var layout=new DockPanel {Margin=new Thickness(12,8,8,8)};
+            var close=ToastRailButton("Закрити",MaterialIcons.Close,"ToastClose",window.Close);
+            close.VerticalAlignment=VerticalAlignment.Top;
+            DockPanel.SetDock(close,Dock.Right);
+            layout.Children.Add(close);
+            var title=JournalId(JournalLabel(BoardNoticeTitle,Ink),"BoardNoticeTitle");
+            title.FontWeight=FontWeights.SemiBold;
+            title.VerticalAlignment=VerticalAlignment.Center;
+            layout.Children.Add(title);
+            window.Content=ToastFrame(layout);
+            PresentToast(window);
+        }
+
         void ShowInboxToast(JournalEntry msg) {
             if(msg.Urgent) { ShowUrgentBanner(msg); return; }
             var window=MakeWindow(msg.Sender,320,100);
@@ -919,6 +939,11 @@ namespace OfficeChat {
             window.AllowsTransparency=true;window.Background=Brushes.Transparent;
             window.WindowStartupLocation=WindowStartupLocation.Manual;
             JournalId(window,"IncomingToast");
+            if(msg.BoardNotice && !msg.HasFile && msg.Items.Length==0) {
+                window.Title=BoardNoticeTitle;
+                ShowBoardNoticeContents(window);
+                return;
+            }
             var content=new StackPanel();
             var layout=new Grid {Margin=new Thickness(12,10,12,12)};
             layout.Children.Add(new ScrollViewer {Content=content,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,

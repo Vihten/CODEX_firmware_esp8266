@@ -113,6 +113,7 @@ function Test-WpfBoundPeer($peer) {
 }
 
 function Test-WpfReplySender($message) {
+    if (Test-ChatBoardNotice $message) { return $false }
     if ($message.sender_id -cnotmatch '\A[0-9A-F]{8}\z') { return $false }
     try {
         Assert-AgentPlainPath (Join-Path $MailboxRoot 'roster.json')
@@ -134,7 +135,7 @@ function Get-WpfIncoming($id) {
 }
 
 function New-WpfDraft {
-    @{version=1;conversation_id='';text='';recipients=@();attachment=$null;attachments=@();recovered_id=$null;delivery_id=$null;sending_id=$null}
+    @{version=1;conversation_id='';text='';recipients=@();attention_recipients=@();attachment=$null;attachments=@();recovered_id=$null;delivery_id=$null;sending_id=$null}
 }
 
 function ConvertTo-WpfDraft($value) {
@@ -156,6 +157,18 @@ function ConvertTo-WpfDraft($value) {
         }
         $recipient
     })
+    if ($null -ne $value.attention_recipients) {
+        $selection = $value.attention_recipients
+        if ($selection -isnot [array] -or $selection.Count -gt 64 -or
+            ($selection.Count -and !$seenIds['board'])) { throw 'Некоректний список отримувачів сповіщення про табло.' }
+        $noticeIds = @{}
+        $draft.attention_recipients = @(foreach ($r in $selection) {
+            if ($r.id -isnot [string] -or $r.id -cnotmatch '\A[0-9A-F]{8}\z' -or $noticeIds[$r.id] -or
+                !(Test-PeerFingerprint $r.fingerprint)) { throw 'Некоректний отримувач сповіщення про табло.' }
+            $noticeIds[$r.id] = $true
+            @{id=$r.id;fingerprint=$r.fingerprint}
+        })
+    }
     if ($value.conversation_id) {
         if ($value.conversation_id -isnot [string] -or $value.conversation_id -cnotmatch '\A(?:all|board|[0-9A-F]{8})\z') {
             throw 'Некоректна розмова.'
@@ -259,6 +272,7 @@ function Read-WpfDraft {
                 $draft.delivery_id = $origin
                 $draft.recovered_id = $null
                 $draft.recipients = @()
+                $draft.attention_recipients = @()
                 $original = $record
                 if ($record.text -isnot [string]) {
                     foreach ($folder in 'failed','outbox') {
@@ -278,7 +292,7 @@ function Read-WpfDraft {
             }
         }
         if ($draft.recovered_id -and ![IO.File]::Exists((Join-Path $MailboxRoot "failed/$origin.json"))) {
-            $draft.recovered_id=$null; $draft.recipients=@()
+            $draft.recovered_id=$null; $draft.recipients=@(); $draft.attention_recipients=@()
         }
     }
     $draft
@@ -437,6 +451,18 @@ function Send-WpfEnvelope($draft,$stage,$replyTo) {
     $msg = Read-ChatObject (Join-Path $prep "$id.json") 2MB
     $endpoint = if ($ids -ccontains 'board') { Get-WpfControllerEndpoint }
     $record = New-ChatDelivery @{Client=$client;Bindings=$bindings;Endpoint=$endpoint} $msg $false
+    if ($draft.attention_recipients.Count) {
+        if ($map.activity_expires_ms -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) { throw 'Оновіть список отримувачів.' }
+        $noticeIds = @(foreach ($r in $draft.attention_recipients) {
+            $match = @($map.seats | Where-Object { $_.enabled -and $_.id -ceq $r.id -and $_.fingerprint -ceq $r.fingerprint })
+            if ($r.id -ceq $client -or $match.Count -ne 1) { throw 'Перевірте отримувачів сповіщення про табло.' }
+            $bindings[$r.id] = $match[0]
+            $r.id
+        })
+        $notice = @{id=[guid]::NewGuid().ToString();recipient_ids=$noticeIds;text=(Get-ChatBoardNoticeText)}
+        $delivery = New-ChatDelivery @{Client=$client;Bindings=$bindings} $notice $false
+        $record | Add-Member NoteProperty attention @{id=$delivery.id;targets=$delivery.targets}
+    }
     $now = [DateTimeOffset]::UtcNow
     $record.queued = $now.ToUnixTimeSeconds()
     $record | Add-Member NoteProperty queued_ms $now.ToUnixTimeMilliseconds()
@@ -658,6 +684,7 @@ function Get-WpfJournal {
         !(($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) })
     $messages = foreach ($m in (Get-JournalMessages $files $null)) {
         $outgoing = $m.id.StartsWith('sent-')
+        if (!$outgoing -and (Test-ChatBoardNotice $m)) { continue }
         if ($outgoing) {
             for ($index=0; $index -lt $m.targets.Count; $index++) {
                 if ($m.targets[$index].state -ceq 'cancelled') { $m.status[$index] = "$($m.targetNames[$index]) — скасовано" }
@@ -794,6 +821,9 @@ function Get-WpfNextInbox {
         $id = $file.BaseName
         if ($id -cnotmatch $chatUuid -or [IO.File]::Exists((Join-Path $MailboxRoot "seen/$id.json"))) { continue }
         try { $m = Get-WpfIncoming $id } catch { continue }
+        if (Test-ChatBoardNotice $m) {
+            return @{message=@{id=$id;conversation_id='board';text=$m.text;can_reply=$false;has_file=$false;items=@()}}
+        }
         $hasFile = Test-ChatAttachmentDescriptor $m.attachment
         return @{message=@{id=$id;conversation_id=(Get-WpfConversationId $id @($m.sender_id));sender_name=$m.sender_name;text=$m.text;has_file=[bool]($hasFile -or $m.attachments);items=@(Get-WpfReceivedItems $m)
             attachment_size=$(if ($hasFile) { [long]$m.attachment.size } else { $null });attachment_name=$(if ($hasFile) {$m.attachment.name});can_reply=(Test-WpfReplySender $m)}}
@@ -954,12 +984,12 @@ function Invoke-WpfChatAction {
             'UnreadCount' { $data = @{count=(Get-UnreadJournalIds).Count} }
             'InboxNext' { $data = Get-WpfNextInbox }
             'InboxShown' {
-                $null = Get-WpfIncoming $first
+                $m = Get-WpfIncoming $first
                 $inbox = Join-Path $MailboxRoot "inbox/$first.json"
                 $seen = Join-Path $MailboxRoot "seen/$first.json"
                 Assert-AgentPlainPath $seen
                 if (![IO.File]::Exists($seen)) {
-                    if (![IO.File]::Exists((Join-Path $MailboxRoot "read/$first.json"))) {
+                    if (!(Test-ChatBoardNotice $m) -and ![IO.File]::Exists((Join-Path $MailboxRoot "read/$first.json"))) {
                         $ticket = Join-Path $MailboxRoot "unread/$first.json"
                         Assert-AgentPlainPath $ticket
                         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($ticket))
@@ -974,7 +1004,7 @@ function Invoke-WpfChatAction {
                 $ticket = Join-Path $MailboxRoot "unread/$first.json"
                 Assert-AgentPlainPath $mark
                 Assert-AgentPlainPath $ticket
-                if (![IO.File]::Exists($mark) -and (Test-WpfSignalPeer $message.sender_id $message.sender_fingerprint)) {
+                if (![IO.File]::Exists($mark) -and !(Test-ChatBoardNotice $message) -and (Test-WpfSignalPeer $message.sender_id $message.sender_fingerprint)) {
                     $queue = Join-Path $MailboxRoot "read-outgoing/$first.json"
                     Assert-AgentPlainPath $queue
                     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($queue))

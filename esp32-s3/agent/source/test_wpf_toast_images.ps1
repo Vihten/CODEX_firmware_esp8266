@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-param([string]$PreviewPath,[string]$HoverPath,[string]$Fixture)
+param([string]$PreviewPath,[string]$HoverPath,[string]$BoardPreviewPath,[string]$Fixture)
 
 $ErrorActionPreference='Stop'
 if (!$Fixture) {
@@ -12,6 +12,7 @@ if (!$Fixture) {
         [IO.File]::WriteAllBytes((Join-Path $stage 'OfficeChat.exe'),[Convert]::FromBase64String($encoded))
         $options=@()
         if ($PreviewPath) { $options=@('-PreviewPath',[IO.Path]::GetFullPath($PreviewPath)) }
+        if ($BoardPreviewPath) { $options+=@('-BoardPreviewPath',[IO.Path]::GetFullPath($BoardPreviewPath)) }
         if ($HoverPath) { $options+=@('-HoverPath',[IO.Path]::GetFullPath($HoverPath)) }
         & powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File $PSCommandPath -Fixture $stage @options
         if ($LASTEXITCODE) { throw "Toast PNG fixture failed ($LASTEXITCODE)" }
@@ -322,6 +323,29 @@ try {
         Check-NoConversation
         $menu.IsOpen=$false
     }
+    $toast.Close()
+    $sep=[string][char]0x2063
+    $noticeId=[guid]::NewGuid().ToString()
+    Write-Json (Join-Path $mailbox "inbox/$noticeId.json") @{id=$noticeId;sender_id=$peer.id;sender_name=$peer.name;
+        sender_fingerprint=$peer.fingerprint;text=($sep+'⟦b⟧'+$sep+'Зверніть увагу на табло')}
+    $app.PollInbox()
+    $toast=$type.GetField('inboxToast','Instance,NonPublic').GetValue($app)
+    $toast.UpdateLayout()
+    Check ($toast.Title -ceq 'Зверніть увагу на табло' -and $toast.ActualHeight -lt 110) 'Board notice must be compact'
+    Check ((FindControl $toast 'BoardNoticeTitle').Text -ceq $toast.Title) 'Missing generic board notice'
+    Check (!(FindControl $toast 'ToastSender') -and !(FindControl $toast 'ToastReply')) 'Board notice exposed sender controls'
+    Check-NoConversation
+    if ($BoardPreviewPath) { Wait-For { $toast.Content.Opacity -eq 1 } 'Notice did not settle'; Save-Png (Capture) $BoardPreviewPath }
+    $toast.Close()
+    $probe=[PowerShell]::Create()
+    try {
+        $probe.Runspace=$rs
+        $null=$probe.AddScript({param($id) @((Get-WpfJournal).messages | Where-Object id -ceq $id).Count }).AddArgument($noticeId)
+        $result=@($probe.Invoke())
+        Check (!$probe.HadErrors -and $result.Count -eq 1 -and $result[0] -eq 0) 'Board notice leaked into history'
+        Check (!(Test-Path (Join-Path $mailbox "unread/$noticeId.json"))) 'Notice added an unread badge'
+    } finally { $probe.Dispose() }
+    'PASS compact board notice without message copy or unread ticket'
     'PASS image metadata, corrupt fallback, rendered pixels, resize, idle and hover hits, keyboard traversal and independent clicks'
 } finally {
     if ($toast -and $toast.IsVisible) { $toast.Close() }

@@ -55,6 +55,8 @@ class Relay(BaseHTTPRequestHandler):
             result = {"self_id": client, "agents": [
                 {"id": "board", "name": "Board", "online": True},
                 {"id": "AABBCCDD", "name": "Fixture", "online": True}]}
+            if mode.startswith("speed-"):
+                result["board_scroll_speed"] = True
         elif op == "inbox":
             result = {"messages": []}
             if mode in ("delivery", "ackfail"):
@@ -69,10 +71,12 @@ class Relay(BaseHTTPRequestHandler):
                 self.send_error(503)
                 return
         elif op == "send":
-            if body != "test\n\u2603\ufe0f\U0001f602\U0001f642\U0001f44d\u2705\U0001f44b\u2764\ufe0f\U0001f389" or to != "board":
+            expected_to = {"speed-400": "board@400", "speed-lost": "board@400",
+                           "speed-50": "board@50"}.get(mode, "board")
+            if body != "test\n\u2603\ufe0f\U0001f602\U0001f642\U0001f44d\u2705\U0001f44b\u2764\ufe0f\U0001f389" or to != expected_to:
                 self.send_error(400)
                 return
-            if mode == "uncertain":
+            if mode in ("uncertain", "speed-lost"):
                 self.send_error(503)
                 return
         else:
@@ -83,7 +87,7 @@ class Relay(BaseHTTPRequestHandler):
             data = "x" * 8193
         self.send_response(200)
         self.send_header("Content-Length", str(len(data.encode())))
-        if op != "state" and mode != "unsigned":
+        if op != "state" and mode != "unsigned" and not (mode == "speed-unsigned" and op == "roster"):
             self.send_header("X-Chat-Reply", mac("\n".join(["LFCHAT1-REPLY", current_boot, client, seq, data])))
         self.end_headers()
         self.wfile.write(data.encode())

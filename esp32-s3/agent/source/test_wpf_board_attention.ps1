@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-param([string]$TestExe)
+param([string]$TestExe,[string]$ScreenshotDirectory)
 $ErrorActionPreference='Stop'
 if (!$TestExe) {
     $stage=[IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('attention-test-'+[guid]::NewGuid()))).FullName
@@ -10,7 +10,8 @@ if (!$TestExe) {
         if (!$encoded) {throw 'Missing packed WPF executable'}
         $exe=Join-Path $stage 'OfficeChat.exe'
         [IO.File]::WriteAllBytes($exe,[Convert]::FromBase64String($encoded))
-        & powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File $PSCommandPath -TestExe $exe
+        $capture = if ($ScreenshotDirectory) { @('-ScreenshotDirectory',$ScreenshotDirectory) } else { @() }
+        & powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File $PSCommandPath -TestExe $exe @capture
         if ($LASTEXITCODE) {throw "Composer test failed ($LASTEXITCODE)"}
     } finally {
         [IO.Directory]::Delete($stage,$true)
@@ -32,6 +33,24 @@ $serializer=[Web.Script.Serialization.JavaScriptSerializer]::new()
 function Data($value) {$serializer.DeserializeObject(($value | ConvertTo-Json -Depth 8 -Compress))}
 function Snapshot { (Invoke-Composer ComposerSnapshot @('')) | ConvertFrom-Json }
 function Click($button) {$button.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Primitives.ButtonBase]::ClickEvent))}
+function Control($node,$id) {
+    if ([Windows.Automation.AutomationProperties]::GetAutomationId($node) -ceq $id) { return $node }
+    for ($i=0; $i -lt [Windows.Media.VisualTreeHelper]::GetChildrenCount($node); $i++) {
+        $found=Control ([Windows.Media.VisualTreeHelper]::GetChild($node,$i)) $id
+        if ($null -ne $found) {return $found}
+    }
+}
+function Capture($window,$name) {
+    if (!$ScreenshotDirectory) {return}
+    [void][IO.Directory]::CreateDirectory($ScreenshotDirectory)
+    $surface=$window.Content
+    $bitmap=[Windows.Media.Imaging.RenderTargetBitmap]::new([int]$surface.ActualWidth,[int]$surface.ActualHeight,96,96,[Windows.Media.PixelFormats]::Pbgra32)
+    $bitmap.Render($surface)
+    $encoder=[Windows.Media.Imaging.PngBitmapEncoder]::new()
+    $encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bitmap))
+    $stream=[IO.File]::Create((Join-Path $ScreenshotDirectory $name))
+    try { $encoder.Save($stream) } finally { $stream.Dispose() }
+}
 try {
     Invoke-Composer BuildComposer
     # Keep the reflection harness local to the sender controls.
@@ -46,6 +65,64 @@ try {
     function Publish {Invoke-Composer ApplyComposerRoster @((Data $roster))}
     Publish
     Invoke-Composer SelectConversation @('board')
+    $window.ShowInTaskbar=$false
+    $window.WindowStartupLocation='Manual'
+    $window.Left=-24000
+    $window.Show()
+    $window.UpdateLayout()
+    $gain=Control $window 'BoardSettingsButton'
+    $gain.IsChecked=$true
+    $window.UpdateLayout()
+    $slider=Control $window 'BoardVolumeSlider'
+    $percent=Control $window 'BoardVolumePercent'
+    $path=Join-Path $app.Root 'board-chime-volume.txt'
+    Check ($slider.Value -eq 200 -and $percent.Text -ceq '200%' -and !(Test-Path $path)) 'Default gain or read-only opening failed'
+    Check ($slider.Focusable -and [Windows.Automation.AutomationProperties]::GetName($slider) -and $slider.Minimum -eq 0 -and $slider.Maximum -eq 400) 'Inaccessible gain range'
+    $speed=Control $window 'BoardTextSpeedSlider'
+    $speedPercent=Control $window 'BoardTextSpeedPercent'
+    $speedPath=Join-Path $app.Root 'board-text-speed.txt'
+    Check ($gain.ToolTip -ceq 'Параметри табло' -and [Windows.Automation.AutomationProperties]::GetName($gain) -ceq $gain.ToolTip) 'Entrypoint must describe both settings'
+    Check ($speed.Focusable -and [Windows.Automation.AutomationProperties]::GetName($speed) -ceq 'Швидкість тексту на табло') 'Speed accessibility'
+    Check ($speed.Minimum -eq 50 -and $speed.Maximum -eq 400 -and $speed.Value -eq 100 -and $speedPercent.Text -ceq '100%' -and !(Test-Path $speedPath)) 'Default text speed'
+    Capture $window 'board-settings.png'
+    [Windows.Controls.Slider]::MinimizeValue.Execute($null,$speed)
+    Check ([IO.File]::ReadAllText($speedPath) -ceq '50' -and $speedPercent.Text -ceq '50%') 'Minimum text speed'
+    [Windows.Controls.Slider]::MaximizeValue.Execute($null,$speed)
+    Check ([Convert]::ToBase64String([IO.File]::ReadAllBytes($speedPath)) -ceq 'NDAw' -and !(Test-Path $path)) 'Speed changed volume or file format'
+    [Windows.Controls.Slider]::DecreaseSmall.Execute($null,$speed)
+    Check ([IO.File]::ReadAllText($speedPath) -ceq '399') 'Keyboard speed adjustment'
+    [Windows.Controls.Slider]::MinimizeValue.Execute($null,$slider)
+    Check ([IO.File]::ReadAllText($path) -ceq '0' -and $percent.Text -ceq '0%') 'Keyboard mute failed'
+    [Windows.Controls.Slider]::MaximizeValue.Execute($null,$slider)
+    Check ([Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -ceq 'NDAw') 'Maximum gain was not plain ASCII'
+    [Windows.Controls.Slider]::DecreaseSmall.Execute($null,$slider)
+    Check ([IO.File]::ReadAllText($path) -ceq '399') 'Keyboard fine adjustment failed'
+    $locked=[IO.File]::Open($path,'Open','Read','Read')
+    try {
+        $slider.Value=120
+        Check ($slider.Value -eq 399 -and [IO.File]::ReadAllText($path) -ceq '399') 'Failed save lost previous gain'
+    } finally {$locked.Dispose()}
+    $source=[Windows.PresentationSource]::FromVisual($slider)
+    $escape=[Windows.Input.KeyEventArgs]::new([Windows.Input.Keyboard]::PrimaryDevice,$source,0,[Windows.Input.Key]::Escape)
+    $escape.RoutedEvent=[Windows.Input.Keyboard]::PreviewKeyDownEvent
+    [void]$speed.Focus()
+    $speed.RaiseEvent($escape)
+    Check ($escape.Handled -and !$gain.IsChecked -and !$slider.IsVisible -and $gain.IsKeyboardFocused) 'Escape did not return focus to speaker'
+    [IO.File]::WriteAllText($path,'73')
+    $gain.IsChecked=$true
+    Check ($slider.Value -eq 73 -and $speed.Value -eq 399) 'Reopen ignored stored gain'
+    $window.Width=$window.MinWidth
+    $window.UpdateLayout()
+    Check ($slider.ActualWidth -gt 75 -and $gain.ActualWidth -ge 32) 'Compact gain control clipped'
+    Check ($speed.ActualWidth -eq $slider.ActualWidth -and $speedPercent.ActualWidth -gt 20) 'Compact speed control clipped'
+    Capture $window 'board-settings-compact.png'
+    $gain.IsChecked=$false
+    [IO.File]::WriteAllText($path,'401')
+    [IO.File]::WriteAllText($speedPath,'49')
+    $gain.IsChecked=$true
+    Check ($slider.Value -eq 200 -and $speed.Value -eq 100 -and [IO.File]::ReadAllText($speedPath) -ceq '49' -and [IO.File]::ReadAllText($path) -ceq '401') 'Invalid gain fallback mutated storage'
+    $gain.IsChecked=$false
+    $window.Width=900
     $button=Field composerAttention
     Check ($button.Visibility -eq 'Visible' -and $button.IsEnabled) 'Board picker unavailable'
     Click $button
@@ -81,7 +158,7 @@ try {
     Invoke-Composer ApplyComposerDraft @((Data $draft))
     Invoke-Composer ResetComposerDraft
     Check (!(Snapshot).attention_recipients) 'Reset retained attention'
-    'PASS board picker eligibility, count, snapshot, parked restore, pin rotation, board toggle and reset'
+    'PASS board volume and text speed ranges, keyboard, persistence, failed save and compact layout; board picker eligibility, count, snapshot, parked restore, pin rotation, board toggle and reset'
 } finally {
     if ($window) {$type.GetField('composerExit',$flags).SetValue($app,$true);$window.Close()}
     [IO.Directory]::Delete($app.Root,$true)

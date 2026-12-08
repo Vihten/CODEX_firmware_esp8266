@@ -155,6 +155,7 @@ int main() {
   assert(call("/chat/roster","","00000002",1).status==403);
   auto roster=call("/chat/roster");
   assert(roster.reply.find("\"board\"")!=std::string::npos && roster.reply.find("\"name\":\"Sender\"")!=std::string::npos);
+  assert(roster.reply.find("\"board_scroll_speed\":true") != std::string::npos);
   assert(call("/chat/roster").status==409);
   const char *uuid="00000000-0000-4000-8000-000000000001";
   std::string body="Hello\nПривіт \"!☃\ufe0f😂🙂👍✅👋❤\ufe0f🎉";
@@ -168,7 +169,7 @@ int main() {
   auto inbox=call("/chat/inbox","","00000002",1,"","",0x22);
   assert(inbox.reply.find("Hello\\nПривіт \\\"!☃\ufe0f😂🙂👍✅👋❤\ufe0f🎉")!=std::string::npos);
   ChatBoardMessage boardMessage{};
-  assert(takeBoardMessage(boardMessage) && body==boardMessage.text && !takeBoardMessage(boardMessage));
+  assert(takeBoardMessage(boardMessage) && body==boardMessage.text && boardMessage.scrollPercent==100 && !takeBoardMessage(boardMessage));
   assert(call("/chat/ack","","00000002",2,uuid,"",0x22).status==200);
   assert(call("/chat/ack","","00000002",3,uuid,"",0x22).status==200);
   nowMs+=kAgentTimeout; // Snapshot still has present=true until the network loop expires it.
@@ -200,6 +201,18 @@ int main() {
     std::snprintf(id, sizeof(id), "10000000-0000-4000-8000-%012u", i);
     assert(bounded.find(id) != std::string::npos);
   }
+  const char *speedId="10000000-0000-4000-8000-000000000010";
+  unsigned speedSeq = 19;
+  auto speedSend = [&](const char *to) {
+    return call("/chat/send",body,"00000001",speedSeq++,speedId,to).status;
+  };
+  for (const char *invalid : {"board@49","board@401","board@050","board@","board@+50","board@50,00000002"})
+    assert(speedSend(invalid)==400);
+  assert(speedSend("board@400")==200);
+  assert(call("/chat/send",body,"00000001",speedSeq-1,speedId,"board@400").status==409);
+  assert(takeBoardMessage(boardMessage) && boardMessage.scrollPercent==400 && body==boardMessage.text);
+  assert(speedSend("board@400")==200 && !takeBoardMessage(boardMessage));
+  assert(speedSend("board@399")==409 && speedSend("board")==409 && !takeBoardMessage(boardMessage));
   assert(persistChat() && writes==cleanWrites);
   resetService(); agentUpdateBoot[0]='f'; loadChat();
   assert(call("/chat/roster","","00000001",1,"","",0x11,true).status==403);

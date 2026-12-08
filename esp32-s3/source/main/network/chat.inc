@@ -133,7 +133,14 @@ template<size_t N> bool chatHeader(httpd_req_t *req, const char *name, char (&va
   value[0] = 0;
   return !size || (size < N && httpd_req_get_hdr_value_str(req, name, value, N) == ESP_OK);
 }
-int chatTargets(chat::Relay &r, char *list, uint16_t &mask) {
+int chatTargets(chat::Relay &r, char *list, uint16_t &mask, unsigned &scrollPercent) {
+  if (!std::strncmp(list, "board@", 6)) {
+    uint64_t percent;
+    if (list[6] == '0' || !unsignedValue(list + 6, 400, percent) || percent < 50) return 400;
+    scrollPercent = unsigned(percent);
+    mask = chat::board;
+    return 200;
+  }
   while (*list) {
     char *comma = std::strchr(list, ',');
     if (comma) *comma = 0;
@@ -318,7 +325,7 @@ esp_err_t chatPost(httpd_req_t *req) {
   copy(s.response,"{\"ok\":true}");
   const uint16_t own = uint16_t(1u << index);
   if (roster) {
-    size_t n = std::snprintf(s.response,sizeof(s.response),"{\"self_id\":\"%s\",\"agents\":[",client);
+    size_t n = std::snprintf(s.response,sizeof(s.response),"{\"self_id\":\"%s\",\"board_scroll_speed\":true,\"agents\":[",client);
     for (unsigned i=0; i<s.durable.load(); ++i) {
       char name[100]; chatQuote(r.agents[i].name,name);
       n += std::snprintf(s.response+n,sizeof(s.response)-n,"{\"id\":\"%08lX\",\"name\":\"%s\",\"online\":%s},",
@@ -341,8 +348,9 @@ esp_err_t chatPost(httpd_req_t *req) {
     if (xSemaphoreTake(s.mutex,pdMS_TO_TICKS(10)) != pdTRUE) return chatFailure(req,503);
     if (send) {
       uint16_t targets = 0;
-      result = chatTargets(r,to,targets);
-      if (result == 200) result = r.send(index,targets,online,id,body,now);
+      unsigned scrollPercent = 100;
+      result = chatTargets(r,to,targets,scrollPercent);
+      if (result == 200) result = r.send(index,targets,online,id,body,now,scrollPercent);
     } else if (ack) r.ack(own,id);
     else {
       auto *m = r.first(own,now);

@@ -101,13 +101,14 @@ class MatrixScroll {
       active_ = true;
       displayed_ = false;
       ticking_ = false;
-      read_ = head_ = count_ = carryMs_ = 0;
+      read_ = head_ = count_ = carry_ = 0;
       left_ = width - 1;
     }
     if (ticking_) {
-      const uint64_t ms = uint64_t(now - previous_) + carryMs_;
-      left_ -= int(ms / 75);
-      carryMs_ = ms % 75;
+      // At 100%, one column takes 75 ms. Keep fractional columns between frames.
+      const uint64_t progress = uint64_t(now - previous_) * message_.scrollPercent + carry_;
+      left_ -= int(progress / 7500);
+      carry_ = unsigned(progress % 7500);
     }
     previous_ = now;
     ticking_ = true;
@@ -170,7 +171,7 @@ class MatrixScroll {
   char line_[sizeof(message_.name) + sizeof(message_.text) + 10]{};
   Cell cells_[kCells]{};
   uint16_t senderEnd_ = 0, read_ = 0;
-  unsigned head_ = 0, count_ = 0, carryMs_ = 0;
+  unsigned head_ = 0, count_ = 0, carry_ = 0;
   int left_ = 0;
   uint32_t previous_ = 0;
   bool ticking_ = false, active_ = false, displayed_ = false;

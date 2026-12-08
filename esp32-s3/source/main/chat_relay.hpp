@@ -54,7 +54,9 @@ struct Relay {
   void expire(uint64_t now) {
     for (auto &m : messages) if (m.order && now - m.created >= retentionMs) m.order = 0;
   }
-  int send(unsigned from, uint16_t targets, uint16_t online, const char *id, const char *body, uint64_t now) {
+  int send(unsigned from, uint16_t targets, uint16_t online, const char *id, const char *body, uint64_t now,
+           unsigned scrollPercent = 100) {
+    if (scrollPercent < 50 || scrollPercent > 400 || (scrollPercent != 100 && targets != board)) return 400;
     if (from >= peers || !agents[from].id || !targets || targets & (1u << from) ||
         targets >= (board << 1) || std::strlen(id) != 36 || !*body || std::strlen(body) > textLimit) return 400;
     expire(now);
@@ -63,7 +65,8 @@ struct Relay {
     for (auto &m : messages) {
       if (!m.order) { free = &m; continue; }
       if (!std::strcmp(id, m.message.id))
-        return m.message.sender == agents[from].id && m.targets == targets && !std::strcmp(m.message.text, body) ? 200 : 409;
+        return m.message.sender == agents[from].id && m.targets == targets &&
+               m.message.scrollPercent == scrollPercent && !std::strcmp(m.message.text, body) ? 200 : 409;
       for (unsigned i = 0; i <= peers; ++i) if (m.pending & (1u << i)) ++counts[i];
     }
     if (targets & ~online) return 409;
@@ -72,6 +75,7 @@ struct Relay {
     free->created = now;
     free->order = ++order;
     free->targets = free->pending = targets;
+    free->message.scrollPercent = uint16_t(scrollPercent);
     free->message.sender = agents[from].id;
     std::strcpy(free->message.id, id);
     std::strcpy(free->message.name, agents[from].name);

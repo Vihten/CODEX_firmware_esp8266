@@ -210,6 +210,43 @@ try {
     Request-ChatRecipientRetry $root $id board
     Cycle
     Check ((Journal $id).targets[0].state -ceq 'delivered' -and (Calls) -ceq 'state,send,state,send,state,state,send') 'Explicit retry used the stale board attempt'
+    $setting = Join-Path $root 'board-text-speed.txt'
+    foreach ($invalid in '49','401','-1','50.5','fast','') {
+        [IO.File]::WriteAllText($setting,$invalid)
+        Check ((Get-ChatBoardSetting $root 'board-text-speed.txt' 50 400 100) -eq 100) "Wrong speed fallback for '$invalid'"
+    }
+    [IO.File]::WriteAllText($setting,'400')
+    $id = [guid]::NewGuid().ToString()
+    Queue $id @('board')
+    Mode speed-unsigned
+    $ctx.BoardSpeedBoot = $null
+    Cycle
+    $path = "$root/board-attempts/$id.json"
+    $first = (Read-ChatObject $path).targets[0]
+    Check ($first.text_speed -eq 400 -and !$first.started -and (Calls).EndsWith('state,roster')) 'Accepted unsigned speed capability'
+    [IO.File]::WriteAllText($setting,'50')
+    Mode speed-lost
+    RetryNow $id
+    Cycle
+    Check ((Read-ChatObject $path).targets[0].started -and (Calls).EndsWith('state,roster,send')) 'Speed-capable send missing'
+    Mode speed-400
+    RetryNow $id
+    $ctx = @{Client=$ctx.Client;Name=$ctx.Name;Peer=$ctx.Peer;Seq=0L}
+    Cycle
+    $retried = (Read-ChatObject $path).targets[0]
+    Check ((Journal $id).targets[0].state -ceq 'delivered' -and $retried.text_speed -eq 400 -and
+        $retried.board_to -ceq 'board@400' -and (Calls).EndsWith('state,send')) 'Restart changed signed speed'
+    $id = [guid]::NewGuid().ToString()
+    Queue $id @('board')
+    Mode speed-50
+    Cycle
+    Check ((Journal $id).targets[0].state -ceq 'delivered' -and (Calls).EndsWith('state,roster,send')) '50% send failed'
+    Mode reboot
+    $id = [guid]::NewGuid().ToString()
+    Queue $id @('board')
+    Cycle
+    Check ((Journal $id).targets[0].state -ceq 'delivered' -and (Calls).EndsWith('state,roster,send')) 'Old board received an extended recipient'
+    [IO.File]::Delete($setting)
     $self = [guid]::NewGuid().ToString()
     Queue $self @($ctx.Client)
     Cycle

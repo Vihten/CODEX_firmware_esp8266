@@ -6,6 +6,7 @@ struct ChatBoardMessage {
   uint32_t sender;
   char name[49];
   char text[513];
+  uint16_t scrollPercent = 100;
 };
 
 bool chatBoardTake(ChatBoardMessage &message);

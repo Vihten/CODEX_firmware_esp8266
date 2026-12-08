@@ -564,6 +564,14 @@ function Get-ChatNetworkCheck([switch]$Firewall) {
     $result
 }
 
+function Get-ChatSignedBoardRoster($Context) {
+    $roster = Invoke-ChatRest $Context roster
+    $Context.BoardSpeedSupported = $roster.board_scroll_speed -is [bool] -and $roster.board_scroll_speed
+    $Context.BoardSpeedDevice = $Context.Device
+    $Context.BoardSpeedBoot = $Context.Boot
+    return $roster
+}
+
 function Update-ChatBoardRoster($Root,$EndpointPath,$Context) {
     $result = [ordered]@{checked_utc=[DateTimeOffset]::UtcNow.ToString('o');status='not-paired';agents=@()}
     try {
@@ -573,7 +581,7 @@ function Update-ChatBoardRoster($Root,$EndpointPath,$Context) {
             return $result
         }
         Get-ChatBoardBoot $Root $Context $null
-        $roster = Invoke-ChatRest $Context roster
+        $roster = Get-ChatSignedBoardRoster $Context
         $Context.BoardRejected = $false
         $result.status = 'ok'
         $result.agents = @(foreach ($a in @($roster.agents)) {
@@ -1025,6 +1033,23 @@ function New-ChatDelivery($Context,$Message,$Legacy) {
     $record
 }
 
+function Get-ChatBoardSetting($Root,$Name,[int]$Minimum,[int]$Maximum,[int]$Default) {
+    $path = Join-Path $Root $Name
+    try {
+        Assert-AgentPlainPath $path
+        $file = [IO.FileInfo]::new($path)
+        if ($file.Exists -and $file.Length -le 32) {
+            $value = [IO.File]::ReadAllText($path).Trim()
+            if ($value -cmatch '\A[0-9]{1,3}\z' -and [int]$value -ge $Minimum -and [int]$value -le $Maximum) { return [int]$value }
+        }
+    } catch { Write-Verbose "Board setting $Name unavailable: $_" }
+    return $Default
+}
+
+function Get-ChatBoardChimeVolume($Root) {
+    Get-ChatBoardSetting $Root 'board-chime-volume.txt' 0 400 200
+}
+
 function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now,$Queued=$Record.queued,[switch]$BoardNotice) {
     if ($Target.state -cne 'pending' -or ($Context.Stop -and $Context.Stop.WaitOne(0))) { return }
     if ($Target.started -and ($Now -lt $Target.started -or $Now - $Target.started -ge 590)) {
@@ -1039,9 +1064,29 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now,$
         } else {
             try {
                 if ($board) {
+                    if (!$Target.started -and $null -eq $Target.chime_volume) {
+                        $Target | Add-Member NoteProperty chime_volume (Get-ChatBoardChimeVolume $Root)
+                    }
+                    if ($null -eq $Target.text_speed) {
+                        # Older uncertain sends used the plain board recipient.
+                        $speed = if ($Target.started) { 100 } else { Get-ChatBoardSetting $Root 'board-text-speed.txt' 50 400 100 }
+                        $Target | Add-Member NoteProperty text_speed $speed
+                    }
                     Get-ChatBoardBoot $Root $Context $Target
                     if ($Target.boot -and $Target.boot -cne $Context.Boot) { $Target.state = 'uncertain' }
-                    else { $Target.boot = $Context.Boot; $Target.device = $Context.Device }
+                    else {
+                        $Target.boot = $Context.Boot
+                        $Target.device = $Context.Device
+                        $boardTo = 'board'
+                        if ($Target.started -and $Target.board_to) {
+                            $boardTo = $Target.board_to
+                        } elseif ($Target.text_speed -ne 100) {
+                            if ($Context.BoardSpeedDevice -cne $Target.device -or $Context.BoardSpeedBoot -cne $Target.boot) {
+                                $null = Get-ChatSignedBoardRoster $Context
+                            }
+                            if ($Context.BoardSpeedSupported) { $boardTo = "board@$($Target.text_speed)" }
+                        }
+                    }
                 } elseif (-not $Context.Peer -or -not $Context.Online.ContainsKey($Target.id)) { return }
             } catch {
                 $Target.retry = $Now + 10
@@ -1049,11 +1094,12 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now,$
                 return
             }
             if ($Target.state -ceq 'pending') {
-                $requestChime = $board -and !$Target.started -and !$Target.chime_deadline_ms -and $null -ne $Context.ChimeQueue
+                $requestChime = $board -and $Target.chime_volume -gt 0 -and !$Target.started -and !$Target.chime_deadline_ms -and $null -ne $Context.ChimeQueue
                 if ($requestChime) {
                     $deadline = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 5000
                     $Target | Add-Member NoteProperty chime_deadline_ms $deadline -Force
                 }
+                if ($board) { $Target | Add-Member NoteProperty board_to $boardTo -Force }
                 if (-not $Target.started) { $Target.started = $Now }
                 $Target.retry = $Now + 10
                 $Target.PSObject.Properties.Remove('text_error')
@@ -1063,13 +1109,13 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now,$
                     if ($board) {
                         if ($requestChime) {
                             $done = [Threading.Tasks.TaskCompletionSource[bool]]::new()
-                            $Context.ChimeQueue.Enqueue(@{Device=$Target.device; Id=$Message.id; Done=$done; Deadline=$deadline})
+                            $Context.ChimeQueue.Enqueue(@{Device=$Target.device; Id=$Message.id; Volume=$Target.chime_volume; Done=$done; Deadline=$deadline})
                             # Only the dedicated board runspace waits. Election and status I/O run on the audio worker.
                             $left = [Math]::Max(0L, [Math]::Min(5000L, $deadline - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))
                             [void]$done.Task.Wait([int]$left)
                             if ($Context.Stop -and $Context.Stop.WaitOne(0)) { return }
                         }
-                        $reply = Invoke-ChatRest $Context send $Message.id 'board' $Message.text
+                        $reply = Invoke-ChatRest $Context send $Message.id $boardTo $Message.text
                         if ($reply.ok -isnot [bool] -or -not $reply.ok) { throw 'Invalid board receipt' }
                         $Target | Add-Member NoteProperty acknowledged ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) -Force
                     } else {
@@ -1148,6 +1194,13 @@ function Send-ChatBoardDraft($Root,$Context,$Message,$Record) {
         if ($progress.id -cne $Record.id -or $progress.digest -cne $Record.digest) { return }
         if ($progress.targets[0].state -cne 'delivered' -and [long]$progress.targets[0].generation -lt [long]$board.generation) {
             if ($progress.targets[0].device) { $board.device = $progress.targets[0].device }
+            if ($null -ne $progress.targets[0].text_speed -or $progress.targets[0].started) {
+                $speed = if ($null -ne $progress.targets[0].text_speed) { $progress.targets[0].text_speed } else { 100 }
+                $board | Add-Member NoteProperty text_speed $speed -Force
+            }
+            if ($null -ne $progress.targets[0].chime_volume) {
+                $board | Add-Member NoteProperty chime_volume $progress.targets[0].chime_volume -Force
+            }
             if ($progress.targets[0].started -or $progress.targets[0].chime_deadline_ms) {
                 # A manual retry keeps the original UUID, including across process restarts.
                 $board | Add-Member NoteProperty chime_deadline_ms ([Math]::Max(1L,[long]$progress.targets[0].chime_deadline_ms)) -Force
@@ -1212,14 +1265,21 @@ function Update-ChatPeerChime($Peer,$WorkerContext) {
         $age = [datetime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($path)
         # QueueChime creates both directories. Claim before playback so a crash
         # or duplicate network request cannot produce a second sound.
-        [IO.File]::Move($path,(Join-Path $claimed $name))
+        $claimedPath = Join-Path $claimed $name
+        [IO.File]::Move($path,$claimedPath)
         if ($age.TotalSeconds -lt 0 -or $age.TotalSeconds -gt 5 -or -not $Context.ChimeEndpoint) {
             $null = $Peer.CompleteChime($claim[0],$claim[1],$claim[2],$false)
             continue
         }
         try {
+            $record = Read-ChatObject $claimedPath
+            $volume = 200
+            if ($null -ne $record.PSObject.Properties['volume']) {
+                if ([string]$record.volume -cnotmatch '\A[0-9]{1,3}\z' -or [int]$record.volume -gt 400) { throw 'Invalid claimed chime volume' }
+                $volume = [int]$record.volume
+            }
             $Context.ChimeClaim = $claim
-            $Context.ChimeTask = Start-SpeakerPlayback -EndpointId $Context.ChimeEndpoint -TimeoutSeconds 5
+            $Context.ChimeTask = Start-SpeakerPlayback -EndpointId $Context.ChimeEndpoint -GainPercent $volume -TimeoutSeconds 5
         } catch {
             $null = $Peer.CompleteChime($claim[0],$claim[1],$claim[2],$false)
             throw
@@ -1239,7 +1299,7 @@ function Update-ChatBoardChimeRequests($Context) {
         }
         try {
             if (-not $event.Owner) {
-                $event.Owner = Send-ChatPreBoardChime $Context.Peer $event.Device $event.Id
+                $event.Owner = Send-ChatPreBoardChime $Context.Peer $event.Device $event.Id $event.Volume
                 if (-not $event.Owner) {
                     [void]$event.Done.TrySetResult($false)
                     continue

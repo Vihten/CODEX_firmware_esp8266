@@ -158,6 +158,35 @@ Frame scrollAll(const char *name, const char *text) {
   return seen;
 }
 
+void checkMessageSpeeds() {
+  relay = {};
+  const uint8_t key[32]{1};
+  assert(relay.enroll(1, "PC", key) == 200);
+  const char *body = u8"⁣⟦a⟧⁣Hi";
+  const unsigned speeds[] = {50, 137, 400, 100};
+  for (unsigned speed : speeds) {
+    char id[37];
+    std::snprintf(id, sizeof(id), "10000000-0000-4000-8000-%012u", speed);
+    if (speed == 100) assert(relay.send(0, chat::board, chat::board, id, body, clockMs) == 200);
+    else assert(relay.send(0, chat::board, chat::board, id, body, clockMs, speed) == 200);
+  }
+  Frame expected = glyphColumns('H', false);
+  const Frame tail = glyphColumns('i', false);
+  expected.insert(expected.end(), tail.begin(), tail.end());
+  board_chat::Scroll scroll;
+  Frame frame(1);
+  uint32_t now = UINT32_MAX - 13;
+  for (unsigned speed : speeds) {
+    for (unsigned elapsed = 0;; elapsed += 7, now += 7) {
+      const unsigned column = elapsed * speed / 7500;
+      const bool active = capture(scroll, now, frame);
+      if (column >= expected.size()) { assert(!active); break; }
+      assert(active && frame[0] == expected[column]);
+    }
+  }
+  assert(!capture(scroll, now, frame));
+}
+
 void checkFlags() {
   bool anonymous = true;
   const std::string anon = u8"⁣⟦a⟧⁣", urgent = u8"⁣⟦u⟧⁣";
@@ -267,4 +296,5 @@ int main() {
   }
   for (int viewport : {1, 16, 50}) checkScroll(viewport);
   checkFlags();
+  checkMessageSpeeds();
 }

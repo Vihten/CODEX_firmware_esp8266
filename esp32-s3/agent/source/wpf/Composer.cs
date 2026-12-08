@@ -518,9 +518,12 @@ namespace OfficeChat {
             broadcast.ToolTip="Кабінет · вибрати отримувачів на плані";
             DockPanel.SetDock(broadcast,Dock.Bottom);
             // Kept for automation and the map toggle state; the visible entry points are the two chips below.
-            var quick=new UniformGrid {Rows=1,Columns=2,Margin=new Thickness(5,0,5,10)};
-            DockPanel.SetDock(quick,Dock.Top);
-            rail.Children.Add(quick);
+            var destinations=new StackPanel {Margin=new Thickness(5,0,5,10)};
+            DockPanel.SetDock(destinations,Dock.Top);
+            rail.Children.Add(destinations);
+            var boardRow=new DockPanel();
+            destinations.Children.Add(boardRow);
+            var quick=new UniformGrid {Rows=1,Columns=2};
             rail.Children.Add(broadcast);
             rail.Children.Add(BuildAnonymousThreadButton());
             composerAll=ComposerRosterButton("all");
@@ -540,7 +543,16 @@ namespace OfficeChat {
                 chip.Button.Background=AeroTheme.Pearl; chip.Button.BorderBrush=opticalEdge;
                 chip.Button.HorizontalContentAlignment=HorizontalAlignment.Center;
                 quick.Children.Add(chip.Button);
+                quick.SizeChanged+=delegate { chip.Icon.Visibility=quick.ActualWidth<150 ? Visibility.Collapsed : Visibility.Visible; };
             }
+            var soundButton=BuildBoardSettings(destinations);
+            DockPanel.SetDock(soundButton,Dock.Right);
+            boardRow.Children.Add(soundButton);
+            boardRow.Children.Add(quick);
+            KeyboardNavigation.SetTabIndex(composerAll,0);
+            KeyboardNavigation.SetTabIndex(composerBoardTop,1);
+            KeyboardNavigation.SetTabIndex(soundButton,2);
+            KeyboardNavigation.SetTabNavigation(boardRow,KeyboardNavigationMode.Local);
             composerRoster=new StackPanel {Margin=new Thickness(4)};
             rail.Children.Add(new ScrollViewer {Content=composerRoster,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled});

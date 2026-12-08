@@ -149,7 +149,7 @@ function Test-BeaconReplies($ReceiverPin,$SenderPort,$ReceiverPeerPin) {
 }
 # Query succeeds, then commit either explicitly declines or loses its receipt.
 function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
-    foreach ($mode in 'decline','drop') {
+    foreach ($mode in 'decline','drop','legacy-quiet','invalid-info','legacy-boost') {
         $listener = [Net.Sockets.TcpListener]::new([ipaddress]'127.0.0.5',$PortNumber)
         $listener.Start()
         $worker = [powershell]::Create()
@@ -159,6 +159,10 @@ function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
                 $ErrorActionPreference = 'Stop'
                 $ops=@('CHIME_QUERY_V2','CHIME_QUERY','CHIME')
                 if ($mode -eq 'drop') { $ops+='CHIME_STATUS' }
+                if ($mode -in 'legacy-quiet','invalid-info','legacy-boost') {
+                    $ops=@('CHIME_QUERY_V2','CHIME_QUERY','CHIME_GAIN_INFO')
+                    if ($mode -eq 'legacy-boost') { $ops+='CHIME' }
+                }
                 foreach ($op in $ops) {
                     $tcp = $listener.AcceptTcpClient()
                     try {
@@ -176,7 +180,9 @@ function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
                         if ($frame[1] -cne $op) { throw "Unexpected fixture operation $($frame[1])" }
                         if ($op -cin 'CHIME_QUERY_V2','CHIME_STATUS') { continue } # Legacy receiver closes unknown operations.
                         if ($op -ceq 'CHIME' -and $mode -ceq 'drop') { continue }
-                        $status = if ($op -ceq 'CHIME') { 'INELIGIBLE' } else { 'ELIGIBLE' }
+                        if ($op -ceq 'CHIME_GAIN_INFO' -and $mode -ne 'invalid-info') { continue }
+                        $status = if ($op -ceq 'CHIME' -and $mode -eq 'legacy-boost') { 'QUEUED' }
+                                  elseif ($op -ceq 'CHIME') { 'INELIGIBLE' } else { 'ELIGIBLE' }
                         $answer = 'LFPEER1',($op+'_ACK'),$frame[3],$frame[2],$frame[4],$frame[6],$status
                         $data = [Text.Encoding]::UTF8.GetBytes(($answer -join '|'))
                         $tls.WriteByte(0)
@@ -190,7 +196,15 @@ function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
             $eventId = [guid]::NewGuid().ToString()
             Set-FixtureBoardReceipt $eventId 'delivered'
             $filename = "$device-$aId-$eventId.json"
-            if ($mode -eq 'decline') {
+            if ($mode -in 'legacy-quiet','invalid-info','legacy-boost') {
+                Set-FixturePreJournal "$root/$aId" $eventId
+                if ($mode -eq 'legacy-boost') {
+                    Check ((Send-ChatPreBoardChime $a $device $eventId 320) -ceq $PreferredId) 'Legacy boost fallback'
+                } else {
+                    Check (-not (Send-ChatPreBoardChime $a $device $eventId 50)) 'Quiet legacy request acknowledged'
+                    Check (-not $listener.Pending()) 'Quiet legacy request sent a commit'
+                }
+            } elseif ($mode -eq 'decline') {
                 Check ((Send-FixtureChime $a $device $eventId) -ceq $bId) 'Explicit negative commit did not reselect'
             } else {
                 Reject { Send-FixtureChime $a $device $eventId } 'lost commit receipt'
@@ -317,6 +331,13 @@ try {
     function Set-FixtureBoardReceipt($Id,$State) {
         $receipt = @{id=$Id;targets=@(@{id='board';device=$device;boot='1234567890abcdef';state=$State})}
         [IO.File]::WriteAllText("$journalDir/$Id.json",($receipt | ConvertTo-Json -Depth 4))
+    }
+    function Set-FixturePreJournal($Mailbox,$Id) {
+        $now=[DateTimeOffset]::UtcNow
+        $target=@{id='board';device=$device;boot='1234567890abcdef';state='pending';
+            started=$now.ToUnixTimeSeconds();chime_deadline_ms=$now.ToUnixTimeMilliseconds()+5000}
+        $journal=[IO.Directory]::CreateDirectory("$Mailbox/board-attempts")
+        [IO.File]::WriteAllText("$($journal.FullName)/$Id.json",(@{id=$Id;targets=@($target)} | ConvertTo-Json -Depth 4))
     }
     $localChime = [guid]::NewGuid().ToString()
     Set-ChatPeerChimeEligible $a $true
@@ -475,12 +496,35 @@ try {
             $preId=[guid]::NewGuid().ToString()
             Set-FixtureBoardReceipt $preId 'pending'
             Reject { Send-ChatPreBoardChime $a $device $preId } 'pending journal without pre-send deadline'
-            $pre=Get-Content "$journalDir/$preId.json" -Raw | ConvertFrom-Json
-            $now=[DateTimeOffset]::UtcNow
-            $pre.targets[0] | Add-Member started $now.ToUnixTimeSeconds()
-            $pre.targets[0] | Add-Member chime_deadline_ms ($now.ToUnixTimeMilliseconds()+5000)
-            [IO.File]::WriteAllText("$journalDir/$preId.json",($pre | ConvertTo-Json -Depth 4))
+            Set-FixturePreJournal "$root/$aId" $preId
             Check ((Send-ChatPreBoardChime $a $device $preId) -ceq $preferredId) 'Office election included unrelated active route'
+            $preLeaf="$device-$aId-$preId.json"
+            $default=(Get-Content "$dir/chime-pending/$preLeaf" -Raw | ConvertFrom-Json).volume
+            Check ($default -is [ValueType] -and $default -eq 200) 'Default numeric gain'
+            foreach ($volume in 1,400) {
+                $gainId=[guid]::NewGuid().ToString()
+                Set-FixturePreJournal "$root/$aId" $gainId
+                Check ((Send-ChatPreBoardChime $a $device $gainId $volume) -ceq $preferredId) 'Gain delivery'
+                $leaf="$device-$aId-$gainId.json"
+                [IO.File]::Move("$dir/chime-pending/$leaf","$dir/chime-claimed/$leaf")
+                $preferred.CompleteChime($device,$aId,$gainId,$true)
+                Check ((Send-ChatPreBoardChime $a $device $gainId 250) -ceq $preferredId) 'Gain retry'
+                $stored=(Get-Content "$dir/chime-claimed/$leaf" -Raw | ConvertFrom-Json).volume
+                Check ($stored -is [ValueType] -and $stored -eq $volume -and ![IO.File]::Exists("$dir/chime-pending/$leaf")) 'Gain lost or replayed after claim'
+            }
+            $localId=[guid]::NewGuid().ToString()
+            Set-FixturePreJournal $dir $localId
+            Check ((Send-ChatPreBoardChime $preferred $device $localId 65) -ceq $preferredId) 'Local gain election'
+            Check ((Get-Content "$dir/chime-pending/$device-$preferredId-$localId.json" -Raw | ConvertFrom-Json).volume -eq 65) 'Local gain missing'
+            $mute=[guid]::NewGuid().ToString()
+            Set-FixturePreJournal "$root/$aId" $mute
+            Check (-not (Send-ChatPreBoardChime $a $device $mute 0)) 'Mute selected an owner'
+            Check (![IO.File]::Exists("$root/$aId/chime-owners/$device-$aId-$mute.json")) 'Mute created assignment'
+            Reject { Send-ChatPreBoardChime $a $device $mute -1 } 'negative gain'
+            Reject { $a.SendPreBoardChime($device,$mute,401) } 'excessive gain'
+            Check ($exchange.Invoke($a,@($preferredId,$mute,'0',$null,'CHIME_GAIN',$device,$preferred.Pin,900)) -ceq 'INELIGIBLE') 'Inbound mute'
+            Reject { $exchange.Invoke($a,@($preferredId,$mute,'401',$null,'CHIME_GAIN',$device,$preferred.Pin,900)) } 'inbound excessive gain'
+            Check (![IO.File]::Exists("$dir/chime-pending/$device-$aId-$mute.json")) 'Muted or malformed request queued'
             Set-FixtureBoardReceipt $preId 'delivered'
             Check ((Send-ChatBoardChime $a $device $preId) -ceq $preferredId) 'Post-send changed owner'
             Set-ChatPeerChimeEligible $b $true

@@ -219,7 +219,8 @@ try {
     $rail=FindControl $toast 'ToastActions'
     $buttons=@('ToastClose','RevealAttachment','CopyAttachment' | ForEach-Object { FindControl $toast $_ })
     Move-Pointer ([Windows.Point]::new(-32,-32))
-    Wait-For { !$toast.IsMouseOver -and $rail.Opacity -eq 0 } 'Rail visible at rest'
+    Wait-For { !$toast.IsMouseOver -and $rail.Opacity -eq 0 -and $reply.Opacity -eq 0 } 'Rail or reply visible at rest'
+    Check (!(Hits $reply)) 'Hidden reply intercepts input'
     foreach ($button in $buttons) {
         Check ($button -and !(Hits $button)) 'Idle rail has a missing button or intercepts input'
     }
@@ -232,7 +233,11 @@ try {
         # The hidden rail no longer reserves a column: the picture spans the card's content width.
         Check ($picture.Width -ge ($toast.Content.ActualWidth-20-24)*0.95) "Image does not fill the popup at width $width"
         $bounds=[Windows.Rect]::new($toast.Content.RenderSize)
-        Check ($bounds.Contains($picture) -and $bounds.Contains($action) -and $picture.Bottom -le $action.Top) "Image or reply clipped at width $width"
+        # The reply key floats over the picture's bottom-right corner, inside the card.
+        # Bounds include the hidden key's small entry offset, so allow it below the corner by that much.
+        Check ($bounds.Contains($picture) -and $bounds.Contains($action) -and $action.Left -gt $picture.Left+$picture.Width/2 -and
+            $action.Top -gt $picture.Top+$picture.Height/2 -and [math]::Abs($action.Right-$picture.Right) -le 12 -and
+            [math]::Abs($action.Bottom-$picture.Bottom) -le 12) "Image or reply clipped at width $width (image $picture, reply $action)"
         $hwnd=[Windows.Interop.WindowInteropHelper]::new($toast).Handle
         $work=[Windows.Forms.Screen]::FromHandle($hwnd).WorkingArea
         $origin=$toast.PointToScreen([Windows.Point]::new(0,0))
@@ -250,7 +255,7 @@ try {
     Save-Png $preview $PreviewPath
     foreach ($target in (FindControl $toast 'ToastSender'),$image,$reply) {
         Move-Pointer (Center $target)
-        Wait-For { $target.IsMouseOver -and !$rail.IsMouseOver -and $rail.Opacity -eq 1 } 'Hover outside rail did not reveal actions'
+        Wait-For { $target.IsMouseOver -and !$rail.IsMouseOver -and $rail.Opacity -eq 1 -and $reply.Opacity -eq 1 } 'Hover outside rail did not reveal actions'
     }
     $lastBottom=0
     foreach ($button in $buttons) {

@@ -760,17 +760,23 @@ namespace OfficeChat {
         // Fade and slide the rail in from the edge. Keyboard focus and disabled animations switch it at once,
         // so a focused action is never invisible.
         static void FadeToastRail(FrameworkElement rail,TranslateTransform slide,bool visible,bool instant) {
+            FadeToastAction(rail,slide,TranslateTransform.XProperty,10,visible,instant);
+        }
+
+        // Hover actions fade in while drifting `offset` pixels along `axis` into place.
+        static void FadeToastAction(FrameworkElement element,TranslateTransform slide,DependencyProperty axis,double offset,bool visible,bool instant) {
+            element.IsHitTestVisible=visible;
             if(instant || !Motion.Enabled) {
-                rail.BeginAnimation(UIElement.OpacityProperty,null);
-                slide.BeginAnimation(TranslateTransform.XProperty,null);
-                rail.Opacity=visible ? 1 : 0;
-                slide.X=visible ? 0 : 10;
+                element.BeginAnimation(UIElement.OpacityProperty,null);
+                slide.BeginAnimation(axis,null);
+                element.Opacity=visible ? 1 : 0;
+                slide.SetValue(axis,visible ? 0.0 : offset);
                 return;
             }
             var span=TimeSpan.FromMilliseconds(visible ? 160 : 200);
             var ease=new CubicEase {EasingMode=EasingMode.EaseOut};
-            rail.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(visible ? 1 : 0,span) {EasingFunction=ease});
-            slide.BeginAnimation(TranslateTransform.XProperty,new DoubleAnimation(visible ? 0 : 10,span) {EasingFunction=ease});
+            element.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(visible ? 1 : 0,span) {EasingFunction=ease});
+            slide.BeginAnimation(axis,new DoubleAnimation(visible ? 0 : offset,span) {EasingFunction=ease});
         }
 
         Button ToastAttachmentAction(Window window,JournalEntry msg,JournalItem[] items,string label,string glyph,string id,
@@ -826,15 +832,22 @@ namespace OfficeChat {
             layout.Children.Add(railShell);
             // A picture runs under the floating rail. Text and file rows keep a gutter for it,
             // so the actions never cover words when they appear.
-            if(!msg.Items.Any(HistoryRaster)) content.Margin=new Thickness(0,0,38,0);
+            bool picture=msg.Items.Any(HistoryRaster);
+            if(!picture) content.Margin=new Thickness(0,0,38,0);
             window.Content=ToastFrame(layout);
+            // The reply key floats at the bottom-right like the rail: over the picture's corner,
+            // or in a strip below text and files. It appears only with the rest of the actions.
+            Button reply=null;
+            var replyLift=new TranslateTransform(0,6);
             bool railShown=false;
             Action showActions=delegate {
                 bool visible=window.IsMouseOver || window.IsKeyboardFocusWithin;
                 if(visible==railShown) return;
                 railShown=visible;
-                railShell.IsHitTestVisible=visible;
-                FadeToastRail(railShell,slide,visible,window.IsKeyboardFocusWithin && !window.IsMouseOver);
+                bool instant=window.IsKeyboardFocusWithin && !window.IsMouseOver;
+                FadeToastRail(railShell,slide,visible,instant);
+                if(reply!=null && reply.Visibility==Visibility.Visible)
+                    FadeToastAction(reply,replyLift,TranslateTransform.YProperty,6,visible,instant);
             };
             window.MouseEnter+=delegate {showActions();};
             window.MouseLeave+=delegate {showActions();};
@@ -907,7 +920,6 @@ namespace OfficeChat {
                 }
             }
             if(msg.CanReply) {
-                Button reply=null;
                 var editor=new DockPanel{Visibility=Visibility.Collapsed,Margin=new Thickness(0,12,0,2),MinHeight=40};
                 var field=JournalId(new TextBox{MinHeight=30,VerticalContentAlignment=VerticalAlignment.Center,
                     BorderThickness=new Thickness(0),Background=Brushes.Transparent,Foreground=Ink,Padding=new Thickness(0)},"ReplyText");
@@ -951,11 +963,25 @@ namespace OfficeChat {
                 };
                 reply=JournalId(ActionButton("Відповісти",delegate {
                     toastComposing=true;reply.Visibility=Visibility.Collapsed;editor.Visibility=Visibility.Visible;
+                    if(!picture) content.Margin=new Thickness(0,0,38,0);
                     window.Activate();field.Focus();Keyboard.Focus(field);
                 }),"ToastReply");
-                JournalActionFace(reply);reply.Padding=new Thickness(12,4,12,4);
-                if(!SystemParameters.HighContrast) reply.Background=JournalFileTint;
-                reply.HorizontalAlignment=HorizontalAlignment.Right;content.Children.Add(reply);
+                JournalActionFace(reply);reply.Padding=new Thickness(14,4,14,4);
+                if(!SystemParameters.HighContrast) {
+                    reply.Background=new SolidColorBrush(Color.FromArgb(240,0xFB,0xFE,0xFF));
+                    reply.BorderBrush=new SolidColorBrush(Color.FromArgb(200,0x9C,0xD6,0xF6));
+                    reply.BorderThickness=new Thickness(1);
+                    reply.Effect=new System.Windows.Media.Effects.DropShadowEffect {BlurRadius=12,ShadowDepth=2,Opacity=0.22,Color=Color.FromRgb(0x0B,0x3F,0x6E)};
+                }
+                reply.HorizontalAlignment=HorizontalAlignment.Right;
+                reply.VerticalAlignment=VerticalAlignment.Bottom;
+                reply.Margin=picture ? new Thickness(0,0,8,8) : new Thickness(0);
+                reply.RenderTransform=replyLift;
+                reply.Opacity=0;
+                reply.IsHitTestVisible=false;
+                layout.Children.Add(reply);
+                // Text and files keep room for the key below them; a picture lets it float over its corner.
+                if(!picture) content.Margin=new Thickness(0,0,38,40);
                 content.Children.Add(editor);content.Children.Add(error);
             }
             PresentToast(window);

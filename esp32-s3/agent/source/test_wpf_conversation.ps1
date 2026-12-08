@@ -82,6 +82,15 @@ foreach($transfer in $groupTransfer,$secondTransfer){
         @{id=$peer;name='Ірина';state='pending';file_phase='sending';file_bytes=1024;file_total=2048;bytes_per_second=200;can_cancel=$true},
         @{id=$other;name='Олег';state='delivered';file_total=2048;file_bytes=2048;can_cancel=$false})}
 }
+$sep=[string][char]0x2063
+$tapback=[guid]::NewGuid().ToString()
+$rows+=@{id=$tapback;conversation_id=$peer;sender_name='Робоче місце';text=($sep+'⟦r:'+$rows[45].id+':👍⟧'+$sep+'Реагує 👍');received=[datetimeoffset]::Now.AddSeconds(-30).ToString('o');unread=$true;outgoing=$false}
+$otherTapback=[guid]::NewGuid().ToString()
+$rows+=@{id=$otherTapback;conversation_id=$other;sender_name='Інший';text=($sep+'⟦r:'+$other+'-0000-0000-0000-000000000000:👍⟧'+$sep+'Реагує 👍');received=[datetimeoffset]::Now.ToString('o');unread=$true;outgoing=$false}
+$replyId=[guid]::NewGuid().ToString()
+$rows+=@{id=$replyId;conversation_id=$peer;sender_name='Робоче місце';text=($sep+'⟦q:'+$rows[45].id+'⟧'+$sep+'» Робоче місце: Повідомлення 46'+"`n"+'Так, згоден');received=[datetimeoffset]::Now.AddSeconds(-25).ToString('o');outgoing=$false}
+$forwardId=[guid]::NewGuid().ToString()
+$rows+=@{id=$forwardId;conversation_id=$peer;sender_name='Робоче місце';text=($sep+'⟦f⟧'+$sep+'↪ Переслано від Олег'+"`n"+'Нарада о 15:00');received=[datetimeoffset]::Now.AddSeconds(-24).ToString('o');outgoing=$false}
 $progress=@{id=$transferId;sender_id=$peer;sender_name='Колега';file_total=100000;file_bytes=30000;bytes_per_second=12500}
 [IO.File]::WriteAllText((Join-Path $Fixture 'incoming-progress.json'),'{}')
 $rs=[RunspaceFactory]::CreateRunspace()
@@ -120,9 +129,24 @@ try {
     $window.UpdateLayout()
     Until { $app.RefreshConversation(); $read.Count -gt 0 -and !(Field 'threadMarking') } 'Active viewport did not acknowledge read'
     Check (!$read.ContainsKey($rows[0].id) -and !$read.ContainsKey($other) -and !$read.ContainsKey($group)) 'Read leaked outside selected viewport'
+    Check ($read.ContainsKey($tapback)) 'Tapback without a bubble stayed unread'
+    Check (!$read.ContainsKey($otherTapback)) 'Tapback read outside its conversation'
     $initialScroll.ScrollToEnd(); $window.UpdateLayout(); Pump
     Until {!(Field 'threadLoading') -and !(Field 'threadMarking')} 'Viewport did not settle'
     $cards=Field 'threadCards'
+    $replyCard=$cards[$replyId]; $forwardCard=$cards[$forwardId]
+    Check ($replyCard -and (ById $replyCard 'MessageQuote') -and $replyCard.Tag.Entry.Text -ceq 'Так, згоден' -and
+        $replyCard.Tag.Entry.QuoteId -ceq $rows[45].id.ToLowerInvariant() -and $replyCard.Tag.Entry.QuoteLine -ceq 'Робоче місце: Повідомлення 46') 'Reply quote not rendered apart from its text'
+    Check ($forwardCard -and (ById $forwardCard 'MessageForwarded').Text -ceq '↪ Переслано від Олег' -and $forwardCard.Tag.Entry.Text -ceq 'Нарада о 15:00') 'Forward header not rendered apart from its text'
+    $flags=[Reflection.BindingFlags]'Static,NonPublic'
+    $mark=$type.GetMethod('QuoteMark',$flags).Invoke($null,@($rows[45].id,'Ірина: Привіт 👋'))
+    $parts=[object[]]@(($mark+'Відповідь'),$null,$null,$null)
+    $rest=$type.GetMethod('StripContext',$flags).Invoke($null,$parts)
+    Check ($rest -ceq 'Відповідь' -and $parts[1] -ceq $rows[45].id -and $parts[2] -ceq 'Ірина: Привіт 👋') 'Reply mark does not round-trip'
+    $parts=[object[]]@(($type.GetMethod('ForwardMark',$flags).Invoke($null,@('Олег'))),$null,$null,$null)
+    $rest=$type.GetMethod('StripContext',$flags).Invoke($null,$parts)
+    Check ($rest -ceq '' -and $parts[3] -ceq 'Олег') 'Forward mark without text does not round-trip'
+    Check ($type.GetMethod('ShortLine',$flags).Invoke($null,@(('👍'*50),40)).Length -le 80) 'Snippet not shortened by text elements'
     $out=$cards[$sent]; $scroll=Field 'threadScroll'
     Check ($out.HorizontalAlignment -eq 'Right' -and $cards[$rows[45].id].HorizontalAlignment -eq 'Left') 'Wrong bubble alignment'
     Check ($out.ActualWidth -le $scroll.ViewportWidth) 'Bubble overflows narrow pane'

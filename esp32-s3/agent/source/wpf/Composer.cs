@@ -593,6 +593,9 @@ namespace OfficeChat {
             var shelfFiles=new ScrollViewer {Content=composerFiles,MaxHeight=112,
                 VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
             DockPanel.SetDock(shelfFiles,Dock.Top);
+            var contextStrip=BuildComposerContextStrip();
+            DockPanel.SetDock(contextStrip,Dock.Top);
+            fieldLayout.Children.Add(contextStrip);
             fieldLayout.Children.Add(shelfFiles);
             fieldLayout.Children.Add(field);
             var fieldFrame=new Border {Child=fieldLayout,CornerRadius=new CornerRadius(26),Background=Tone("#C9EDF4F2",SystemColors.ControlBrush),
@@ -923,7 +926,10 @@ namespace OfficeChat {
         void ApplyComposerDraft(Dictionary<string,object> data) {
             composerApplying=true;
             try {
-                bool draftAnon,draftUrgent; composerText.Text=StripFlags(Detail(data,"text"),out draftAnon,out draftUrgent).Replace("\r\n","\n").Replace("\n",Environment.NewLine);
+                bool draftAnon,draftUrgent; string draftQuote,draftLine,draftForward;
+                string draftText=StripContext(StripFlags(Detail(data,"text"),out draftAnon,out draftUrgent),out draftQuote,out draftLine,out draftForward);
+                RestoreComposerContext(draftQuote,draftLine,draftForward);
+                composerText.Text=draftText.Replace("\r\n","\n").Replace("\n",Environment.NewLine);
                 composerSelection.Clear();
                 pinnedDesks.Clear();
                 foreach (var item in DetailRows(data,"recipients")) {
@@ -1076,7 +1082,8 @@ namespace OfficeChat {
             composerAttach.IsEnabled=editable && ConversationId!="board" && !composerSelection.ContainsKey("board");
             bool hasFile=composerSources.Count>0;
             string body=composerText.Text.Replace("\r\n","\n");
-            int bytes=Encoding.UTF8.GetByteCount(body);
+            // A reply or forward header shares the message's 512 bytes.
+            int bytes=Encoding.UTF8.GetByteCount(ContextPrefix()+body);
             composerHint.Visibility=body.Length==0 ? Visibility.Visible : Visibility.Collapsed;
             var current=composerSeats.FirstOrDefault(seat=>seat.Id==ConversationId);
             composerHeading.Text=ConversationId=="all" ? "Усі" : current!=null ? current.Name :
@@ -1125,7 +1132,7 @@ namespace OfficeChat {
 
         string ComposerSnapshot(string prefix="") {
             var data=new Dictionary<string,object> {
-                {"text",prefix+composerText.Text},{"conversation_id",draftConversation=="" && composerSelection.Count==1 && composerSelection.ContainsKey("board") ? "board" : draftConversation},
+                {"text",prefix+ContextPrefix()+composerText.Text},{"conversation_id",draftConversation=="" && composerSelection.Count==1 && composerSelection.ContainsKey("board") ? "board" : draftConversation},
                 {"recipients",composerSelection.Select(p=>new {id=p.Key,fingerprint=p.Value,seat=pinnedDesks.ContainsKey(p.Key) ? pinnedDesks[p.Key] : null}).ToArray()},
                 {"attachments",composerSources.Select(f=>new {f.Path,f.Name,f.Kind}).ToArray()},
                 {"recovered_id",composerOrigin},{"delivery_id",composerDelivery}
@@ -1348,6 +1355,7 @@ namespace OfficeChat {
             composerApplying=true;
             try {
                 composerText.Clear();
+                SetComposerContext("","","",false);
                 composerSelection.Clear();
                 composerSources.Clear();
                 composerFiles.Children.Clear();

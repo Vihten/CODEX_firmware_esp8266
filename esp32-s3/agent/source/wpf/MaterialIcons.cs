@@ -28,7 +28,9 @@ namespace OfficeChat {
         public const string Emoji = "M21 12 A9 9 0 1 1 3 12 A9 9 0 1 1 21 12 Z M7.6 13.7 C9.2 17.6 14.8 17.6 16.4 13.7 M8.4 9.1 H8.9 M15.1 9.1 H15.6";
         public const string Group = "M13.2 8 A3.2 3.2 0 1 1 6.8 8 A3.2 3.2 0 1 1 13.2 8 Z M3 19 V17.8 C3 12 17 12 17 17.8 V19 Z M16.5 5.4 C20.2 5.9 20.2 10.4 16.8 11.1 M18.5 14.2 Q21 15.5 21 18.8";
         public const string Copy = "M11.5 7.5 H17 Q20.5 7.5 20.5 11 V17.5 Q20.5 21 17 21 H11.5 Q8 21 8 17.5 V11 Q8 7.5 11.5 7.5 Z M5 16 Q3.5 15.4 3.5 13 V6.5 Q3.5 3 7 3 H13 Q15 3 16 4.5";
-        public const string Check = "M4 12.4 L9.3 17.4 L20 6.5";
+        public const string Reply = "M9.5 5.5 L3.5 11.5 L9.5 17.5 M4 11.5 H13.5 Q20.5 11.5 20.5 18.5 V19";
+        public const string Forward = "M14.5 5.5 L20.5 11.5 L14.5 17.5 M20 11.5 H10.5 Q3.5 11.5 3.5 18.5 V19";
+        public const string Check ="M4 12.4 L9.3 17.4 L20 6.5";
         public const string Close = "M6.3 6.3 L17.7 17.7 M17.7 6.3 L6.3 17.7";
         public const string Send = "M3.5 4 L21 11.5 Q21.8 12 21 12.5 L3.5 20 L5.8 13.2 L14.2 12 L5.8 10.8 Z";
         public const string Chat = "M10 3 C15.5 2.6 20.5 3 21.2 8.4 C22.1 14.4 19.7 17.8 16 18.3 Q13.5 18.8 10.8 18.4 Q8.7 20.4 5 21.4 Q6.1 18.9 6 17.3 C3.4 16.2 2.8 13.7 3 10.1 Q3.2 3.6 10 3 Z M7.8 8.5 H16.8 M7.8 12.7 H13.6";

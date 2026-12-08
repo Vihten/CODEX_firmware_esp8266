@@ -30,7 +30,7 @@ namespace OfficeChat {
                 CanRecover=ComposerFlag(row,"can_recover");
                 Targets=DetailRows(row,"targets").ToArray();
                 var serializer=new JavaScriptSerializer {MaxJsonLength=Int32.MaxValue};
-                ContentSignature=serializer.Serialize(new object[] {Entry.Text,Entry.File,Entry.MissingText,Entry.Items.Select(
+                ContentSignature=serializer.Serialize(new object[] {Entry.Text,Entry.QuoteId,Entry.QuoteLine,Entry.ForwardFrom,Entry.File,Entry.MissingText,Entry.Items.Select(
                     item=>new object[] {item.Name,item.Key,item.Directory,item.Legacy,item.Size}).ToArray()});
                 Signature=serializer.Serialize(new object[] {Entry.Unread,Entry.Stamp,Entry.Sender,Entry.States,CanRecover,Targets});
             }
@@ -525,6 +525,7 @@ namespace OfficeChat {
             stamp.HorizontalAlignment=HorizontalAlignment.Right;
             var sender=card.Sender=JournalId(JournalLabel("",ThreadInk(message.Outgoing)),"MessageSender");
             sender.FontWeight=FontWeights.SemiBold; stack.Children.Add(sender);
+            AddMessageContext(stack,message);
             if(entry.Text.Length>0 || entry.MissingText) {
                 var body=JournalId(JournalBody(entry.MissingText ? "Текст не збережено" : entry.Text.TrimEnd()),"MessageBody");
                 body.Foreground=ThreadInk(message.Outgoing);
@@ -634,6 +635,13 @@ namespace OfficeChat {
                 var bounds=card.TransformToAncestor(threadScroll).TransformBounds(new Rect(card.RenderSize));
                 bounds.Intersect(new Rect(0,0,threadScroll.ViewportWidth,threadScroll.ViewportHeight));
                 if(!bounds.IsEmpty && bounds.Width>0 && bounds.Height>0) ids.Add(m.Entry.Id);
+            }
+            // A tapback has no bubble of its own: it is folded into the badge of the message it reacts to,
+            // so it can never scroll into view. It counts as read once its conversation is open.
+            string target,emoji; bool remove;
+            foreach(var m in threadMessages) {
+                if(m.Thread==threadPeer && m.Entry.Unread && !m.Outgoing && ParseReaction(m.Entry.RawText,out target,out emoji,out remove) &&
+                    !ids.Contains(m.Entry.Id)) ids.Add(m.Entry.Id);
             }
             if(ids.Count==0) return;
             threadMarking=true;

@@ -69,12 +69,41 @@ namespace OfficeChat {
         void Announce(string text) {
             AutomationProperties.SetName(this,text); InvalidateVisual();
         }
+        // A finished capsule shows its green tick for a moment, then folds away. A new transfer brings it back.
+        const int Hold=1100, Fold=280;
+        bool dismissed;
+        System.Windows.Threading.DispatcherTimer linger;
+        void Revive() {
+            if(linger!=null) { linger.Stop(); linger=null; }
+            if(!dismissed) return;
+            dismissed=false;
+            BeginAnimation(OpacityProperty,null); BeginAnimation(HeightProperty,null);
+            Opacity=1; Height=82; Visibility=Visibility.Visible;
+        }
+        void Linger(int finishing) {
+            if(dismissed || linger!=null) return;
+            linger=new System.Windows.Threading.DispatcherTimer {Interval=TimeSpan.FromMilliseconds(finishing+Hold)};
+            linger.Tick+=delegate { linger.Stop(); linger=null; if(stage==Stage.Done) Dismiss(); };
+            linger.Start();
+        }
+        void Dismiss() {
+            dismissed=true;
+            if(!Motion.Enabled) { Visibility=Visibility.Collapsed; return; }
+            var span=TimeSpan.FromMilliseconds(Fold);
+            var shrink=new DoubleAnimation(ActualHeight>0 ? ActualHeight : 82,0,span) {EasingFunction=Ease};
+            shrink.Completed+=delegate { if(dismissed) Visibility=Visibility.Collapsed; };
+            BeginAnimation(OpacityProperty,new DoubleAnimation(0,span) {EasingFunction=Ease});
+            BeginAnimation(HeightProperty,shrink);
+        }
+
         public void Idle() {
+            Revive();
             stage=Stage.Idle; name=""; known=false; outgoing=true;
             Move(Travel,0,0);Move(Lift,0,0);Move(Pocket,0,Motion.Quick);Move(Finish,0,0);
             Announce("Перетягніть файл");
         }
         public void Drag(string filename,double normalizedX) {
+            Revive();
             stage=Stage.Drag; name=filename??""; known=false; outgoing=true;
             Move(Finish,0,0);Move(Pocket,1,Motion.Quick);Move(Lift,1,Motion.Quick);
             Move(Travel,Unit(normalizedX),0);
@@ -82,6 +111,7 @@ namespace OfficeChat {
         }
         public void Dock(string filename) {
             if(stage==Stage.Dock && name==filename) return;
+            Revive();
             bool fromDrag=stage==Stage.Drag;
             stage=Stage.Dock; name=filename??""; known=false; outgoing=true;
             Move(Finish,0,0);Move(Pocket,1,Motion.Standard);Move(Travel,0,fromDrag?Motion.Standard:0);
@@ -97,6 +127,7 @@ namespace OfficeChat {
             stage=confirmed?Stage.Done:Stage.Transfer;
             if(!confirmed) Move(Travel,f,interpolate?Motion.Standard:0);Move(Lift,0,0);
             Move(Pocket,confirmed?0:1,Motion.Standard);Move(Finish,confirmed?1:0,firstReceipt?0:Motion.Standard);
+            if(confirmed) Linger(firstReceipt || !Motion.Enabled ? 0 : Motion.Standard); else Revive();
             Announce(confirmed?(sending?"Доставлено · ":"Отримано · ")+name :
                 "Передавання · "+name+" · "+(known?percentage.ToString(CultureInfo.InvariantCulture)+"%":"Розмір невідомий"));
         }

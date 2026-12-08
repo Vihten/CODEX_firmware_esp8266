@@ -105,14 +105,13 @@ namespace OfficeChat {
 
         Popup tapbackBar;
 
-        // Double-click or right-click on a received bubble opens the tapback bar above it.
+        // Double-click or right-click on a bubble opens the bar above it: tapbacks for a received message,
+        // then Відповісти and Переслати for any message.
         void WireTapbacks(ThreadCard card) {
             MouseButtonEventHandler open=delegate(object sender,MouseButtonEventArgs e) {
                 if (e.ChangedButton==MouseButton.Left && e.ClickCount<2) return;
                 var message=card.Tag as ThreadMessage;
-                if (message==null || message.Outgoing) return;
-                Guid parsed;
-                if (!Guid.TryParseExact(message.Entry.Id,"D",out parsed)) return;
+                if (!CanQuote(message)) return;
                 ShowTapbacks(card,message);
                 e.Handled=true;
             };
@@ -131,7 +130,7 @@ namespace OfficeChat {
             var popup=new Popup {Child=bar,PlacementTarget=card,Placement=PlacementMode.Top,AllowsTransparency=true,StaysOpen=false,
                 PopupAnimation=PopupAnimation.None,VerticalOffset=8,HorizontalOffset=-10};
             int index=0;
-            foreach (string emoji in Tapbacks) {
+            foreach (string emoji in message.Outgoing ? new string[0] : Tapbacks) {
                 string chosen=emoji;
                 bool active=mine==emoji;
                 var art=EmojiArtFor(emoji);
@@ -155,6 +154,7 @@ namespace OfficeChat {
                 }
                 index++;
             }
+            AddMessageActions(row,message,popup);
             tapbackBar=popup;
             popup.IsOpen=true;
             if (Motion.Enabled) Motion.Appear(bar,0.6,0,10,new Point(0.15,1),Motion.Bubble,true,false);

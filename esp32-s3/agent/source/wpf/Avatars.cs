@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.IO;
@@ -527,8 +527,12 @@ namespace OfficeChat {
             return template;
         }
 
+        // A light-dismiss popup closes on the press itself, so the click that follows must not reopen it.
+        int selfPickerClosedAt=Environment.TickCount-10000;
+
         void ToggleSelfPicker(FrameworkElement anchor) {
             if (selfPicker!=null && selfPicker.IsOpen) {selfPicker.IsOpen=false; return;}
+            if (unchecked(Environment.TickCount-selfPickerClosedAt)<400) return;
             var page=new StackPanel {Margin=new Thickness(16,14,16,16)};
             var title=ComposerLabel("Ваш аватар",Ink);
             title.FontSize=16; title.FontWeight=FontWeights.SemiBold; title.Margin=new Thickness(2,0,0,8);
@@ -590,7 +594,7 @@ namespace OfficeChat {
             if (AeroCaption.UiScale>1) shell.LayoutTransform=new ScaleTransform(AeroCaption.UiScale,AeroCaption.UiScale);
             selfPicker=new Popup {Child=shell,PlacementTarget=anchor,Placement=PlacementMode.Bottom,StaysOpen=false,
                 AllowsTransparency=true,PopupAnimation=PopupAnimation.None,HorizontalOffset=-14};
-            selfPicker.Closed+=delegate { selfViews.Remove(preview); selfHalos.Remove(preview.Halo); };
+            selfPicker.Closed+=delegate { selfViews.Remove(preview); selfHalos.Remove(preview.Halo); selfPickerClosedAt=Environment.TickCount; };
             selfPicker.IsOpen=true;
             Motion.Appear(frame,0.84,0,-10,new Point(0.1,0),Motion.Bubble,true,true);
         }

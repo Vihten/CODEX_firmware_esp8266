@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
@@ -434,6 +434,16 @@ namespace OfficeChat {
             requestedConversation=null;
             SetOfficeView(true);
             ShowComposerWindow();
+        }
+
+        // «Кабінет» toggles: a second press returns to the conversation that was open before the layout.
+        string mapReturnConversation="";
+        void ToggleOfficeMap() {
+            if (!showingMap) {mapReturnConversation=ConversationId ?? ""; OpenOfficeMap(); return;}
+            string back=mapReturnConversation;
+            if (String.IsNullOrEmpty(back)) return;
+            SetOfficeView(false);
+            SelectConversation(back);
         }
 
         void UpdateBroadcastNavigation() {

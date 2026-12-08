@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.Windows.Media;
 
 namespace OfficeChat {
@@ -30,6 +30,7 @@ namespace OfficeChat {
         public const string Copy = "M11.5 7.5 H17 Q20.5 7.5 20.5 11 V17.5 Q20.5 21 17 21 H11.5 Q8 21 8 17.5 V11 Q8 7.5 11.5 7.5 Z M5 16 Q3.5 15.4 3.5 13 V6.5 Q3.5 3 7 3 H13 Q15 3 16 4.5";
         public const string Reply = "M9.5 5.5 L3.5 11.5 L9.5 17.5 M4 11.5 H13.5 Q20.5 11.5 20.5 18.5 V19";
         public const string Forward = "M14.5 5.5 L20.5 11.5 L14.5 17.5 M20 11.5 H10.5 Q3.5 11.5 3.5 18.5 V19";
+        public const string Office = "M6.5 4 H9.5 Q11 4 11 5.5 V8.5 Q11 10 9.5 10 H6.5 Q5 10 5 8.5 V5.5 Q5 4 6.5 4 Z M14.5 4 H17.5 Q19 4 19 5.5 V8.5 Q19 10 17.5 10 H14.5 Q13 10 13 8.5 V5.5 Q13 4 14.5 4 Z M6.5 14 H9.5 Q11 14 11 15.5 V18.5 Q11 20 9.5 20 H6.5 Q5 20 5 18.5 V15.5 Q5 14 6.5 14 Z M14.5 14 H17.5 Q19 14 19 15.5 V18.5 Q19 20 17.5 20 H14.5 Q13 20 13 18.5 V15.5 Q13 14 14.5 14 Z";
         public const string Check ="M4 12.4 L9.3 17.4 L20 6.5";
         public const string Close = "M6.3 6.3 L17.7 17.7 M17.7 6.3 L6.3 17.7";
         public const string Send = "M3.5 4 L21 11.5 Q21.8 12 21 12.5 L3.5 20 L5.8 13.2 L14.2 12 L5.8 10.8 Z";

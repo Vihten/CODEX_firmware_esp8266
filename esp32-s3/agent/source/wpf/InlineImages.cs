@@ -154,6 +154,15 @@ namespace OfficeChat {
                     if (toast) fit.MaxWidth=Math.Min(maxWidth,pixels.PixelWidth*2);
                     image.Source=pixels;
                     fit.Visibility=Visibility.Visible;
+                    if (toast && Motion.Enabled) {
+                        // The card grows with the picture instead of jumping to its new height.
+                        var span=TimeSpan.FromMilliseconds(260);
+                        var ease=new System.Windows.Media.Animation.CubicEase {EasingMode=System.Windows.Media.Animation.EasingMode.EaseOut};
+                        fit.BeginAnimation(FrameworkElement.MaxHeightProperty,new System.Windows.Media.Animation.DoubleAnimation(24,maxHeight,span) {
+                            EasingFunction=ease,FillBehavior=System.Windows.Media.Animation.FillBehavior.Stop});
+                        fit.BeginAnimation(UIElement.OpacityProperty,new System.Windows.Media.Animation.DoubleAnimation(0,1,span) {
+                            EasingFunction=ease,FillBehavior=System.Windows.Media.Animation.FillBehavior.Stop});
+                    }
                     if (toast || clipboardImage) caption.Visibility=Visibility.Collapsed;
                     if (previewReady!=null) previewReady(item);
                 } catch (Exception) {

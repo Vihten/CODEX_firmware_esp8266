@@ -33,8 +33,18 @@ namespace OfficeChat {
         List<IncomingTransfer> transfers=new List<IncomingTransfer>();
         readonly HashSet<string> dismissedTransfers=new HashSet<string>();
         string shownPending;
-        bool inboxPolling, toastComposing, journalDragging;
-        DateTime toastExpires;
+        bool inboxPolling, journalDragging;
+        // Toasts stack upwards from the screen corner: inboxToast is the newest, at the bottom,
+        // and stackedToasts holds the older ones, oldest first. Each keeps its own deadline.
+        const int ToastStackLimit=3;
+        readonly List<Window> stackedToasts=new List<Window>();
+        readonly Dictionary<Window,DateTime> toastDeadlines=new Dictionary<Window,DateTime>();
+        readonly HashSet<Window> composingToasts=new HashSet<Window>();
+        readonly Dictionary<Window,double> toastTops=new Dictionary<Window,double>();
+        readonly Dictionary<Window,int> toastTargets=new Dictionary<Window,int>(), toastLefts=new Dictionary<Window,int>();
+        IntPtr toastMonitor;
+        bool toastGliding;
+        TimeSpan toastGlideStamp;
 
         static string[] JournalStrings(Dictionary<string,object> map, string key) {
             object value;
@@ -557,12 +567,7 @@ namespace OfficeChat {
                 if(shownPending!=null) { Call("InboxShown",shownPending); shownPending=null; }
                 try { RefreshIncomingTransfers(); }
                 catch(Exception ex) { Trace.TraceWarning("Office Chat transfer progress: {0}",ex.Message); }
-                if(inboxToast!=null && toastProgress==null) {
-                    if(toastComposing || attachmentMenuOwner==inboxToast || inboxToast.IsKeyboardFocusWithin || inboxToast.IsMouseOver || inboxToast.IsMouseCaptureWithin || journalDragging)
-                        toastExpires=DateTime.UtcNow.AddSeconds(8);
-                    if(DateTime.UtcNow<toastExpires) return;
-                    inboxToast.Close();
-                }
+                ExpireToasts();
                 string revision=Directory.GetLastWriteTimeUtc(Path.Combine(Root,"inbox")).Ticks.ToString(CultureInfo.InvariantCulture);
                 if(revision!=emptyInboxRevision) {
                     object raw;
@@ -571,7 +576,8 @@ namespace OfficeChat {
                     if(row!=null) {
                         var msg=new JournalEntry(row);
                         if(String.IsNullOrEmpty(msg.Id)) return;
-                        if(inboxToast!=null) {
+                        if(inboxToast!=null && toastProgress!=null) {
+                            // A transfer's progress card gives way to the message it was carrying.
                             replacingToast=true;
                             try {inboxToast.Close();} finally {replacingToast=false;}
                         }
@@ -607,14 +613,90 @@ namespace OfficeChat {
         [DllImport("user32.dll",EntryPoint="SetWindowPos")]
         static extern bool PositionToast(IntPtr hwnd,IntPtr after,int x,int y,int width,int height,uint flags);
 
-        static void AnchorToast(Window toast,IntPtr monitor) {
-            IntPtr hwnd=new WindowInteropHelper(toast).Handle;
+        // Bottom first: the newest toast, then older ones upwards.
+        List<Window> ToastStack() {
+            var stack=new List<Window>();
+            if(inboxToast!=null) stack.Add(inboxToast);
+            for(int i=stackedToasts.Count-1;i>=0;i--) stack.Add(stackedToasts[i]);
+            return stack;
+        }
+
+        // Hovering, focusing or using any card pauses the whole stack, so nothing moves under the pointer.
+        bool ToastHeld(Window toast) {
+            return composingToasts.Contains(toast) || attachmentMenuOwner==toast || toast.IsKeyboardFocusWithin ||
+                toast.IsMouseOver || toast.IsMouseCaptureWithin || journalDragging;
+        }
+
+        void ExpireToasts() {
+            var messages=ToastStack().Where(toast=>toast!=inboxToast || toastProgress==null).ToList();
+            if(messages.Count==0) return;
+            var now=DateTime.UtcNow;
+            if(messages.Any(ToastHeld)) {
+                foreach(var toast in messages) toastDeadlines[toast]=now.AddSeconds(8);
+                return;
+            }
+            foreach(var toast in messages) {
+                DateTime deadline;
+                if(!toastDeadlines.TryGetValue(toast,out deadline) || now>=deadline) toast.Close();
+            }
+        }
+
+        // Leave the stack at once and fade out; the cards above slide down into the gap.
+        void RetireToast(Window toast) {
+            stackedToasts.Remove(toast);
+            if(toast==inboxToast) inboxToast=null;
+            toast.Close();
+            AnchorStack(null);
+        }
+
+        // Place every card from the corner upwards. `snap` (and any card not placed yet) moves at once;
+        // the rest glide to their new places. A card that no longer fits on the screen is retired.
+        void AnchorStack(Window snap) {
             var info=new ToastMonitor{Size=Marshal.SizeOf(typeof(ToastMonitor))};
-            ToastRect rect;
-            if(hwnd==IntPtr.Zero || !GetToastMonitor(monitor,ref info) || !GetWindowRect(hwnd,out rect)) return;
-            int x=Math.Max(info.Work.Left,info.Work.Right-12-(rect.Right-rect.Left));
-            int y=Math.Max(info.Work.Top,info.Work.Bottom-12-(rect.Bottom-rect.Top));
-            PositionToast(hwnd,IntPtr.Zero,x,y,0,0,0x0015); // NOSIZE | NOZORDER | NOACTIVATE
+            if(!GetToastMonitor(toastMonitor,ref info)) return;
+            int bottom=info.Work.Bottom-12;
+            var overflow=new List<Window>();
+            bool glide=false;
+            foreach(var toast in ToastStack()) {
+                IntPtr hwnd=new WindowInteropHelper(toast).Handle;
+                ToastRect rect;
+                if(hwnd==IntPtr.Zero || !GetWindowRect(hwnd,out rect)) continue;
+                int x=Math.Max(info.Work.Left,info.Work.Right-12-(rect.Right-rect.Left));
+                int y=bottom-(rect.Bottom-rect.Top);
+                if(y<info.Work.Top) {
+                    if(toast!=inboxToast) {overflow.Add(toast); continue;}
+                    y=info.Work.Top;
+                }
+                toastTargets[toast]=y; toastLefts[toast]=x;
+                double top;
+                if(toast==snap || !toastTops.TryGetValue(toast,out top) || !Motion.Enabled) {
+                    toastTops[toast]=y;
+                    PositionToast(hwnd,IntPtr.Zero,x,y,0,0,0x0015); // NOSIZE | NOZORDER | NOACTIVATE
+                } else if(Math.Abs(top-y)>0.5 || rect.Left!=x) glide=true;
+                bottom=y;
+            }
+            foreach(var toast in overflow) {stackedToasts.Remove(toast); toast.Close();}
+            if(glide && !toastGliding) {
+                toastGliding=true; toastGlideStamp=TimeSpan.Zero;
+                CompositionTarget.Rendering+=GlideToasts;
+            }
+        }
+
+        void GlideToasts(object sender,EventArgs e) {
+            var time=((RenderingEventArgs)e).RenderingTime;
+            double elapsed=toastGlideStamp==TimeSpan.Zero ? 16 : Math.Max(1,Math.Min(64,(time-toastGlideStamp).TotalMilliseconds));
+            toastGlideStamp=time;
+            bool moving=false;
+            foreach(var toast in ToastStack()) {
+                double top; int target;
+                if(!toastTops.TryGetValue(toast,out top) || !toastTargets.TryGetValue(toast,out target)) continue;
+                double next=top+(target-top)*(1-Math.Exp(-elapsed/55));
+                if(Math.Abs(target-next)<0.6) next=target; else moving=true;
+                toastTops[toast]=next;
+                IntPtr hwnd=new WindowInteropHelper(toast).Handle;
+                if(hwnd!=IntPtr.Zero) PositionToast(hwnd,IntPtr.Zero,toastLefts[toast],(int)Math.Round(next),0,0,0x0015);
+            }
+            if(!moving) {toastGliding=false; CompositionTarget.Rendering-=GlideToasts;}
         }
 
         // Ctrl+Shift+T in the chat window shows a sample incoming toast, to review how notifications look.
@@ -913,7 +995,8 @@ namespace OfficeChat {
             sender.ToolTip="Відкрити розмову";
             sender.HorizontalContentAlignment=HorizontalAlignment.Stretch;
             sender.BorderThickness=new Thickness(0);sender.Padding=new Thickness(0);
-            header.Margin=new Thickness(0,0,0,2);
+            // Over a picture the header keeps clear of the hover rail, so the time is never covered.
+            header.Margin=new Thickness(0,0,picture ? 38 : 0,2);
             if(msg.Time!=default(DateTimeOffset)) {
                 var stamp=JournalId(JournalLabel(msg.Time.LocalDateTime.ToString("HH:mm",CultureInfo.InvariantCulture),Muted),"ToastTime");
                 stamp.FontSize=12; stamp.VerticalAlignment=VerticalAlignment.Center; stamp.Margin=new Thickness(8,0,0,0);
@@ -942,7 +1025,8 @@ namespace OfficeChat {
                     var remaining=new HashSet<JournalItem>(msg.Items);
                     content.Children.Add(JournalFiles(msg,true,delegate(JournalItem item) {
                         remaining.Remove(item);
-                        if(remaining.Count==0) receipt.Visibility=Visibility.Collapsed;
+                        // The receipt folds itself away after its tick; collapsing it here would make the card jump.
+                        if(remaining.Count==0 && !Motion.Enabled) receipt.Visibility=Visibility.Collapsed;
                     }));
                 }
             }
@@ -989,7 +1073,7 @@ namespace OfficeChat {
                     if(e.Key==Key.Enter) {e.Handled=true;submit();}
                 };
                 reply=JournalId(ActionButton("Відповісти",delegate {
-                    toastComposing=true;reply.Visibility=Visibility.Collapsed;editor.Visibility=Visibility.Visible;
+                    composingToasts.Add(window);reply.Visibility=Visibility.Collapsed;editor.Visibility=Visibility.Visible;
                     if(!picture) content.Margin=new Thickness(0,0,38,0);
                     window.Activate();field.Focus();Keyboard.Focus(field);
                 }),"ToastReply");
@@ -1002,13 +1086,21 @@ namespace OfficeChat {
                 }
                 reply.HorizontalAlignment=HorizontalAlignment.Right;
                 reply.VerticalAlignment=VerticalAlignment.Bottom;
-                reply.Margin=picture ? new Thickness(0,0,8,8) : new Thickness(0);
+                // The key floats over the bottom-right corner while the pointer is on the card: over the picture,
+                // or reaching into the card's bottom padding below text and files. No strip is reserved for it.
+                reply.Margin=picture ? new Thickness(0,0,8,8) : new Thickness(0,0,-4,-8);
+                if(!picture) {
+                    // A short card is no taller than the rail itself: the key then steps left of the rail.
+                    var replyKey=reply;
+                    layout.SizeChanged+=delegate {
+                        bool crowded=layout.ActualHeight<railShell.ActualHeight+replyKey.ActualHeight+2;
+                        replyKey.Margin=crowded ? new Thickness(0,0,44,-8) : new Thickness(0,0,-4,-8);
+                    };
+                }
                 reply.RenderTransform=replyLift;
                 reply.Opacity=0;
                 reply.IsHitTestVisible=false;
                 layout.Children.Add(reply);
-                // Text and files keep room for the key below them; a picture lets it float over its corner.
-                if(!picture) content.Margin=new Thickness(0,0,38,40);
                 content.Children.Add(editor);content.Children.Add(error);
             }
             PresentToast(window);
@@ -1055,13 +1147,15 @@ namespace OfficeChat {
         void PresentToast(Window window) {
             ToastPoint cursor;GetCursorPos(out cursor);
             IntPtr monitor=MonitorFromPoint(cursor,2);
+            // The whole stack follows the newest card to the pointer's monitor.
+            toastMonitor=monitor;
             window.SourceInitialized+=delegate {
                 var source=(HwndSource)PresentationSource.FromVisual(window);
                 source.AddHook(delegate(IntPtr hwnd,int message,IntPtr w,IntPtr l,ref bool handled) {
-                    if(message==0x0021 && !toastComposing) {handled=true;return new IntPtr(3);} // MA_NOACTIVATE
+                    if(message==0x0021 && !composingToasts.Contains(window)) {handled=true;return new IntPtr(3);} // MA_NOACTIVATE
                     return IntPtr.Zero;
                 });
-                AnchorToast(window,monitor);
+                AnchorStack(window);
                 var info=new ToastMonitor {Size=Marshal.SizeOf(typeof(ToastMonitor))};
                 if(GetToastMonitor(monitor,ref info)) {
                     var toDip=source.CompositionTarget.TransformFromDevice;
@@ -1072,10 +1166,16 @@ namespace OfficeChat {
             // SizeToContent can finish resizing the HWND after WPF raises SizeChanged.
             window.SizeChanged+=delegate {
                 window.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded,new Action(delegate {
-                    if(window.IsVisible) AnchorToast(window,monitor);
+                    if(window.IsVisible) AnchorStack(window);
                 }));
             };
-            window.Closed+=delegate {inboxToast=null;toastComposing=false;};
+            window.Closed+=delegate {
+                if(inboxToast==window) inboxToast=null;
+                stackedToasts.Remove(window);
+                composingToasts.Remove(window);
+                toastDeadlines.Remove(window); toastTops.Remove(window); toastTargets.Remove(window); toastLefts.Remove(window);
+                AnchorStack(null);
+            };
             window.PreviewKeyDown+=delegate(object s,KeyEventArgs e) {
                 if(e.Key!=Key.Escape) return;
                 if(progressToastId!=null) dismissedTransfers.Add(progressToastId);
@@ -1110,7 +1210,7 @@ namespace OfficeChat {
                 fade.Completed+=delegate {if(window.IsVisible) {allowClose=true;window.Close();}};
                 content.BeginAnimation(UIElement.OpacityProperty,fade);
             };
-            toastComposing=false;toastExpires=DateTime.UtcNow.AddSeconds(8);
+            toastDeadlines[window]=DateTime.UtcNow.AddSeconds(8);
             var surface=window.Content as FrameworkElement;
             if(surface!=null && Motion.Enabled) {
                 surface.Opacity=0;
@@ -1123,8 +1223,11 @@ namespace OfficeChat {
                 };
                 window.ContentRendered+=reveal;
             }
-            window.Show();inboxToast=window;
-            AnchorToast(window,monitor);
+            // The card on screen moves up one place; past the limit the oldest one leaves.
+            if(inboxToast!=null && inboxToast!=window) {stackedToasts.Add(inboxToast); inboxToast=null;}
+            while(stackedToasts.Count>ToastStackLimit-1) RetireToast(stackedToasts[0]);
+            inboxToast=window;window.Show();
+            AnchorStack(window);
         }
     }
 }

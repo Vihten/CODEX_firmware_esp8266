@@ -30,7 +30,7 @@ namespace OfficeChat {
                 CanRecover=ComposerFlag(row,"can_recover");
                 Targets=DetailRows(row,"targets").ToArray();
                 var serializer=new JavaScriptSerializer {MaxJsonLength=Int32.MaxValue};
-                ContentSignature=serializer.Serialize(new object[] {Entry.Text,Entry.QuoteId,Entry.QuoteLine,Entry.ForwardFrom,Entry.File,Entry.MissingText,Entry.Items.Select(
+                ContentSignature=serializer.Serialize(new object[] {Entry.Text,Entry.Anonymous,Entry.QuoteId,Entry.QuoteLine,Entry.ForwardFrom,Entry.File,Entry.MissingText,Entry.Items.Select(
                     item=>new object[] {item.Name,item.Key,item.Directory,item.Legacy,item.Size}).ToArray()});
                 Signature=serializer.Serialize(new object[] {Entry.Unread,Entry.Stamp,Entry.Sender,Entry.States,CanRecover,Targets});
             }
@@ -537,7 +537,17 @@ namespace OfficeChat {
                 stack.Children.Add(JournalFiles(entry,false));
             }
             else if(message.Outgoing && entry.File.Length>0) stack.Children.Add(JournalLabel(entry.File,ThreadInk(true)));
-            card.Receipts=new StackPanel(); stack.Children.Add(card.Receipts); stack.Children.Add(stamp);
+            card.Receipts=new StackPanel(); stack.Children.Add(card.Receipts);
+            if (entry.Anonymous) {
+                const string label="Надіслано анонімно";
+                var footer=new StackPanel {Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right};
+                var badge=JournalId(new Border {Child=IncognitoIcon(ThreadMeta(message.Outgoing),15),
+                    Background=Brushes.Transparent,Margin=new Thickness(0,3,5,0),ToolTip=label},"AnonymousMessageIcon");
+                AutomationProperties.SetName(badge,label);
+                footer.Children.Add(badge);
+                footer.Children.Add(stamp);
+                stack.Children.Add(footer);
+            } else stack.Children.Add(stamp);
             // Tapback badge rides on the bubble's top corner, half outside it, like iMessage.
             card.ReactionHost=new Grid {VerticalAlignment=VerticalAlignment.Top,
                 HorizontalAlignment=message.Outgoing ? HorizontalAlignment.Left : HorizontalAlignment.Right,

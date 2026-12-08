@@ -62,7 +62,7 @@ $rows=@(foreach($i in 1..46){
 })
 $rows[44]=@{id='sent-'+[guid]::NewGuid().ToString();conversation_id=$peer;sender_name='Ви';text='Чернетка';
     received=[datetimeoffset]::Now.AddSeconds(-20).ToString('o');outgoing=$true;can_recover=$true;items=@(@{name='archive.zip';kind='file'})}
-$rows+=@{id=$sent;conversation_id=$peer;sender_name='Ви';text='Надіслано';received=[datetimeoffset]::Now.ToString('o');
+$rows+=@{id=$sent;conversation_id=$peer;sender_name='Ви';text=([string][char]0x2063+'⟦a⟧'+[char]0x2063+'Надіслано');received=[datetimeoffset]::Now.ToString('o');
     outgoing=$true;targets=@(@{id=$peer;state='failed';can_retry=$true;file_error='peer-offline'});
     items=@(@{name='report.pdf';key='0';kind='file'})}
 $group=[guid]::NewGuid().ToString()
@@ -148,6 +148,10 @@ try {
     Check ($rest -ceq '' -and $parts[3] -ceq 'Олег') 'Forward mark without text does not round-trip'
     Check ($type.GetMethod('ShortLine',$flags).Invoke($null,@(('👍'*50),40)).Length -le 80) 'Snippet not shortened by text elements'
     $out=$cards[$sent]; $scroll=Field 'threadScroll'
+    $badge=ById $out 'AnonymousMessageIcon'
+    Check ($badge -and $badge.IsVisible -and $badge.ToolTip -ceq 'Надіслано анонімно' -and
+        [Windows.Automation.AutomationProperties]::GetName($badge) -ceq $badge.ToolTip) 'Missing anonymous message indicator'
+    Check (!(ById $forwardCard 'AnonymousMessageIcon')) 'Ordinary forward marked anonymous'
     Check ($out.HorizontalAlignment -eq 'Right' -and $cards[$rows[45].id].HorizontalAlignment -eq 'Left') 'Wrong bubble alignment'
     Check ($out.ActualWidth -le $scroll.ViewportWidth) 'Bubble overflows narrow pane'
     $actionable=ById $out 'OpenAttachment'

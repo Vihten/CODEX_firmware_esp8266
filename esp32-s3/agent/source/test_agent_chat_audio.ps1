@@ -11,6 +11,21 @@ function Assert-Throws($Action, $Pattern) {
 
 # Exercise the same native enumeration used in the packaged agent.
 Initialize-AgentSpeaker
+$tone = [CodexLan.SpeakerAudio]::BoardChimeWave()
+$rate = [BitConverter]::ToInt32($tone, 24)
+if ([Text.Encoding]::ASCII.GetString($tone, 0, 4) -ne 'RIFF' -or
+    [Text.Encoding]::ASCII.GetString($tone, 8, 4) -ne 'WAVE' -or
+    $rate -ne 44100 -or $tone.Length -ne (44 + 2 * $rate * 0.94)) {
+    throw 'Invalid built-in board chime'
+}
+foreach ($window in @(@(0, 180, $false), @(210, 390, $true), @(430, 470, $false), @(510, 800, $true))) {
+    $audible = $false
+    for ($ms = $window[0]; $ms -lt $window[1]; $ms++) {
+        $offset = 44 + 2 * [int]($ms * $rate / 1000)
+        if ([Math]::Abs([int][BitConverter]::ToInt16($tone, $offset)) -gt 100) { $audible = $true; break }
+    }
+    if ($audible -ne $window[2]) { throw "Unexpected audio in window $($window[0]) ms" }
+}
 $devices = [CodexLan.SpeakerAudio]::Devices()
 $missingId = [guid]::NewGuid().ToString()
 $task = Start-SpeakerPlayback -EndpointId $missingId -Path $PSCommandPath

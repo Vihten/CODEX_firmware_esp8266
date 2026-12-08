@@ -74,6 +74,8 @@ $addresses = '127.0.0.2','127.0.0.3'
 $reservation = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]$addresses[0],0))
 $port = $reservation.Client.LocalEndPoint.Port
 $reservation.Close()
+# Reusable election fixtures include arbitrary test identities.
+function Send-FixtureChime($Peer,$Device,$Id) { $Peer.SendBoardChime($Device,$Id,$null) }
 function Start-Fixture($Index,$Id,$Name,$Target=$addresses[1-$Index]) {
     $dir = Join-Path $root $Id
     foreach ($sub in 'inbox','seen') { [void][IO.Directory]::CreateDirectory((Join-Path $dir $sub)) }
@@ -155,7 +157,9 @@ function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
             [void]$worker.AddScript({
                 param($listener,$cert,$mode,$pin)
                 $ErrorActionPreference = 'Stop'
-                foreach ($op in 'CHIME_QUERY_V2','CHIME_QUERY','CHIME') {
+                $ops=@('CHIME_QUERY_V2','CHIME_QUERY','CHIME')
+                if ($mode -eq 'drop') { $ops+='CHIME_STATUS' }
+                foreach ($op in $ops) {
                     $tcp = $listener.AcceptTcpClient()
                     try {
                         $tls = [Net.Security.SslStream]::new($tcp.GetStream(),$false,{
@@ -170,7 +174,7 @@ function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
                         $length = 256*$reader.ReadByte()+$reader.ReadByte()
                         $frame = [Text.Encoding]::UTF8.GetString($reader.ReadBytes($length)).Split('|')
                         if ($frame[1] -cne $op) { throw "Unexpected fixture operation $($frame[1])" }
-                        if ($op -ceq 'CHIME_QUERY_V2') { continue } # Legacy receiver closes unknown operations.
+                        if ($op -cin 'CHIME_QUERY_V2','CHIME_STATUS') { continue } # Legacy receiver closes unknown operations.
                         if ($op -ceq 'CHIME' -and $mode -ceq 'drop') { continue }
                         $status = if ($op -ceq 'CHIME') { 'INELIGIBLE' } else { 'ELIGIBLE' }
                         $answer = 'LFPEER1',($op+'_ACK'),$frame[3],$frame[2],$frame[4],$frame[6],$status
@@ -187,9 +191,10 @@ function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
             Set-FixtureBoardReceipt $eventId 'delivered'
             $filename = "$device-$aId-$eventId.json"
             if ($mode -eq 'decline') {
-                Check ((Send-ChatBoardChime $a $device $eventId) -ceq $bId) 'Explicit negative commit did not reselect'
+                Check ((Send-FixtureChime $a $device $eventId) -ceq $bId) 'Explicit negative commit did not reselect'
             } else {
-                Reject { Send-ChatBoardChime $a $device $eventId } 'lost commit receipt'
+                Reject { Send-FixtureChime $a $device $eventId } 'lost commit receipt'
+                Check ($a.BoardChimeStatus($device,$eventId) -ceq 'UNKNOWN') 'Legacy owner yielded a playback result'
                 $owner = Get-Content "$root/$aId/chime-owners/$filename" -Raw | ConvertFrom-Json
                 Check ($owner.owner -ceq $PreferredId -and -not [IO.File]::Exists("$root/$bId/chime-pending/$filename")) 'Ambiguous commit changed owner'
             }
@@ -316,25 +321,32 @@ try {
     $localChime = [guid]::NewGuid().ToString()
     Set-ChatPeerChimeEligible $a $true
     Set-ChatPeerChimeEligible $b $true
-    Reject { Send-ChatBoardChime $a $device $localChime } 'no board receipt'
+    Reject { Send-FixtureChime $a $device $localChime } 'no board receipt'
     foreach ($state in 'pending','uncertain','failed') {
         Set-FixtureBoardReceipt $localChime $state
-        Reject { Send-ChatBoardChime $a $device $localChime } "board receipt $state"
+        Reject { Send-FixtureChime $a $device $localChime } "board receipt $state"
     }
     Set-FixtureBoardReceipt $localChime 'delivered'
     [IO.File]::SetLastWriteTimeUtc("$journalDir/$localChime.json",[datetime]::UtcNow.AddMinutes(-16))
-    Reject { Send-ChatBoardChime $a $device $localChime } 'expired board receipt after claim retention'
+    Reject { Send-FixtureChime $a $device $localChime } 'expired board receipt after claim retention'
     Set-FixtureBoardReceipt $localChime 'delivered'
-    Reject { Send-ChatBoardChime $a 'ABCDEF' $localChime } 'different board'
-    Check ((Send-ChatBoardChime $a $device $localChime) -ceq $aId) 'Eligible sender did not win'
+    Reject { Send-FixtureChime $a 'ABCDEF' $localChime } 'different board'
+    Check ((Send-FixtureChime $a $device $localChime) -ceq $aId) 'Eligible sender did not win'
     $localFile = "$root/$aId/chime-pending/$device-$aId-$localChime.json"
     Check ([IO.File]::Exists($localFile)) 'Sender did not queue local chime'
+    Check ($a.BoardChimeStatus($device,$localChime) -ceq 'PENDING') 'Local pending receipt'
+    Reject { $a.CompleteChime($device,$aId,$localChime,$true) } 'completion before claim'
+    [IO.File]::Move($localFile,($localFile.Replace('chime-pending','chime-claimed')))
+    $a.CompleteChime($device,$aId,$localChime,$false)
+    $a.CompleteChime($device,$aId,$localChime,$true)
+    Check ($a.BoardChimeStatus($device,$localChime) -ceq 'FAILED') 'Terminal failure changed'
+    Check (-not (Send-ChatBoardChime $a $device $localChime)) 'Office election recommitted excluded owner'
     function Check-ChimeRoute($LocalEligible,$LocalActive,$RemoteEligible,$RemoteActive,$Expected) {
         Set-ChatPeerChimeEligible $a $LocalEligible $LocalActive
         Set-ChatPeerChimeEligible $b $RemoteEligible $RemoteActive
         $eventId = [guid]::NewGuid().ToString()
         Set-FixtureBoardReceipt $eventId 'delivered'
-        Check ((Send-ChatBoardChime $a $device $eventId) -ceq $Expected) "Wrong owner for active flags $LocalActive/$RemoteActive"
+        Check ((Send-FixtureChime $a $device $eventId) -ceq $Expected) "Wrong owner for active flags $LocalActive/$RemoteActive"
         $filename = "$device-$aId-$eventId.json"
         foreach ($peerId in $aId,$bId) {
             Check ([IO.File]::Exists("$root/$peerId/chime-pending/$filename") -eq ($peerId -ceq $Expected)) 'Wrong queue after election'
@@ -351,20 +363,32 @@ try {
     Set-FixtureBoardReceipt $remoteChime 'delivered'
     Set-ChatPeerChimeEligible $a $false
     Set-ChatPeerChimeEligible $b $false
-    Check (-not (Send-ChatBoardChime $a $device $remoteChime)) 'Ineligible peer selected'
+    Check (-not (Send-FixtureChime $a $device $remoteChime)) 'Ineligible peer selected'
     Set-ChatPeerChimeEligible $b $true
     Remove-ChatPeerTrust $b $aId
-    Check (-not (Send-ChatBoardChime $a $device $remoteChime)) 'Chime accepted without bilateral trust'
+    Check (-not (Send-FixtureChime $a $device $remoteChime)) 'Chime accepted without bilateral trust'
     Set-ChatPeerTrust $b $aId 'Fixture A' $a.Pin
-    Check ((Send-ChatBoardChime $a $device $remoteChime) -ceq $bId) 'Remote chime election'
+    Check ((Send-FixtureChime $a $device $remoteChime) -ceq $bId) 'Remote chime election'
     $basename = "$device-$aId-$remoteChime.json"
     $pending = "$root/$bId/chime-pending/$basename"
     $chime = Get-Content -LiteralPath $pending -Raw | ConvertFrom-Json
     Check ($chime.sender_id -ceq $aId -and $chime.device -ceq $device -and $chime.id -ceq $remoteChime) 'Wrong remote chime identity'
     [IO.File]::Move($pending,"$root/$bId/chime-claimed/$basename")
+    Check ($a.BoardChimeStatus($device,$remoteChime) -ceq 'PENDING') 'Claim treated as playback'
+    $b.CompleteChime($device,$aId,$remoteChime,$true)
+    Check ($a.BoardChimeStatus($device,$remoteChime) -ceq 'PLAYED') 'Pinned owner playback receipt'
+    $ownerFile="$root/$aId/chime-owners/$basename"
+    $originalOwner=[IO.File]::ReadAllText($ownerFile)
+    try {
+        [IO.File]::WriteAllText($ownerFile,($originalOwner.Replace($b.Pin,('0'*64))))
+        Check ($a.BoardChimeStatus($device,$remoteChime) -ceq 'UNKNOWN') 'Current trust overrode persisted owner pin'
+    } finally { [IO.File]::WriteAllText($ownerFile,$originalOwner) }
+    $a.Remove($bId)
+    Check ($a.BoardChimeStatus($device,$remoteChime) -ceq 'UNKNOWN') 'Removed binding yielded receipt'
+    $a.Trust($bId,'Fixture B',$b.Pin)
     Set-ChatPeerChimeEligible $a $true
     Set-ChatPeerChimeEligible $b $false
-    Check ((Send-ChatBoardChime $a $device $remoteChime) -ceq $bId) 'Retry reassigned claimed chime'
+    Check ((Send-FixtureChime $a $device $remoteChime) -ceq $bId) 'Retry reassigned claimed chime'
     Check (-not ([IO.File]::Exists($pending) -or [IO.File]::Exists("$root/$aId/chime-pending/$basename"))) 'Duplicate chime'
     # Full history rejects new work while preserving live deduplication records.
     $fullId = [guid]::NewGuid().ToString()
@@ -377,19 +401,19 @@ try {
         [IO.File]::WriteAllText($old,'{}')
         [IO.File]::SetLastWriteTimeUtc($old,[datetime]::UtcNow.AddMinutes(-16))
     }
-    Check (-not (Send-ChatBoardChime $a $device $fullId)) 'Owner capacity exceeded'
+    Check (-not (Send-FixtureChime $a $device $fullId)) 'Owner capacity exceeded'
     $a.PruneChimeRecords()
     Check ([IO.Directory]::GetFiles($owners,'*.json').Length -eq $ownerCount) 'Expired owners retained'
     $claims = "$root/$aId/chime-claimed"
-    $occupied = [IO.Directory]::GetFiles("$root/$aId/chime-pending",'*.json').Length
+    $occupied = [IO.Directory]::GetFiles("$root/$aId/chime-pending",'*.json').Length + [IO.Directory]::GetFiles($claims,'*.json').Length
     for ($i=$occupied; $i -lt 128; $i++) {
         $old = Join-Path $claims ("fixture-$i.json")
         [IO.File]::WriteAllText($old,'{}')
         [IO.File]::SetLastWriteTimeUtc($old,[datetime]::UtcNow.AddMinutes(-16))
     }
-    Check (-not (Send-ChatBoardChime $a $device $fullId)) 'Playback capacity exceeded'
+    Check (-not (Send-FixtureChime $a $device $fullId)) 'Playback capacity exceeded'
     $a.PruneChimeRecords()
-    Check ((Send-ChatBoardChime $a $device $fullId) -ceq $aId) 'Expired claims retained'
+    Check ((Send-FixtureChime $a $device $fullId) -ceq $aId) 'Expired claims retained'
     Set-ChatPeerChimeEligible $a $false
     Set-ChatPeerChimeEligible $b $true
     $extraCertId = FixtureId
@@ -409,18 +433,61 @@ try {
                 Start-Sleep -Milliseconds 40
             }
             $preferred.SetChimeEligible($true)
+            if ($preferredId -ceq '885277C6') {
+                $secondKeyId=FixtureId
+                $secondCert=Get-ChatPeerCertificate $secondKeyId
+                $secondId='BD1A6B88'
+                foreach ($sub in 'inbox','seen') { [void][IO.Directory]::CreateDirectory("$root/second/$sub") }
+                $second=[CodexLan.PeerWireV1]::new("$root/second",$secondId,'Second speaker',$secondCert,
+                    [ipaddress]'127.0.0.6',[ipaddress]$addresses[0],$port,0,[string[]]@())
+                try {
+                    $second.Trust($aId,'Fixture A',$a.Pin)
+                    $a.Trust($secondId,'Second speaker',$second.Pin)
+                    $wait.Restart()
+                    while (-not ($a.Roster() | Where-Object { $_.id -ceq $secondId -and $_.online })) {
+                        Check ($wait.Elapsed.TotalSeconds -lt 12) 'Second speaker discovery timed out'
+                        Start-Sleep -Milliseconds 40
+                    }
+                    $second.SetChimeEligible($true,$true)
+                    foreach ($firstActive in $false,$true) {
+                        $preferred.SetChimeEligible($true,$firstActive)
+                        $tie=[guid]::NewGuid().ToString()
+                        Set-FixtureBoardReceipt $tie 'delivered'
+                        $winner=if ($firstActive) { $preferredId } else { $secondId }
+                        Check ((Send-ChatBoardChime $a $device $tie) -ceq $winner) 'Two-speaker office election'
+                        $leaf="$device-$aId-$tie.json"
+                        Check ([IO.File]::Exists("$dir/chime-pending/$leaf") -eq $firstActive) 'First speaker queue mismatch'
+                        Check ([IO.File]::Exists("$root/second/chime-pending/$leaf") -ne $firstActive) 'Second speaker queue mismatch'
+                    }
+                } finally {
+                    $a.Remove($secondId)
+                    $second.Dispose()
+                    $preferred.SetChimeEligible($true)
+                }
+            }
             $eventId = [guid]::NewGuid().ToString()
             Set-FixtureBoardReceipt $eventId 'delivered'
-            Check ((Send-ChatBoardChime $a $device $eventId) -ceq $preferredId) "Preferred $preferredId lost to another eligible peer"
+            Check ((Send-FixtureChime $a $device $eventId) -ceq $preferredId) "Preferred $preferredId lost to another eligible peer"
             Set-ChatPeerChimeEligible $b $true $true
             $activeId = [guid]::NewGuid().ToString()
             Set-FixtureBoardReceipt $activeId 'delivered'
-            Check ((Send-ChatBoardChime $a $device $activeId) -ceq $bId) 'Connected preferred PC hid an active remote'
+            Check ((Send-FixtureChime $a $device $activeId) -ceq $bId) 'Connected preferred PC hid an active remote'
+            $preId=[guid]::NewGuid().ToString()
+            Set-FixtureBoardReceipt $preId 'pending'
+            Reject { Send-ChatPreBoardChime $a $device $preId } 'pending journal without pre-send deadline'
+            $pre=Get-Content "$journalDir/$preId.json" -Raw | ConvertFrom-Json
+            $now=[DateTimeOffset]::UtcNow
+            $pre.targets[0] | Add-Member started $now.ToUnixTimeSeconds()
+            $pre.targets[0] | Add-Member chime_deadline_ms ($now.ToUnixTimeMilliseconds()+5000)
+            [IO.File]::WriteAllText("$journalDir/$preId.json",($pre | ConvertTo-Json -Depth 4))
+            Check ((Send-ChatPreBoardChime $a $device $preId) -ceq $preferredId) 'Office election included unrelated active route'
+            Set-FixtureBoardReceipt $preId 'delivered'
+            Check ((Send-ChatBoardChime $a $device $preId) -ceq $preferredId) 'Post-send changed owner'
             Set-ChatPeerChimeEligible $b $true
             for ($n=1; $n -lt 128; $n++) { [IO.File]::WriteAllText("$dir/chime-claimed/$n.json",'{}') }
             $fallbackId = [guid]::NewGuid().ToString()
             Set-FixtureBoardReceipt $fallbackId 'delivered'
-            Check ((Send-ChatBoardChime $a $device $fallbackId) -ceq $bId) 'A full preferred mailbox hid an eligible fallback'
+            Check ((Send-FixtureChime $a $device $fallbackId) -ceq $bId) 'A full preferred mailbox hid an eligible fallback'
             $preferredPort = $preferred.TcpPort
             $preferred.Dispose()
             if ($preferredId -ceq 'BD1A6B88') {
@@ -445,7 +512,11 @@ try {
         Set-FixtureBoardReceipt $lost 'delivered'
         Set-ChatPeerChimeEligible $a $false
         $clock = [Diagnostics.Stopwatch]::StartNew()
-        Check (-not (Send-ChatBoardChime $a $device $lost)) 'Silent peer selected'
+        Check ($a.BoardChimeStatus($device,$remoteChime) -ceq 'UNKNOWN') 'Stalled owner returned playback'
+        Check ($silent.Pending() -and $clock.ElapsedMilliseconds -lt 1800) 'Playback query exceeded budget'
+        $silent.AcceptTcpClient().Close()
+        $clock.Restart()
+        Check (-not (Send-FixtureChime $a $device $lost)) 'Silent peer selected'
         Check ($silent.Pending() -and $clock.ElapsedMilliseconds -lt 2000) 'Silent peer exceeded lookup budget'
         $silent.AcceptTcpClient().Close()
         # Seed only the discovery cache for this timing fixture. All TCP/TLS queries
@@ -466,7 +537,7 @@ try {
             try { $cache[$key]=$location } finally { [Threading.Monitor]::Exit($sync) }
         }
         $clock.Restart()
-        Check (-not (Send-ChatBoardChime $a $device $lost)) 'Stalled peers elected'
+        Check (-not (Send-FixtureChime $a $device $lost)) 'Stalled peers elected'
         $elapsed = $clock.ElapsedMilliseconds
         $connections = 0
         while ($silent.Pending()) { $silent.AcceptTcpClient().Close(); $connections++ }
@@ -530,8 +601,9 @@ try {
         Check ($clock.Elapsed.TotalSeconds -lt 22) 'Pinned route did not recover without broadcast'
         Start-Sleep -Milliseconds 200
     }
-    Check ((Send-ChatBoardChime $a $device $remoteChime) -ceq $bId) 'Restart lost chime owner or claim'
+    Check ((Send-FixtureChime $a $device $remoteChime) -ceq $bId) 'Restart lost chime owner or claim'
     Check (-not [IO.File]::Exists($pending)) 'Restart replayed chime'
+    Check ($a.BoardChimeStatus($device,$remoteChime) -ceq 'PLAYED') 'Restart lost playback result'
     'PASS: validated board journal, eligible local and trusted remote selection, durable chime claims and restart.'
     $recovered = [guid]::NewGuid().ToString()
     Check ((Send-ChatPeerMessage $a $bId $recovered 'after restart') -ceq $recovered) 'Reconnected route did not deliver'
@@ -541,7 +613,7 @@ try {
     if ($sink) { $sink.Close() }
     Stop-ChatPeerRuntime $a
     Stop-ChatPeerRuntime $b
-    foreach ($id in @($aId,$bId,$extraCertId) | Where-Object { $_ }) {
+    foreach ($id in @($aId,$bId,$extraCertId,$secondKeyId) | Where-Object { $_ }) {
         Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -ceq "CN=Codex-LAN-Peer-v1-$id" | ForEach-Object { Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $_.Thumbprint) -DeleteKey -Force }
     }
     $full = [IO.Path]::GetFullPath($root)

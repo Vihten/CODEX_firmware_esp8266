@@ -12,6 +12,8 @@ function Initialize-AgentSpeaker {
     $source = @"
 using System;
 using System.Linq;
+using System.IO;
+using Windows.Storage.Streams;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -115,13 +117,52 @@ namespace CodexLan {
                 var device = Devices().FirstOrDefault(d => string.Equals(d.Id, endpointId, StringComparison.OrdinalIgnoreCase));
                 if (device == null)
                     throw new InvalidOperationException("Audio render endpoint is unavailable: " + endpointId);
-                Play(device, path, timeoutSeconds);
+                if (String.IsNullOrEmpty(path)) {
+                    using (var stream = new InMemoryRandomAccessStream()) {
+                        using (var writer = new DataWriter(stream)) {
+                            writer.WriteBytes(BoardChimeWave());
+                            Await(writer.StoreAsync());
+                            writer.DetachStream();
+                        }
+                        stream.Seek(0);
+                        using (var source = MediaSource.CreateFromStream(stream, "audio/wav"))
+                            Play(device, source, timeoutSeconds);
+                    }
+                } else {
+                    var file = Await(StorageFile.GetFileFromPathAsync(path));
+                    using (var source = MediaSource.CreateFromStorageFile(file))
+                        Play(device, source, timeoutSeconds);
+                }
             });
         }
 
-        private static void Play(DeviceInformation device, string path, int timeoutSeconds) {
-            var file = Await(StorageFile.GetFileFromPathAsync(path));
-            using (var source = MediaSource.CreateFromStorageFile(file))
+        // Leave the Bluetooth audio path time to wake before the two short notes.
+        public static byte[] BoardChimeWave() {
+            const int rate = 44100, durationMs = 940;
+            int frames = rate * durationMs / 1000;
+            using (var buffer = new MemoryStream())
+            using (var writer = new BinaryWriter(buffer)) {
+                writer.Write(System.Text.Encoding.ASCII.GetBytes("RIFF"));
+                writer.Write(36 + frames * 2);
+                writer.Write(System.Text.Encoding.ASCII.GetBytes("WAVEfmt "));
+                writer.Write(16); writer.Write((short)1); writer.Write((short)1);
+                writer.Write(rate); writer.Write(rate * 2); writer.Write((short)2); writer.Write((short)16);
+                writer.Write(System.Text.Encoding.ASCII.GetBytes("data"));
+                writer.Write(frames * 2);
+                for (int i = 0; i < frames; i++) {
+                    double t = (double)i / rate;
+                    double sample = Note(t - 0.19, 740, 0.23) + Note(t - 0.48, 988, 0.38);
+                    writer.Write((short)(sample * 18000));
+                }
+                return buffer.ToArray();
+            }
+        }
+        private static double Note(double t, double hz, double duration) {
+            if (t < 0 || t >= duration) return 0;
+            double envelope = Math.Min(1, t / 0.012) * Math.Min(1, (duration - t) / 0.055) * Math.Exp(-2 * t);
+            return envelope * Math.Sin(2 * Math.PI * hz * t);
+        }
+        private static void Play(DeviceInformation device, MediaSource source, int timeoutSeconds) {
             using (var player = new MediaPlayer()) {
                 var finished = new TaskCompletionSource<bool>();
                 // MediaPlayer uses the shared Windows audio engine.
@@ -194,20 +235,24 @@ function Start-SpeakerPlayback {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$EndpointId,
-        [ValidateNotNullOrEmpty()][string]$Path = "$env:SystemRoot\Media\Notify.wav",
+        [ValidateNotNullOrEmpty()][string]$Path,
         [ValidateRange(1, 30)][int]$TimeoutSeconds = 5
     )
-    $file = Get-Item -LiteralPath $Path -ErrorAction Stop
-    if ($file -isnot [IO.FileInfo]) { throw 'Playback requires a file.' }
+    $filename = $null
+    if ($PSBoundParameters.ContainsKey('Path')) {
+        $file = Get-Item -LiteralPath $Path -ErrorAction Stop
+        if ($file -isnot [IO.FileInfo]) { throw 'Playback requires a file.' }
+        $filename = $file.FullName
+    }
     Initialize-AgentSpeaker
-    return ,([CodexLan.SpeakerAudio]::Start($EndpointId, $file.FullName, $TimeoutSeconds))
+    return ,([CodexLan.SpeakerAudio]::Start($EndpointId, $filename, $TimeoutSeconds))
 }
 
 function Invoke-SpeakerPlayback {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$EndpointId,
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Path,
+        [ValidateNotNullOrEmpty()][string]$Path,
         [ValidateRange(1, 30)][int]$TimeoutSeconds = 5
     )
     $task = Start-SpeakerPlayback @PSBoundParameters

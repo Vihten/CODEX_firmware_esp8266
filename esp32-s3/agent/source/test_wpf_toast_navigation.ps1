@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 param([string]$TestExe)
 $ErrorActionPreference = 'Stop'
 
@@ -21,6 +21,16 @@ if (!$TestExe) {
 
 Add-Type -AssemblyName PresentationFramework,System.Windows.Forms
 $type = [Reflection.Assembly]::LoadFrom($TestExe).GetType('OfficeChat.ChatApp', $true)
+# Simulate a cached bridge row that still advertises reply eligibility.
+$entryType = $type.GetNestedType('JournalEntry','NonPublic')
+$row = [Collections.Generic.Dictionary[string,object]]::new()
+$row['can_reply'] = $true
+foreach ($anonymous in $false,$true) {
+    $row['text'] = if ($anonymous) { ([string][char]0x2063) + '⟦a⟧' + [char]0x2063 + 'Hello' } else { 'Hello' }
+    $entry = [Activator]::CreateInstance($entryType, [object[]]@(,$row))
+    if ($entry.CanReply -eq $anonymous) { throw "Wrong popup eligibility for anonymous=$anonymous" }
+}
+
 $method = $type.GetMethod('WireToastNavigation', [Reflection.BindingFlags]'Static,NonPublic', $null,
     [type[]]@([Windows.FrameworkElement], [Windows.Controls.Primitives.TextBoxBase], [Action]), $null)
 if (!$method) { throw 'Missing ChatApp.WireToastNavigation(FrameworkElement, TextBoxBase, Action)' }

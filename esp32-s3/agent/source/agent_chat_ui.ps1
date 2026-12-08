@@ -2174,7 +2174,14 @@ function New-ChatCopyAction([Windows.Forms.TextBox]$source) {
     $button
 }
 
+# Both peer text and received file captions store desktop flags in text. Match the
+# WPF display order: an optional reaction header, followed by leading flags.
+function Test-ChatAnonymousText($text) {
+    $text -is [string] -and $text -cmatch '\A(?:\u2063⟦r-?:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}:[^⟧]{1,16}⟧\u2063)?(?:\u2063⟦[au]⟧\u2063)*\u2063⟦a⟧\u2063'
+}
+
 function Test-ToastReplySender($message) {
+    if ($message.text -isnot [string] -or (Test-ChatAnonymousText $message.text)) { return $false }
     if ($message.sender_id -isnot [string] -or $message.sender_id -cnotmatch '\A[0-9A-F]{8}\z' -or
         -not (Test-PeerFingerprint $message.sender_fingerprint)) { return $false }
     $snapshot = Get-TrustRoster
@@ -2270,7 +2277,11 @@ function Add-ToastReply($toast,$message,$left,$top,$width,$height) {
         $window = $action.FindForm()
         $field = $window.Controls['ReplyDraft']
         try {
-            if (-not (Test-ToastReplySender $action.Tag)) { throw 'Перевірте довіру до відправника.' }
+            $shown = $action.Tag
+            $source = Read-ChatJson (Join-Path $MailboxRoot "seen/$($shown.id).json")
+            if ($source.id -cne $shown.id -or $source.sender_id -cne $shown.sender_id -or
+                $source.sender_fingerprint -cne $shown.sender_fingerprint -or (Test-ChatAnonymousText $shown.text) -or
+                !(Test-ToastReplySender $source)) { throw 'Перевірте довіру до відправника.' }
             [void](Write-ChatOutgoingEnvelope -RecipientIds @($action.Tag.sender_id) -Text $field.Text)
         } catch {
             $feedback = $window.Controls['ReplyError']

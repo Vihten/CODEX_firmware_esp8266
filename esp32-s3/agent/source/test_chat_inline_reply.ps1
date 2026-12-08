@@ -43,6 +43,12 @@ try {
     Save-Fixture roster.json $roster
     Save-Fixture "trusted\$($peer.id).json" $peer
     $msg = @{id=[guid]::NewGuid().ToString();sender_name='Alias';sender_id=$peer.id;sender_fingerprint=$peer.fingerprint;text='Hello'}
+    $anon = ([string][char]0x2063) + '⟦a⟧' + [char]0x2063
+    $hidden = $msg.Clone()
+    $hidden.text = $anon + 'Hello'
+    $legacy = Show-Incoming $hidden
+    Assert (!$legacy.Controls['ReplyLink']) 'Anonymous popup offered direct reply'
+    $legacy.Dispose()
     foreach ($invalid in 'board',$roster.self_id,'00000003') {
         $copy = $msg.Clone()
         $copy.sender_id = $invalid
@@ -91,6 +97,10 @@ try {
     $script:hideAt = [datetime]::MinValue
     Receive-Incoming
     Assert ($popup.Tag -ceq $msg.id -and $field.Text -ceq 'Дякую' -and (Test-Path (Join-Path $root "inbox\$($next.id).json"))) 'Incoming interrupted composition'
+    Save-Fixture "seen/$($msg.id).json" $hidden
+    $sendReply.PerformClick()
+    Assert ($popup.Controls['ReplyError'].Visible -and !(Get-ChildItem (Join-Path $root outbox))) 'Stale click queued an anonymous reply'
+    Save-Fixture "seen/$($msg.id).json" $msg
     $originalKey = $peer.fingerprint
     $peer.fingerprint = 'EF'*32
     Save-Fixture roster.json $roster

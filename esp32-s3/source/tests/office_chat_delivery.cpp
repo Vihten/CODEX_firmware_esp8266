@@ -172,6 +172,7 @@ void checkFlags() {
   // A one-column viewport shows each column of the line exactly once.
   Frame hidden = scrollAll(u8"Олексій", (anon + urgent + "Hi").c_str());
   assert(hidden == body);
+  assert(scrollAll(u8"Олексій", (anon + "Hi").c_str()) == body);
   Frame named = scrollAll(u8"Олексій", (urgent + "Hi").c_str());
   assert(named.size() > body.size() &&
          std::any_of(named.begin(), named.end(), [](const Column &c) { return c[1] != 0; }));

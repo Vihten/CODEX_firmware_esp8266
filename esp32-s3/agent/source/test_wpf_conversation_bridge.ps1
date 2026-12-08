@@ -17,6 +17,28 @@ try {
     $roster = @{self_id='FFFFFFFF';self_name='Me';self_fingerprint=('C'*64);agents=@($peer,$other);candidates=@()}
     Write-ChatObject "$MailboxRoot\roster.json" $roster
     foreach ($r in $roster.agents) { Write-ChatObject "$MailboxRoot\trusted\$($r.id).json" $r }
+    $separator = [string][char]0x2063
+    $anon = $separator + '⟦a⟧' + $separator
+    $urgent = $separator + '⟦u⟧' + $separator
+    foreach ($withFile in $false,$true) {
+        $id = [guid]::NewGuid().ToString()
+        $message = @{id=$id;sender_id=$peer.id;sender_name=$peer.name;sender_fingerprint=$peer.fingerprint;text=$urgent+'Hello'}
+        if ($withFile) { $message.attachments=@(@{name='notes.txt';size=1;directory=$false}) }
+        Write-ChatObject "$MailboxRoot/inbox/$id.json" $message
+        Check ((Action InboxNext).message.can_reply) 'Trusted urgent popup lost reply'
+        $message.text = $urgent + $anon + 'Hello'
+        Write-ChatObject "$MailboxRoot/inbox/$id.json" $message
+        Check (!(Action InboxNext).message.can_reply) 'Anonymous popup offered reply'
+        $null = Action InboxShown $id
+        $result = Invoke-WpfChatAction Reply @($id,'reply') | ConvertFrom-Json
+        Check (!$result.ok -and !(Get-ChildItem "$MailboxRoot/outbox") -and !(Get-ChildItem "$MailboxRoot/deliveries")) 'Stale anonymous reply escaped'
+        $message.text = 'Literal marker in body ' + $anon
+        Write-ChatObject "$MailboxRoot/seen/$id.json" $message
+        $replyId = (Action Reply @($id,'reply')).id
+        $queued = Read-ChatObject "$MailboxRoot/outbox/$replyId.json"
+        Check ($queued.text -ceq 'reply' -and $queued.recipient_ids.Count -eq 1 -and $queued.recipient_ids[0] -ceq $peer.id) 'Normal reply lost its destination'
+        foreach ($path in "seen/$id","unread/$id","outbox/$replyId","deliveries/$replyId") { [IO.File]::Delete("$MailboxRoot/$path.json") }
+    }
     $roster.self_ai_working=$true
     $peer.ai_working=$true
     $other.ai_working=$true

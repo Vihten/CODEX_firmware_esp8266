@@ -19,12 +19,6 @@ function Get-WpfConversationId([string]$id,$peers) {
     return 'board'
 }
 
-# An anonymous message (leading invisible flag ⟦a⟧) is never filed under its real sender: it lands in its own
-# read-only 'anon' thread, so neither the sender's unread badge nor its position in the list gives it away.
-function Test-WpfAnonymousText($text) {
-    $text -is [string] -and $text -cmatch '\A(?:\u2063\u27E6[au]\u27E7\u2063)*\u2063\u27E6a\u27E7\u2063'
-}
-
 function Get-WpfConversationColor([string]$id) {
     $colors = @('#256451','#325D85','#805132','#66508A','#89505B','#316877','#65733D')
     $index = 0
@@ -80,7 +74,7 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
     if ($WithUnread) {
         foreach ($id in (Get-UnreadJournalIds).Keys) {
             try { $m = Get-WpfIncoming $id } catch { continue }
-            $key = if (Test-WpfAnonymousText $m.text) { 'anon' } else { Get-WpfConversationId $id @($m.sender_id) }
+            $key = if (Test-ChatAnonymousText $m.text) { 'anon' } else { Get-WpfConversationId $id @($m.sender_id) }
             $counts[$key]++
         }
     }
@@ -713,7 +707,7 @@ function Get-WpfJournal {
             if ($record) { Get-WpfTargetRows $record } else { Get-WpfTargetRows @{targets=$m.targets} }
         }
         $recover = $outgoing -and !$record.digest -and [IO.File]::Exists((Join-Path $MailboxRoot "failed/$rawId.json"))
-        @{id=$m.id;can_recover=[bool]$recover;conversation_id=$(if (!$outgoing -and (Test-WpfAnonymousText $m.text)) { 'anon' } else { Get-WpfConversationId $rawId $m.peers });outgoing=$outgoing;targets=@($targets | Where-Object {$_});sender_name=$m.sender_name;text=$m.text;received=$received.ToString('o');received_ms=$received.ToUnixTimeMilliseconds()
+        @{id=$m.id;can_recover=[bool]$recover;conversation_id=$(if (!$outgoing -and (Test-ChatAnonymousText $m.text)) { 'anon' } else { Get-WpfConversationId $rawId $m.peers });outgoing=$outgoing;targets=@($targets | Where-Object {$_});sender_name=$m.sender_name;text=$m.text;received=$received.ToString('o');received_ms=$received.ToUnixTimeMilliseconds()
           peers=@($m.peers);targetNames=@($m.targetNames);status=@($m.status | Where-Object {$_})
           missingText=[bool]$m.missingText;unread=$unread.ContainsKey($m.id);has_file=[bool]($file -or (!$outgoing -and $items));items=@($items | Where-Object {$_})
           attachment_size=$legacySize;attachment_name=$(if ($outgoing) {$m.attachment_name} elseif ($file) {$m.attachment.name})}

@@ -91,7 +91,7 @@ namespace OfficeChat {
                 }).Where(item=>item.Name.Length>0).ToArray();
                 if(Items.Length==0 && File.Length>0 && (HasFile || Yes(row,"outgoing")))
                     Items=new[] {new JournalItem {Name=File,Legacy=HasFile && !Yes(row,"outgoing"),Size=ReadSize(row,"attachment_size")}};
-                CanReply = Yes(row,"can_reply"); MissingText = Yes(row,"missingText");
+                CanReply = !Anonymous && Yes(row,"can_reply"); MissingText = Yes(row,"missingText");
                 Stamp = Detail(row,"received");
                 if (DateTimeOffset.TryParse(Stamp,CultureInfo.InvariantCulture,DateTimeStyles.AssumeLocal,out Time))
                     Stamp = Time.LocalDateTime.ToString("dd.MM.yyyy HH:mm");

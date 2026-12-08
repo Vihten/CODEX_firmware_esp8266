@@ -89,17 +89,19 @@ namespace OfficeChat {
 
         // Keep the existing caption and open/drag button. Only visible history rows
         // acquire decoded pixels; retain the measured aspect ratio when evicting them.
-        FrameworkElement HistoryImageCaption(string id,JournalItem item,FrameworkElement caption) {
+        FrameworkElement HistoryImageCaption(string id,JournalItem item,FrameworkElement caption,
+            ScrollViewer scroll,bool toast,Action<JournalItem> previewReady) {
+            double maxWidth=toast ? 220 : 440;
+            double maxHeight=toast ? Math.Min(140,SystemParameters.WorkArea.Height/4) : 300;
             bool clipboardImage=Regex.IsMatch(item.Name,@"\AЗображення-[0-9a-fA-F]{64}\.png\z",RegexOptions.CultureInvariant);
             var panel=new StackPanel {ToolTip=item.Name};
             var image=JournalId(new Image {Stretch=Stretch.Uniform},"InlineImagePreview");
             AutomationProperties.SetName(image,item.Name);
             RenderOptions.SetBitmapScalingMode(image,BitmapScalingMode.HighQuality);
-            var fit=new Viewbox {Child=image,MaxWidth=440,MaxHeight=300,Stretch=Stretch.Uniform,
+            var fit=new Viewbox {Child=image,MaxWidth=maxWidth,MaxHeight=maxHeight,Stretch=Stretch.Uniform,
                 HorizontalAlignment=HorizontalAlignment.Left,Visibility=Visibility.Collapsed};
             panel.Children.Add(fit);
             panel.Children.Add(caption);
-            var scroll=threadScroll;
             CancellationTokenSource pending=null;
             bool failed=false;
             Action release=delegate {
@@ -122,12 +124,13 @@ namespace OfficeChat {
                         caption.Visibility=Visibility.Visible;
                         return;
                     }
-                    double scale=Math.Min(440.0/pixels.PixelWidth,300.0/pixels.PixelHeight);
+                    double scale=Math.Min(maxWidth/pixels.PixelWidth,maxHeight/pixels.PixelHeight);
                     image.Width=pixels.PixelWidth*scale;
                     image.Height=pixels.PixelHeight*scale;
                     image.Source=pixels;
                     fit.Visibility=Visibility.Visible;
                     if (clipboardImage) caption.Visibility=Visibility.Collapsed;
+                    if (previewReady!=null) previewReady(item);
                 } catch (Exception) {
                     if (pending==request) {
                         failed=true; fit.Visibility=Visibility.Collapsed;

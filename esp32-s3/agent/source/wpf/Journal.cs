@@ -200,7 +200,7 @@ namespace OfficeChat {
 
 
 
-        Border ToastFrame(Panel content) {
+        Border ToastFrame(FrameworkElement content) {
             // Dense frosted glass: readable over any window behind it, still with the Aero sheen.
             Brush frost=JournalOpal;
             if (!SystemParameters.HighContrast) {
@@ -330,13 +330,15 @@ namespace OfficeChat {
             }
         }
 
-        FrameworkElement JournalFile(string id,JournalItem item,bool inlineImage) {
+        FrameworkElement JournalFile(string id,JournalItem item,bool toast,Action<JournalItem> previewReady) {
+            bool inlineImage=HistoryRaster(item);
             var caption=JournalItemName(item);
+            var face=inlineImage ? HistoryImageCaption(id,item,caption,toast ? null : threadScroll,toast,previewReady) : caption;
             if(!item.Actionable) {
                 caption.ToolTip=item.Name;
                 caption.SetValue(TextBlock.ForegroundProperty,Ink);
                 caption.SetValue(Panel.BackgroundProperty,JournalFileTint);
-                return inlineImage ? HistoryImageCaption(id,item,caption) : caption;
+                return face;
             }
             var row = new JournalFileRow {Margin=new Thickness(0,3,0,1)};
             Func<string> path=delegate { return JournalFilePath(id,item); };
@@ -362,7 +364,7 @@ namespace OfficeChat {
             JournalActionFace(open);
             open.HorizontalContentAlignment = HorizontalAlignment.Stretch;
             open.Padding=new Thickness(8,0,2,0);
-            open.Content=inlineImage ? HistoryImageCaption(id,item,caption) : caption;
+            open.Content=face;
             JournalId(open,"OpenAttachment");
             if(item.Size.HasValue) AutomationProperties.SetHelpText(open,FormatByteSize(item.Size.Value,"0.##"));
             Action availability = delegate {
@@ -417,8 +419,8 @@ namespace OfficeChat {
             }
         }
 
-        FrameworkElement JournalFiles(JournalEntry msg,bool toast) {
-            Func<JournalItem,FrameworkElement> make=item=>JournalFile(msg.Id,item,!toast && HistoryRaster(item));
+        FrameworkElement JournalFiles(JournalEntry msg,bool toast,Action<JournalItem> previewReady=null) {
+            Func<JournalItem,FrameworkElement> make=item=>JournalFile(msg.Id,item,toast,previewReady);
             if(msg.Items.Length==1) return make(msg.Items[0]);
             bool images=!toast && msg.Items.Any(HistoryRaster);
             if(images && msg.Items.Length<=12) {
@@ -607,6 +609,41 @@ namespace OfficeChat {
             ShowInboxToast(sample);
         }
 
+        static bool ToastNavigationSurface(DependencyObject node,FrameworkElement frame,System.Windows.Controls.Primitives.TextBoxBase body) {
+            while(node!=null && node!=frame) {
+                if(node is System.Windows.Controls.Primitives.ButtonBase || node is System.Windows.Controls.Primitives.ScrollBar ||
+                   node is Hyperlink || (node is System.Windows.Controls.Primitives.TextBoxBase && node!=body)) return false;
+                var content=node as FrameworkContentElement;
+                node=content!=null ? content.Parent ?? ContentOperations.GetParent(content) :
+                    node is Visual ? VisualTreeHelper.GetParent(node) : LogicalTreeHelper.GetParent(node);
+            }
+            return node==frame;
+        }
+
+        internal static void WireToastNavigation(FrameworkElement frame,System.Windows.Controls.Primitives.TextBoxBase body,Action open) {
+            Point? start=null;
+            Func<Point,bool> moved=p=>start.HasValue &&
+                (Math.Abs(p.X-start.Value.X)>=SystemParameters.MinimumHorizontalDragDistance ||
+                 Math.Abs(p.Y-start.Value.Y)>=SystemParameters.MinimumVerticalDragDistance);
+            frame.PreviewMouseLeftButtonDown+=delegate(object s,MouseButtonEventArgs e) {
+                start=ToastNavigationSurface(e.OriginalSource as DependencyObject,frame,body) ? (Point?)e.GetPosition(frame) : null;
+            };
+            frame.PreviewMouseMove+=delegate(object s,MouseEventArgs e) {
+                if(start.HasValue && moved(e.GetPosition(frame))) start=null;
+            };
+            frame.MouseLeave+=delegate {start=null;};
+            frame.PreviewMouseLeftButtonUp+=delegate(object s,MouseButtonEventArgs e) {
+                bool clicked=start.HasValue && !moved(e.GetPosition(frame));
+                start=null;
+                if(!clicked || !ToastNavigationSurface(e.OriginalSource as DependencyObject,frame,body)) return;
+                var text=body as TextBox;
+                var rich=body as RichTextBox;
+                if(body.IsMouseOver && ((text!=null && text.SelectionLength>0) || (rich!=null && !rich.Selection.IsEmpty))) return;
+                e.Handled=true;
+                open();
+            };
+        }
+
         void ShowInboxToast(JournalEntry msg) {
             if(msg.Urgent) { ShowUrgentBanner(msg); return; }
             var window=MakeWindow(msg.Sender,320,100);
@@ -617,7 +654,8 @@ namespace OfficeChat {
             window.WindowStartupLocation=WindowStartupLocation.Manual;
             JournalId(window,"IncomingToast");
             var content=new StackPanel{Margin=new Thickness(14,10,14,12)};
-            window.Content=ToastFrame(content);
+            window.Content=ToastFrame(new ScrollViewer {Content=content,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Focusable=false});
             var body=JournalId(JournalBody(msg.Text),"ToastText");
             body.MaxHeight=Math.Min(150,SystemParameters.WorkArea.Height/3);
             body.VerticalScrollBarVisibility=ScrollBarVisibility.Auto;
@@ -636,6 +674,7 @@ namespace OfficeChat {
                 OpenConversation(msg.ConversationKey);
                 window.Close();
             };
+            WireToastNavigation((FrameworkElement)window.Content,body,openConversation);
             var sender=JournalId(ActionButton(msg.Sender,openConversation),"ToastSender");
             JournalActionFace(sender);sender.Foreground=Ink;
             sender.Content=new TextBlock{Text=msg.Sender,TextTrimming=TextTrimming.CharacterEllipsis,FontWeight=FontWeights.SemiBold};
@@ -653,12 +692,21 @@ namespace OfficeChat {
                     more.Visibility=e.ExtentHeight>e.ViewportHeight+1 ? Visibility.Visible : Visibility.Collapsed;
                 }));
             }
-            if(msg.Items.Length>0) {
+            if(msg.HasFile || msg.Items.Length>0) {
                 var receipt=new TransferIndicator(34) {HorizontalAlignment=HorizontalAlignment.Left};
                 long receiptBytes=msg.Items.Where(item=>item.Size.HasValue).Sum(item=>item.Size.Value);
-                receipt.Update(receiptBytes,receiptBytes,true,false,msg.Items.Length==1 ? msg.Items[0].Name : "Вкладення ("+msg.Items.Length+")");
+                string receiptName=msg.Items.Length==0 ? "Вкладення" : msg.Items.Length==1 ? msg.Items[0].Name : "Вкладення ("+msg.Items.Length+")";
+                receipt.Update(receiptBytes,receiptBytes,true,false,receiptName);
                 content.Children.Add(receipt);
-                content.Children.Add(JournalFiles(msg,true));
+                if(msg.Items.Length>0) {
+                    // A mixed delivery still needs its file receipt. Count distinct successful
+                    // decodes because virtualized rows can load more than once.
+                    var remaining=new HashSet<JournalItem>(msg.Items);
+                    content.Children.Add(JournalFiles(msg,true,delegate(JournalItem item) {
+                        remaining.Remove(item);
+                        if(remaining.Count==0) receipt.Visibility=Visibility.Collapsed;
+                    }));
+                }
             }
             if(msg.CanReply) {
                 Button reply=null;
@@ -763,8 +811,19 @@ namespace OfficeChat {
                     return IntPtr.Zero;
                 });
                 AnchorToast(window,monitor);
+                var info=new ToastMonitor {Size=Marshal.SizeOf(typeof(ToastMonitor))};
+                if(GetToastMonitor(monitor,ref info)) {
+                    var toDip=source.CompositionTarget.TransformFromDevice;
+                    window.MaxWidth=Math.Max(1,(info.Work.Right-info.Work.Left-12)*toDip.M11);
+                    window.MaxHeight=Math.Max(1,(info.Work.Bottom-info.Work.Top-12)*toDip.M22);
+                }
             };
-            window.SizeChanged+=delegate {AnchorToast(window,monitor);};
+            // SizeToContent can finish resizing the HWND after WPF raises SizeChanged.
+            window.SizeChanged+=delegate {
+                window.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded,new Action(delegate {
+                    if(window.IsVisible) AnchorToast(window,monitor);
+                }));
+            };
             window.Closed+=delegate {inboxToast=null;toastComposing=false;};
             window.PreviewKeyDown+=delegate(object s,KeyEventArgs e) {
                 if(e.Key!=Key.Escape) return;

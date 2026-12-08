@@ -48,7 +48,12 @@ $button.Content = $caption
 $scroll = [Windows.Controls.Primitives.ScrollBar]::new()
 $scroll.Orientation = 'Horizontal'
 $reply = [Windows.Controls.TextBox]::new()
-foreach ($child in $label,$body,$button,$scroll,$reply) { [void]$panel.Children.Add($child) }
+$attachment = [Windows.Controls.Button]::new()
+$attachmentName = [Windows.Controls.TextBlock]::new()
+$attachmentName.Text = 'photo.jpg'
+$attachment.Content = $attachmentName
+[Windows.Automation.AutomationProperties]::SetAutomationId($attachment, 'OpenAttachment')
+foreach ($child in $label,$body,$button,$scroll,$reply,$attachment) { [void]$panel.Children.Add($child) }
 
 $script:opens = 0
 $method.Invoke($null, @($frame, $body, [Action]{ $script:opens++ }))
@@ -88,6 +93,7 @@ try {
     Check-Open 'Frame press' 0 { Send-Button $frame Down }
     Check-Open 'Frame release' 1 { Send-Button $frame Up }
     Check-Open 'Nested label click' 1 { Send-Button $label Down; Send-Button $label Up }
+    Check-Open 'Attachment click' 1 { Send-Button $attachmentName Down; Send-Button $attachmentName Up }
     Check-Open 'Right click' 0 { Send-Button $label Down Right; Send-Button $label Up Right }
     $editorSurface = $reply.Template.FindName('PART_ContentHost', $reply)
     $track = $scroll.Template.FindName('PART_Track', $scroll)

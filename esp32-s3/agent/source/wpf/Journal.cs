@@ -395,7 +395,7 @@ namespace OfficeChat {
                     path();
                     open.IsEnabled=true;
                     if(!toast) copy.IsEnabled=reveal.IsEnabled=true;
-                    row.ToolTip=open.ToolTip=item.Name+" · Відкрити або перетягнути";
+                    row.ToolTip=open.ToolTip=item.Name+(toast ? " · Відкрити розмову або перетягнути" : " · Відкрити або перетягнути");
                 } catch(Exception ex) {
                     open.IsEnabled=false;
                     if(!toast) copy.IsEnabled=reveal.IsEnabled=false;
@@ -636,7 +636,10 @@ namespace OfficeChat {
 
         static bool ToastNavigationSurface(DependencyObject node,FrameworkElement frame,System.Windows.Controls.Primitives.TextBoxBase body) {
             while(node!=null && node!=frame) {
-                if(node is System.Windows.Controls.Primitives.ButtonBase || node is System.Windows.Controls.Primitives.ScrollBar ||
+                // The picture and file row are the message itself: a click opens the conversation,
+                // dragging still hands the file out, and the keyboard still opens the file.
+                bool attachment=node is UIElement && AutomationProperties.GetAutomationId((UIElement)node)=="OpenAttachment";
+                if((node is System.Windows.Controls.Primitives.ButtonBase && !attachment) || node is System.Windows.Controls.Primitives.ScrollBar ||
                    node is Hyperlink || (node is System.Windows.Controls.Primitives.TextBoxBase && node!=body)) return false;
                 var content=node as FrameworkContentElement;
                 node=content!=null ? content.Parent ?? ContentOperations.GetParent(content) :

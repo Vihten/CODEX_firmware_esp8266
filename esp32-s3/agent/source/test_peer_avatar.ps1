@@ -59,6 +59,20 @@ try {
     foreach ($row in $view.seats[1],$view.map_seats[0]) {
         Check ($row.avatar_style -ceq 'cap' -and $row.avatar_palette -ceq '15') 'Authenticated look lost or overwritten'
     }
+    # Accessories combine as head.face.beard; malformed combinations are ignored, keeping the last good look.
+    Receive-Avatar 'tophat.monocle.beard' 3
+    Check ($runtime.Roster()[0].avatar_style -ceq 'tophat.monocle.beard') 'Combined accessories lost'
+    Publish-ChatRoster $MailboxRoot $ctx ''
+    $view = Get-WpfSeatRoster
+    Check ($view.seats[1].avatar_style -ceq 'tophat.monocle.beard') 'Combined accessories dropped by the bridge'
+    Receive-Avatar 'cap.glasses.beard.tie' 3
+    Receive-Avatar 'cap..beard' 3
+    Receive-Avatar 'cap.bogus' 3
+    Check ($runtime.Roster()[0].avatar_style -ceq 'tophat.monocle.beard') 'Malformed accessory list accepted'
+    Write-ChatObject (Join-Path $MailboxRoot 'profile.json') @{style='party.square.goatee';palette='2'}
+    Publish-ChatRoster $MailboxRoot $ctx ''
+    $fields = [Text.Encoding]::UTF8.GetString($beacon.Invoke($runtime,@($false,$false,$true))).Split('|')
+    Check (($fields[6..8] -join '|') -ceq 'AVATAR1|party.square.goatee|2') 'Combined local look missing from announcement'
     Receive-Avatar '' ''
     Check ($runtime.Roster()[0].avatar_style -ceq '' -and $runtime.Roster()[0].avatar_palette -ceq '') 'Reset lost'
     $runtime.Remove('AAAAAAAA')

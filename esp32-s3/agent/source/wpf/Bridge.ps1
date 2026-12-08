@@ -58,8 +58,8 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
             Read-WpfBoundTypingExpiry $peer.id $peer.fingerprint
         } else { 0L }
         $seat.ai_working = [bool]($expires -and $bound -and $peer.online -and $peer.ai_working -is [bool] -and $peer.ai_working)
-        if ($bound -and $peer.avatar_style -is [string] -and $peer.avatar_style.Length -le 10 -and
-            $peer.avatar_style -cmatch '\A(?:headset|glasses|sunglasses|cap|beanie|crown|hair|bun|bow|flower|mustache|tie|scarf)?\z' -and
+        if ($bound -and $peer.avatar_style -is [string] -and $peer.avatar_style.Length -le 40 -and
+            $peer.avatar_style -cmatch '\A(?:(?:cap|beanie|crown|hair|bun|bow|flower|headset|tophat|party|glasses|sunglasses|square|monocle|goggles|mask|mustache|handlebar|beard|goatee|stubble|tie|scarf)(?:\.(?:cap|beanie|crown|hair|bun|bow|flower|headset|tophat|party|glasses|sunglasses|square|monocle|goggles|mask|mustache|handlebar|beard|goatee|stubble|tie|scarf)){0,2})?\z' -and
             $peer.avatar_palette -is [string] -and $peer.avatar_palette -cmatch '\A(?:[0-9]|1[0-5])?\z') {
             $seat.avatar_style = $peer.avatar_style
             $seat.avatar_palette = $peer.avatar_palette

@@ -344,8 +344,8 @@ public sealed class PeerWireV1 : IDisposable {
     }
 
     static bool ValidAvatar(string style, string palette) {
-        return style != null && style.Length <= 10 && palette != null && palette.Length <= 2 &&
-            Regex.IsMatch(style, @"\A(?:headset|glasses|sunglasses|cap|beanie|crown|hair|bun|bow|flower|mustache|tie|scarf)?\z") &&
+        return style != null && style.Length <= 40 && palette != null && palette.Length <= 2 &&
+            Regex.IsMatch(style, @"\A(?:(?:cap|beanie|crown|hair|bun|bow|flower|headset|tophat|party|glasses|sunglasses|square|monocle|goggles|mask|mustache|handlebar|beard|goatee|stubble|tie|scarf)(?:\.(?:cap|beanie|crown|hair|bun|bow|flower|headset|tophat|party|glasses|sunglasses|square|monocle|goggles|mask|mustache|handlebar|beard|goatee|stubble|tie|scarf)){0,2})?\z") &&
             Regex.IsMatch(palette, @"\A(?:[0-9]|1[0-5])?\z");
     }
     volatile string localAvatar = "AVATAR1||";

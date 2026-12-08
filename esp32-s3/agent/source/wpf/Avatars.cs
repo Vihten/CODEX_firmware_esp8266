@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.IO;
@@ -78,8 +78,57 @@ namespace OfficeChat {
     }
 
     partial class ChatApp {
-        // Glossy Aero figures: "" plain, then accessories drawn on the same glass person.
-        static readonly string[] AvatarEmoji={"","headset","glasses","sunglasses","cap","beanie","crown","hair","bun","bow","flower","mustache","tie","scarf"};
+        // Accessories worn by the same glass person, one per group: on the head, on the face, and facial hair.
+        // The look travels as "head.face.beard" with empty groups left out, so a lone legacy name stays readable
+        // by older clients. "tie" and "scarf" are kept only to draw looks chosen before the groups existed.
+        static readonly string[] AccessoryGroupTitles={"Голова","Обличчя","Борода й вуса"};
+        static readonly string[][] AccessoryGroups={
+            new[] {"cap","beanie","crown","hair","bun","bow","flower","headset","tophat","party"},
+            new[] {"glasses","sunglasses","square","monocle","goggles","mask"},
+            new[] {"mustache","handlebar","beard","goatee","stubble"}};
+        static readonly string[] LegacyAccessories={"tie","scarf"};
+
+        static int AccessoryGroup(string token) {
+            for (int g=0;g<AccessoryGroups.Length;g++) if (Array.IndexOf(AccessoryGroups[g],token)>=0) return g;
+            return Array.IndexOf(LegacyAccessories,token)>=0 ? AccessoryGroups.Length : -1;
+        }
+
+        // Canonical look string, or "" when anything in it is unknown or two items share a group.
+        static string NormalizeLook(string look) {
+            if (String.IsNullOrEmpty(look) || look.Length>40) return "";
+            var slots=new string[AccessoryGroups.Length+1];
+            foreach (var token in look.Split('.')) {
+                int g=AccessoryGroup(token);
+                if (g<0 || slots[g]!=null) return "";
+                slots[g]=token;
+            }
+            return String.Join(".",slots.Where(s=>s!=null).ToArray());
+        }
+
+        static string LookSlot(string look,int group) {
+            foreach (var token in (look ?? "").Split('.')) if (token.Length>0 && AccessoryGroup(token)==group) return token;
+            return "";
+        }
+
+        static string WithSlot(string look,int group,string token) {
+            // Picking anything retires a legacy tie or scarf, which the groups no longer offer.
+            var slots=new string[AccessoryGroups.Length];
+            for (int g=0;g<slots.Length;g++) slots[g]=g==group ? token : LookSlot(look,g);
+            return NormalizeLook(String.Join(".",slots.Where(s=>!String.IsNullOrEmpty(s)).ToArray()));
+        }
+
+        static string AccessoryTitle(string token) {
+            switch (token) {
+                case "cap": return "Кепка"; case "beanie": return "Шапка"; case "crown": return "Корона";
+                case "hair": return "Зачіска"; case "bun": return "Гулька"; case "bow": return "Бантик";
+                case "flower": return "Квітка"; case "headset": return "Гарнітура"; case "tophat": return "Циліндр";
+                case "party": return "Святковий ковпак"; case "glasses": return "Окуляри"; case "sunglasses": return "Сонцезахисні окуляри";
+                case "square": return "Квадратні окуляри"; case "monocle": return "Монокль"; case "goggles": return "Окуляри-маска";
+                case "mask": return "Карнавальна маска"; case "mustache": return "Вуса"; case "handlebar": return "Підкручені вуса";
+                case "beard": return "Борода"; case "goatee": return "Цапина борідка"; case "stubble": return "Щетина";
+            }
+            return token;
+        }
         static readonly string[][] AvatarPalettes={
             new[] {"#5BC0FF","#0B5FC4"}, new[] {"#5FF0D0","#0E8F86"}, new[] {"#A6EE6E","#2F9A3A"}, new[] {"#FFD36B","#E0700F"},
             new[] {"#FF9DB5","#C8325B"}, new[] {"#C4A9FF","#5B3CC4"}, new[] {"#9FE4FF","#2A7FB8"}, new[] {"#B9C6D4","#4A5A6E"},
@@ -116,7 +165,7 @@ namespace OfficeChat {
                 if (!file.Exists || file.Length>1024) return;
                 var data=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(File.ReadAllText(path));
                 object v;
-                if (data.TryGetValue("style",out v) && v is string && Array.IndexOf(AvatarEmoji,(string)v)>=0) selfEmoji=(string)v;
+                if (data.TryGetValue("style",out v) && v is string) selfEmoji=NormalizeLook((string)v);
                 if (data.TryGetValue("palette",out v) && v is string && System.Text.RegularExpressions.Regex.IsMatch((string)v,@"\A(?:[0-9]|1[0-5])?\z")) selfPalette=(string)v;
             } catch (Exception) {}
         }
@@ -359,18 +408,22 @@ namespace OfficeChat {
                 canvas.Children.Add(new System.Windows.Shapes.Path {Data=G(d),Fill=fill,Stroke=stroke,StrokeThickness=width,
                     StrokeLineJoin=PenLineJoin.Round,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round});
             };
-            if (style=="bun") add("M16,0.2 A2.4,2.4 0 1 1 15.99,0.2 Z",headFill,edge,0.7);
+            style=NormalizeLook(style);
+            var worn=new HashSet<string>(style.Split('.'));
+            if (worn.Contains("bun")) add("M16,0.2 A2.4,2.4 0 1 1 15.99,0.2 Z",headFill,edge,0.7);
             // Bell body with the arms folded into its sides.
             int torsoSlot=canvas.Children.Count;
             add("M7.6,33 C7.2,26.6 8.4,21.6 11.4,19.6 C12.9,18.7 14.4,18.3 16,18.3 C17.6,18.3 19.1,18.7 20.6,19.6 C23.6,21.6 24.8,26.6 24.4,33 C24.3,34.5 23.3,35.3 21.8,35.3 H10.2 C8.7,35.3 7.7,34.5 7.6,33 Z",jelly,edge,0.9);
             // Shoulder gloss and the soft highlight on each arm lobe.
             add("M11.4,23.4 C12,20.9 13.8,19.6 16,19.6 C18.2,19.6 20,20.9 20.6,23.4 C18.8,22.5 13.2,22.5 11.4,23.4 Z",soft,null,0);
-            if (style=="tie") add("M16,18.8 L17.7,21 L16.8,28.2 L16,29.2 L15.2,28.2 L14.3,21 Z",new SolidColorBrush(Color.FromRgb(0xE8,0x4A,0x5F)),edge,0.45);
+            if (worn.Contains("tie")) add("M16,18.8 L17.7,21 L16.8,28.2 L16,29.2 L15.2,28.2 L14.3,21 Z",new SolidColorBrush(Color.FromRgb(0xE8,0x4A,0x5F)),edge,0.45);
             int armSlot=canvas.Children.Count;
             // Head: glass sphere, cyan light pooling at its chin, a broad gloss cap.
             add("M16,1.9 A7.6,7.6 0 1 1 15.99,1.9 Z",headFill,edge,0.9);
             add("M10.6,7.4 C10.6,4.4 13,2.9 16,2.9 C19,2.9 21.4,4.4 21.4,7.4 C21.4,9 19.2,9.7 16,9.7 C12.8,9.7 10.6,9 10.6,7.4 Z",gloss,null,0);
-            switch (style) {
+            // Facial hair first, then what sits on the face, then the head wear on top of both.
+            foreach (var token in new[] {LookSlot(style,3),LookSlot(style,2),LookSlot(style,1),LookSlot(style,0)})
+            switch (token) {
                 case "headset":
                     add("M7.6,11 C7.6,4.8 11.4,1.4 16,1.4 C20.6,1.4 24.4,4.8 24.4,11",null,ink,1.3);
                     add("M6.2,9.2 H9 V14 H6.2 Z",new SolidColorBrush(Color.FromRgb(0x2B,0x3F,0x5A)),ink,0.4);
@@ -429,6 +482,64 @@ namespace OfficeChat {
                     var capColor=new LinearGradientBrush(Color.FromRgb(0xFF,0x8A,0x5C),Color.FromRgb(0xD9,0x45,0x2E),90); capColor.Freeze();
                     add("M8.5,8 C8.5,4 11.8,1.8 16,1.8 C20.2,1.8 23.5,4 23.5,8 Z",capColor,edge,0.5);
                     add("M15,7.4 H27.2 C27.2,8.8 26.2,9.2 24.2,9.2 H15 Z",capColor,edge,0.5);
+                    break;
+                case "tophat":
+                    var felt=new LinearGradientBrush(Color.FromRgb(0x4A,0x52,0x62),Color.FromRgb(0x14,0x18,0x22),90); felt.Freeze();
+                    add("M11.2,6.8 V1.1 C11.2,0.6 11.6,0.3 12.1,0.3 H19.9 C20.4,0.3 20.8,0.6 20.8,1.1 V6.8 Z",felt,ink,0.5);
+                    add("M11.2,4.6 H20.8 V6 H11.2 Z",new SolidColorBrush(Color.FromRgb(0xD8,0x3A,0x4A)),null,0);
+                    add("M8.6,6.4 H23.4 C24.1,6.4 24.3,6.9 24,7.4 C23.8,7.8 23.4,8 22.9,8 H9.1 C8.6,8 8.2,7.8 8,7.4 C7.7,6.9 7.9,6.4 8.6,6.4 Z",felt,ink,0.5);
+                    add("M12.2,1.4 V4",null,new SolidColorBrush(Color.FromArgb(120,255,255,255)),0.7);
+                    break;
+                case "party":
+                    var paper=new LinearGradientBrush(Color.FromRgb(0x7F,0xE8,0xF0),Color.FromRgb(0x1C,0x9C,0xC8),90); paper.Freeze();
+                    // A cone worn at a jaunty tilt, so it reads as a hat rather than a stripe on the head.
+                    add("M12.4,5.4 C15.8,5.2 19.6,6 22.4,7.6 L23.8,0.7 Z",paper,edge,0.5);
+                    var confetti=new SolidColorBrush(Color.FromRgb(0xFF,0xE0,0x4A)); confetti.Freeze();
+                    foreach (var dot in new[] {"M16.4,4.3","M19.6,3.9","M22.4,3.4","M20.4,5.8"})
+                        add(dot+" a0.6,0.6 0 1 1 -0.01,0 Z",confetti,null,0);
+                    add("M23.8,-0.5 A1.2,1.2 0 1 1 23.79,-0.5 Z",new SolidColorBrush(Color.FromRgb(0xFF,0x6A,0x9A)),edge,0.4);
+                    break;
+                case "square":
+                    var pane=new SolidColorBrush(Color.FromArgb(100,255,255,255)); pane.Freeze();
+                    add("M10.6,8.6 H14.2 Q15,8.6 15,9.4 V11.6 Q15,12.4 14.2,12.4 H10.6 Q9.8,12.4 9.8,11.6 V9.4 Q9.8,8.6 10.6,8.6 Z",pane,ink,1);
+                    add("M17.8,8.6 H21.4 Q22.2,8.6 22.2,9.4 V11.6 Q22.2,12.4 21.4,12.4 H17.8 Q17,12.4 17,11.6 V9.4 Q17,8.6 17.8,8.6 Z",pane,ink,1);
+                    add("M15,9.8 H17",null,ink,0.9);
+                    break;
+                case "monocle":
+                    var glassPane=new SolidColorBrush(Color.FromArgb(110,255,255,255)); glassPane.Freeze();
+                    var brass=new SolidColorBrush(Color.FromRgb(0xC8,0x8E,0x1E)); brass.Freeze();
+                    add("M19.4,8 A2.6,2.6 0 1 1 19.39,8 Z",glassPane,brass,0.9);
+                    add("M21.6,11.9 C22.7,13.8 22.5,15.8 21.2,17.6",null,brass,0.5);
+                    break;
+                case "goggles":
+                    var visor=new LinearGradientBrush(Color.FromArgb(210,0x8C,0xF2,0xFF),Color.FromArgb(220,0x1C,0x6E,0xC8),90); visor.Freeze();
+                    add("M7.6,10.2 H24.4",null,ink,1.2);
+                    add("M9.6,8.2 H22.4 Q23.6,8.2 23.6,9.4 V11.2 Q23.6,12.8 22,12.8 H18.4 Q17.2,12.8 16.6,11.8 Q16,11 15.4,11.8 Q14.8,12.8 13.6,12.8 H10 Q8.4,12.8 8.4,11.2 V9.4 Q8.4,8.2 9.6,8.2 Z",visor,ink,0.6);
+                    add("M10,9.2 H13.6",null,new SolidColorBrush(Color.FromArgb(200,255,255,255)),0.6);
+                    break;
+                case "mask":
+                    var velvet=new LinearGradientBrush(Color.FromRgb(0xB0,0x6C,0xF0),Color.FromRgb(0x5A,0x22,0xA8),90); velvet.Freeze();
+                    add("F1 M9,8.8 C11,7.9 13.8,8.1 16,9.3 C18.2,8.1 21,7.9 23,8.8 C23.2,11.3 22,12.9 19.8,12.9 C18.2,12.9 17,12.1 16,11.3 C15,12.1 13.8,12.9 12.2,12.9 C10,12.9 8.8,11.3 9,8.8 Z M11,10.5 C11.4,9.7 13,9.6 13.8,10.3 C13.4,11.2 11.6,11.3 11,10.5 Z M21,10.5 C20.6,9.7 19,9.6 18.2,10.3 C18.6,11.2 20.4,11.3 21,10.5 Z",velvet,edge,0.45);
+                    add("M23,8.8 C24.4,7.6 25.2,6 25,4.4",null,new SolidColorBrush(Color.FromRgb(0xFF,0xD0,0x3A)),0.7);
+                    break;
+                case "handlebar":
+                    var wax=new SolidColorBrush(Color.FromRgb(0x4A,0x2C,0x16)); wax.Freeze();
+                    add("M12.6,13.4 C13.6,12.4 15.2,12.6 16,13.4 C16.8,12.6 18.4,12.4 19.4,13.4 C20.2,14 21,13.6 21.4,12.4 C22,14.4 20.6,15.5 19.2,14.9 C18,14.5 17,14.4 16,14.1 C15,14.4 14,14.5 12.8,14.9 C11.4,15.5 10,14.4 10.6,12.4 C11,13.6 11.8,14 12.6,13.4 Z",wax,null,0);
+                    break;
+                case "beard":
+                    var fur=new LinearGradientBrush(Color.FromRgb(0x7A,0x48,0x22),Color.FromRgb(0x4A,0x2A,0x12),90); fur.Freeze();
+                    add("M8.5,11.4 C8.9,15.6 12,18.6 16,18.6 C20,18.6 23.1,15.6 23.5,11.4 C22.5,13.6 21,14.8 19.6,14.8 C18.2,14 17,13.8 16,13.8 C15,13.8 13.8,14 12.4,14.8 C11,14.8 9.5,13.6 8.5,11.4 Z",fur,edge,0.35);
+                    add("M12.4,13.7 C13.4,12.6 15,12.7 16,13.4 C17,12.7 18.6,12.6 19.6,13.7 C18.4,14.6 17,14.6 16,14.2 C15,14.6 13.6,14.6 12.4,13.7 Z",fur,null,0);
+                    add("M14.6,16 C15.4,16.4 16.6,16.4 17.4,16",null,new SolidColorBrush(Color.FromArgb(150,0x2A,0x16,0x08)),0.6);
+                    break;
+                case "goatee":
+                    var tuft=new SolidColorBrush(Color.FromRgb(0x4A,0x2C,0x16)); tuft.Freeze();
+                    add("M14.3,15.3 C14.5,17.2 15.2,18.6 16,18.8 C16.8,18.6 17.5,17.2 17.7,15.3 C16.8,15.8 15.2,15.8 14.3,15.3 Z",tuft,null,0);
+                    add("M13.4,13.8 C14.6,13.1 17.4,13.1 18.6,13.8",null,tuft,0.9);
+                    break;
+                case "stubble":
+                    var shadow=new SolidColorBrush(Color.FromArgb(120,0x4A,0x2A,0x12)); shadow.Freeze();
+                    add("M8.7,11.8 C9.2,15.6 12.2,18.3 16,18.3 C19.8,18.3 22.8,15.6 23.3,11.8 C22.4,13.8 21,14.6 19.6,14.6 C18.2,14 17,13.9 16,13.9 C15,13.9 13.8,14 12.4,14.6 C11,14.6 9.6,13.8 8.7,11.8 Z",shadow,null,0);
                     break;
             }
             Action<Canvas,string,string,Transform> limb=delegate(Canvas layer,string shape,string shine,Transform move) {
@@ -527,8 +638,12 @@ namespace OfficeChat {
             return template;
         }
 
+        // A light-dismiss popup closes on the press itself, so the click that follows must not reopen it.
+        int selfPickerClosedAt=Environment.TickCount-10000;
+
         void ToggleSelfPicker(FrameworkElement anchor) {
             if (selfPicker!=null && selfPicker.IsOpen) {selfPicker.IsOpen=false; return;}
+            if (unchecked(Environment.TickCount-selfPickerClosedAt)<400) return;
             var page=new StackPanel {Margin=new Thickness(16,14,16,16)};
             var title=ComposerLabel("Ваш аватар",Ink);
             title.FontSize=16; title.FontWeight=FontWeights.SemiBold; title.Margin=new Thickness(2,0,0,8);
@@ -544,25 +659,35 @@ namespace OfficeChat {
                 Motion.Appear(preview.Bubble,0.8,0,0,new Point(0.5,0.5),Motion.Bubble,true,false);
             };
             PaintAvatar(preview,selfName,selfColor,selfEmoji,selfPalette); SetTyping((FrameworkElement)preview.Figure.Child,aiShownWorking);
-            var figureCells=new List<KeyValuePair<string,Border>>(); var dotCells=new List<KeyValuePair<string,Border>>();
+            // One ring per accessory cell, keyed by group; "" in a group means nothing is worn there.
+            var figureCells=new List<KeyValuePair<int,KeyValuePair<string,Border>>>(); var dotCells=new List<KeyValuePair<string,Border>>();
             Action marks=delegate {
-                foreach (var c in figureCells) PickerMark(c.Value,c.Key==selfEmoji,17);
+                foreach (var c in figureCells) PickerMark(c.Value.Value,c.Value.Key==LookSlot(selfEmoji,c.Key),17);
                 foreach (var c in dotCells) PickerMark(c.Value,c.Key==selfPalette,15);
             };
             Action old=refresh; refresh=delegate { old(); marks(); };
-            page.Children.Add(PickerCaption("Образ"));
-            var emojis=new UniformGrid {Columns=7,Width=7*44,HorizontalAlignment=HorizontalAlignment.Center};
-            foreach (var e in AvatarEmoji) {
-                string chosen=e;
-                Color l,d;
-                FigureColors(selfColor,selfPalette,out l,out d);
-                Border ring;
-                var cell=PickerCell(AeroFigure(l,d,e),out ring);
-                figureCells.Add(new KeyValuePair<string,Border>(e,ring));
-                cell.Click+=delegate {selfEmoji=chosen; refresh();};
-                emojis.Children.Add(cell);
+            Color l,d;
+            FigureColors(selfColor,selfPalette,out l,out d);
+            for (int g=0;g<AccessoryGroups.Length;g++) {
+                int group=g;
+                var caption=PickerCaption(AccessoryGroupTitles[g]);
+                if (g>0) caption.Margin=new Thickness(4,10,0,6);
+                page.Children.Add(caption);
+                var items=new UniformGrid {Columns=7,Width=7*44,HorizontalAlignment=HorizontalAlignment.Center};
+                ComposerId(items,"Accessories"+g);
+                foreach (var e in new[] {""}.Concat(AccessoryGroups[g])) {
+                    string chosen=e;
+                    Border ring;
+                    var cell=PickerCell(AeroFigure(l,d,e),out ring);
+                    ComposerId(cell,"Accessory"+(e.Length>0 ? e : "None"+g));
+                    AutomationProperties.SetName(cell,e.Length>0 ? AccessoryTitle(e) : "Без аксесуара");
+                    cell.ToolTip=e.Length>0 ? AccessoryTitle(e) : "Без аксесуара";
+                    figureCells.Add(new KeyValuePair<int,KeyValuePair<string,Border>>(group,new KeyValuePair<string,Border>(e,ring)));
+                    cell.Click+=delegate {selfEmoji=WithSlot(selfEmoji,group,chosen); refresh();};
+                    items.Children.Add(cell);
+                }
+                page.Children.Add(items);
             }
-            page.Children.Add(emojis);
             var colorCaption=PickerCaption("Колір"); colorCaption.Margin=new Thickness(4,12,0,6); page.Children.Add(colorCaption);
             var swatches=new UniformGrid {Columns=9,Width=9*34,HorizontalAlignment=HorizontalAlignment.Center};
             for (int i=-1;i<AvatarPalettes.Length;i++) {
@@ -590,7 +715,7 @@ namespace OfficeChat {
             if (AeroCaption.UiScale>1) shell.LayoutTransform=new ScaleTransform(AeroCaption.UiScale,AeroCaption.UiScale);
             selfPicker=new Popup {Child=shell,PlacementTarget=anchor,Placement=PlacementMode.Bottom,StaysOpen=false,
                 AllowsTransparency=true,PopupAnimation=PopupAnimation.None,HorizontalOffset=-14};
-            selfPicker.Closed+=delegate { selfViews.Remove(preview); selfHalos.Remove(preview.Halo); };
+            selfPicker.Closed+=delegate { selfViews.Remove(preview); selfHalos.Remove(preview.Halo); selfPickerClosedAt=Environment.TickCount; };
             selfPicker.IsOpen=true;
             Motion.Appear(frame,0.84,0,-10,new Point(0.1,0),Motion.Bubble,true,true);
         }

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -374,6 +374,8 @@ namespace OfficeChat {
                 if (composerSyncingSelection) return;
                 // The rail always navigates: a click opens that conversation, even from the office layout.
                 if (showingMap) {SetOfficeView(false); SelectConversation(id); return;}
+                // A second click on the open conversation keeps it open; the office layout lives behind «Кабінет».
+                if (button.IsChecked!=true && ConversationId==id) {SetComposerChecked(button,true); return;}
                 string target=button.IsChecked==true || (ConversationId=="all" && id!="all" && !showingMap) ? id : "";
                 SetOfficeView(false);
                 SelectConversation(target);
@@ -499,21 +501,24 @@ namespace OfficeChat {
             headerRow.Children.Add(rosterHeader);
             DockPanel.SetDock(headerRow,Dock.Top);
             rail.Children.Add(headerRow);
-            broadcast=ActionButton("Нова розсилка",OpenOfficeMap);
+            broadcast=ActionButton("Кабінет",ToggleOfficeMap);
             ComposerId(broadcast,"NewBroadcast");
             broadcast.Background=AeroTheme.Ice;
             broadcast.BorderBrush=opticalEdge;
             broadcast.BorderThickness=new Thickness(1);
             broadcast.Padding=new Thickness(3);
-            broadcast.ContentTemplate=ComposerActionFace(MaterialIcons.Compose);
+            broadcast.ContentTemplate=ComposerActionFace(MaterialIcons.Office);
             UpdateBroadcastNavigation();
             broadcast.MinHeight=36;
-            broadcast.Margin=new Thickness(5,0,5,10);
-            DockPanel.SetDock(broadcast,Dock.Top);
+            broadcast.MinHeight=40;
+            broadcast.Margin=new Thickness(5,8,5,2);
+            broadcast.ToolTip="Кабінет · вибрати отримувачів на плані";
+            DockPanel.SetDock(broadcast,Dock.Bottom);
             // Kept for automation and the map toggle state; the visible entry points are the two chips below.
             var quick=new UniformGrid {Rows=1,Columns=2,Margin=new Thickness(5,0,5,10)};
             DockPanel.SetDock(quick,Dock.Top);
             rail.Children.Add(quick);
+            rail.Children.Add(broadcast);
             composerAll=ComposerRosterButton("all");
             composerGroupTitle=ComposerLabel("Усі",Ink);
             composerBoardTop=ComposerRosterButton("board");

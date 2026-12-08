@@ -1500,6 +1500,7 @@ public sealed class PeerWireV1 : IDisposable {
         public string id,recipient_id,sender_id,direction,phase;
         public long completed,total;
         public double bytes_per_second;
+        public bool anonymous;
     }
     sealed class BatchTransfer {
         public string Id, Sender, Recipient, Caption, Direction, Phase="waiting";
@@ -1523,7 +1524,9 @@ public sealed class PeerWireV1 : IDisposable {
         }
         public BatchProgress Snapshot() {
             lock (this) return new BatchProgress {id=Id,sender_id=Sender,recipient_id=Recipient,direction=Direction,
-                phase=Phase,completed=Completed,total=Total,bytes_per_second=Rate};
+                phase=Phase,completed=Completed,total=Total,bytes_per_second=Rate,
+                // The desktop flag mark (U+2063 [a] U+2063) keeps an anonymous transfer out of its sender's chat.
+                anonymous=Regex.IsMatch(Caption ?? "",@"\A(?:⁣⟦[au]⟧⁣)*⁣⟦a⟧⁣")};
         }
     }
     readonly List<BatchTransfer> batches=new List<BatchTransfer>();

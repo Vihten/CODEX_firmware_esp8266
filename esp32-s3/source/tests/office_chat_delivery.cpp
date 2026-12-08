@@ -144,6 +144,39 @@ void checkScroll(int width) {
   assert(paused && !capture(scroll, now, frame));
   assert(boardReads == readsBefore + 1);
 }
+
+// Desktop flag marks never scroll as "[a]"; an anonymous message drops the sender name.
+Frame scrollAll(const char *name, const char *text) {
+  relay = {};
+  const uint8_t key[32]{1};
+  assert(relay.enroll(1, name, key) == 200);
+  assert(relay.send(0, chat::board, chat::board, testId, text, clockMs) == 200);
+  board_chat::Scroll scroll;
+  Frame frame(1), seen;
+  uint32_t now = 1000;
+  while (capture(scroll, now, frame)) { seen.push_back(frame[0]); now += 75; }
+  return seen;
+}
+
+void checkFlags() {
+  bool anonymous = true;
+  const std::string anon = u8"⁣⟦a⟧⁣", urgent = u8"⁣⟦u⟧⁣";
+  assert(std::string(board_chat::stripFlags("Hi", anonymous)) == "Hi" && !anonymous);
+  assert(std::string(board_chat::stripFlags((urgent + "Hi").c_str(), anonymous)) == "Hi" && !anonymous);
+  assert(std::string(board_chat::stripFlags((anon + urgent + "Hi").c_str(), anonymous)) == "Hi" && anonymous);
+  const std::string reaction = u8"⁣⟦r:x⟧⁣Hi";
+  assert(std::string(board_chat::stripFlags(reaction.c_str(), anonymous)) == reaction && !anonymous);
+
+  Frame body;
+  for (char cp : std::string("Hi")) { const Frame g = glyphColumns(cp, false); body.insert(body.end(), g.begin(), g.end()); }
+  // A one-column viewport shows each column of the line exactly once.
+  Frame hidden = scrollAll(u8"Олексій", (anon + urgent + "Hi").c_str());
+  assert(hidden == body);
+  Frame named = scrollAll(u8"Олексій", (urgent + "Hi").c_str());
+  assert(named.size() > body.size() &&
+         std::any_of(named.begin(), named.end(), [](const Column &c) { return c[1] != 0; }));
+  assert(std::equal(body.begin(), body.end(), named.end() - body.size()));
+}
 }
 
 bool chatBoardTake(ChatBoardMessage &message) {
@@ -232,4 +265,5 @@ int main() {
     assert(glyph != glyphColumns('?', false));
   }
   for (int viewport : {1, 16, 50}) checkScroll(viewport);
+  checkFlags();
 }

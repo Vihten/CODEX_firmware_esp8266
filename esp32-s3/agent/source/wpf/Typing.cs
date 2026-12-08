@@ -71,7 +71,8 @@ namespace OfficeChat {
         async void PublishTypingPulse() {
             var seat=CurrentTypingSeat();
             long now=Stopwatch.GetTimestamp();
-            if (seat==null ||
+            // «Друкує» next to a name, followed by an anonymous message, would give the author away.
+            if (seat==null || composeAnonymous ||
                 (typingWritePeer==seat.Id && typingWritePin==seat.Pin && now<typingNextWrite) || !composerText.IsKeyboardFocusWithin ||
                 String.IsNullOrWhiteSpace(composerText.Text) || !CanEditConversation()) return;
             string id=seat.Id, pin=seat.Pin;

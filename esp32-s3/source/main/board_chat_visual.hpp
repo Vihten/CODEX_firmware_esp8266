@@ -61,6 +61,19 @@ inline bool invisible(uint32_t cp) {
          (cp >= 0xe0020 && cp <= 0xe007f) || (cp >= 0xe0100 && cp <= 0xe01ef);
 }
 
+// Desktop agents prefix message flags as invisible marks: U+2063 ⟦a⟧ U+2063 for
+// anonymous, U+2063 ⟦u⟧ U+2063 for urgent. Skip them so they never scroll as
+// "[a]", and report anonymity so the sender name is left off the line.
+inline const char *stripFlags(const char *text, bool &anonymous) {
+  static constexpr char open[] = "\xE2\x81\xA3\xE2\x9F\xA6", close[] = "\xE2\x9F\xA7\xE2\x81\xA3";
+  anonymous = false;
+  for (;;) {
+    if (std::strncmp(text, open, 6) || (text[6] != 'a' && text[6] != 'u') || std::strncmp(text + 7, close, 6)) return text;
+    if (text[6] == 'a') anonymous = true;
+    text += 13;
+  }
+}
+
 // Read one display cell. A cached sliding window keeps font lookups off the
 // per-frame path, including when a long message scrolls across a narrow board.
 template<unsigned MatrixWidth>
@@ -81,8 +94,10 @@ class MatrixScroll {
       char id[9];
       std::snprintf(id, sizeof(id), "%08X", unsigned(message_.sender));
       const auto name = message_.name[0] ? message_.name : id;
-      senderEnd_ = std::snprintf(line_, sizeof(line_), "%s: ", name);
-      std::snprintf(line_ + senderEnd_, sizeof(line_) - senderEnd_, "%s", message_.text);
+      bool anonymous;
+      const char *text = stripFlags(message_.text, anonymous);
+      senderEnd_ = anonymous ? 0 : std::snprintf(line_, sizeof(line_), "%s: ", name);
+      std::snprintf(line_ + senderEnd_, sizeof(line_) - senderEnd_, "%s", text);
       active_ = true;
       displayed_ = false;
       ticking_ = false;

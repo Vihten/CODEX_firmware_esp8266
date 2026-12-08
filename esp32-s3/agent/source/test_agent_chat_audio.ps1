@@ -11,9 +11,9 @@ function Assert-Throws($Action, $Pattern) {
 
 # Exercise the same native enumeration used in the packaged agent.
 Initialize-AgentSpeaker
-$clip = [CodexLan.SpeakerAudio]::BoardChimeMp3()
+$clip = [CodexLan.SpeakerAudio]::BoardChimeWave()
 $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($clip)).Replace('-','')
-if ($hash -ne '11C2BBD0505F013F928C21BFF7C202B62AC3DA5C67DB16F8B7A489F653E304C8') { throw 'Unexpected board sound recording' }
+if ($hash -ne '7ED34BA88ED3863363328E6D3385A8D459FC9CD923300C17523510C3F34D69B5') { throw 'Unexpected board sound recording' }
 $devices = [CodexLan.SpeakerAudio]::Devices()
 $missingId = [guid]::NewGuid().ToString()
 $task = Start-SpeakerPlayback -EndpointId $missingId -Path $PSCommandPath

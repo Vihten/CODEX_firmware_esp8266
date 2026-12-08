@@ -1407,7 +1407,8 @@ function Update-ChatFileProgress($Root,$Context) {
         foreach ($p in $Context.Peer.File2Progress()) {
             if ($p.direction -in 'incoming','receiving','receive','in') {
                 @{id=$p.id;sender_id=$p.sender_id;sender_name=$(if ($Context.Bindings[$p.sender_id].name) {$Context.Bindings[$p.sender_id].name} else {$p.sender_id})
-                    phase=$p.phase;file_bytes=[long]$p.completed;file_total=[long]$p.total;bytes_per_second=[double]$p.bytes_per_second}
+                    phase=$p.phase;file_bytes=[long]$p.completed;file_total=[long]$p.total;bytes_per_second=[double]$p.bytes_per_second
+                    anonymous=[bool]$p.anonymous}
             } else { $Context.TransferProgress["$($p.id).$($p.recipient_id)"] = $p }
         }
     })

@@ -183,6 +183,19 @@ try {
     Check ($directSent.Substring(14,1) -ceq '4') 'Direct send used broadcast discriminator'
     Write-ChatObject "$MailboxRoot\incoming-progress.json" @{transfers=@(@{id=$sent;sender_id=$peer.id})}
     Check ((Action IncomingProgress).transfers[0].conversation_id -ceq 'all') 'Incoming transfer lost its group'
+    # Anonymous mail is filed under Усі, never under (or counted against) its real sender.
+    $anonMark = "$([char]0x2063)$([char]0x27E6)a$([char]0x27E7)$([char]0x2063)"
+    $anonId = [guid]::NewGuid().ToString()
+    $before = ((Action ConversationSnapshot).conversations | Where-Object id -ceq $peer.id).unread
+    Write-ChatObject "$MailboxRoot/inbox/$anonId.json" @{id=$anonId;sender_id=$peer.id;sender_name=$peer.name;sender_fingerprint=$peer.fingerprint;text="${anonMark}secret"}
+    $anonSnap = Action ConversationSnapshot
+    Check (($anonSnap.messages | Where-Object id -ceq $anonId).conversation_id -ceq 'all') 'Anonymous message filed under its sender'
+    Check (($anonSnap.conversations | Where-Object id -ceq $peer.id).unread -eq $before) 'Anonymous message counted against its sender'
+    Check ((Get-WpfSeatRoster -WithUnread).seats.Where({$_.id -ceq $peer.id})[0].unread -eq $before) 'Anonymous message raised the sender badge'
+    [IO.File]::Delete("$MailboxRoot/inbox/$anonId.json")
+    Write-ChatObject "$MailboxRoot\incoming-progress.json" @{transfers=@(@{id=$directSent;sender_id=$peer.id;sender_name=$peer.name;anonymous=$true})}
+    $anonTransfer = (Action IncomingProgress).transfers[0]
+    Check ($anonTransfer.conversation_id -ceq 'all' -and $anonTransfer.sender_name -ceq 'Анонім') 'Anonymous transfer revealed its sender'
     Check ((Get-WpfConversationId $directSent @('board',$peer.id)) -ceq $peer.id) 'Supplemental board changed direct thread'
     $oldDelivery=Read-ChatObject "$MailboxRoot/deliveries/$directSent.json"
     $oldDelivery.PSObject.Properties.Remove('queued_ms')

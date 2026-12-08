@@ -111,26 +111,42 @@ namespace OfficeChat {
             panel.Children.Add(caption);
             CancellationTokenSource pending=null;
             bool failed=false;
+            // A file that has just arrived can still be locked by the writer or an antivirus scan,
+            // so a failed load is retried a few times before the row settles on the plain file name.
+            int[] backoff={400,1200,3000};
+            int attempts=0;
+            DispatcherTimer retry=null;
             Action release=delegate {
                 if (pending!=null) {pending.Cancel(); pending=null;}
+                if (retry!=null) {retry.Stop(); retry=null;}
                 image.Source=null;
             };
-            Action refresh=async delegate {
+            Action refresh=null;
+            Action giveUp=delegate {
+                fit.Visibility=Visibility.Collapsed;
+                caption.Visibility=Visibility.Visible;
+                if (attempts>=backoff.Length) {failed=true; return;}
+                var timer=retry=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(backoff[attempts++])};
+                timer.Tick+=delegate {
+                    timer.Stop();
+                    if (retry!=timer) return;
+                    retry=null;
+                    refresh();
+                };
+                timer.Start();
+            };
+            refresh=async delegate {
                 if (!panel.IsLoaded || !panel.IsVisible) {release(); return;}
                 if (scroll!=null && scroll.IsAncestorOf(panel)) {
                     double y=panel.TranslatePoint(new Point(),scroll).Y;
                     if (y>scroll.ViewportHeight+300 || y+panel.ActualHeight< -300) {release(); return;}
                 }
-                if (failed || pending!=null || image.Source!=null) return;
+                if (failed || pending!=null || retry!=null || image.Source!=null) return;
                 var request=pending=new CancellationTokenSource();
                 try {
                     var pixels=await LoadHistoryImage(id,item,s=>DecodeHistoryRaster(s,item.Name),request.Token);
                     if (pending!=request) return;
-                    if (pixels==null) {
-                        failed=true; fit.Visibility=Visibility.Collapsed;
-                        caption.Visibility=Visibility.Visible;
-                        return;
-                    }
+                    if (pixels==null) {giveUp(); return;}
                     double scale=Math.Min(maxWidth/pixels.PixelWidth,maxHeight/pixels.PixelHeight);
                     image.Width=pixels.PixelWidth*scale;
                     image.Height=pixels.PixelHeight*scale;
@@ -141,10 +157,7 @@ namespace OfficeChat {
                     if (toast || clipboardImage) caption.Visibility=Visibility.Collapsed;
                     if (previewReady!=null) previewReady(item);
                 } catch (Exception) {
-                    if (pending==request) {
-                        failed=true; fit.Visibility=Visibility.Collapsed;
-                        caption.Visibility=Visibility.Visible;
-                    }
+                    if (pending==request) {pending=null; giveUp();}
                 } finally {
                     if (pending==request) pending=null;
                     request.Dispose();
@@ -158,7 +171,7 @@ namespace OfficeChat {
             panel.IsVisibleChanged+=delegate {refresh();};
             panel.Unloaded+=delegate {
                 if (scroll!=null) scroll.ScrollChanged-=changed;
-                release(); failed=false;
+                release(); failed=false; attempts=0;
             };
             return panel;
         }

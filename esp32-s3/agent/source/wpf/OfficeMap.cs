@@ -447,10 +447,12 @@ namespace OfficeChat {
         }
 
         void UpdateBroadcastNavigation() {
-            broadcast.Template=ComposerTemplate(typeof(Button),12,false,showingMap);
-            broadcast.Background=showingMap ? AeroTheme.Lagoon : AeroTheme.Pearl;
-            broadcast.Foreground=showingMap ? OnAccent : SystemParameters.HighContrast ? Ink : Accent;
-            broadcast.BorderThickness=new Thickness(0);
+            // Selected «Кабінет» wears the same light glass as a selected chat in the list, not a dark fill.
+            broadcast.Template=ComposerTemplate(typeof(Button),18,false,false);
+            broadcast.Background=showingMap ? PickBrush : AeroTheme.Pearl;
+            broadcast.BorderBrush=showingMap ? PickEdge : opticalEdge;
+            broadcast.Foreground=showingMap || SystemParameters.HighContrast ? Ink : Accent;
+            broadcast.BorderThickness=new Thickness(1);
             AutomationProperties.SetItemStatus(broadcast,showingMap ? "Відкрито" : "");
         }
 

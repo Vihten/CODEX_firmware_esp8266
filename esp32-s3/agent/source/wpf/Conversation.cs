@@ -26,7 +26,7 @@ namespace OfficeChat {
                 Entry=new JournalEntry(row);
                 Thread=Detail(row,"conversation_id");
                 Outgoing=ComposerFlag(row,"outgoing");
-                if(Entry.Anonymous && !Outgoing) Thread="all"; // never filed under the real sender's conversation
+                if(Entry.Anonymous && !Outgoing) Thread=AnonThread; // never filed under the real sender's conversation
                 CanRecover=ComposerFlag(row,"can_recover");
                 Targets=DetailRows(row,"targets").ToArray();
                 var serializer=new JavaScriptSerializer {MaxJsonLength=Int32.MaxValue};

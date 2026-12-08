@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
@@ -57,6 +59,63 @@ namespace OfficeChat {
         }
 
         // The usual incognito mark: a brimmed hat over a pair of round glasses.
+        // Received anonymous messages live in their own read-only conversation, listed above «Кабінет»
+        // once the first one arrives. Nothing in it can be written to, so no draft or recipients bind to it.
+        const string AnonThread="anon";
+        ToggleButton anonThreadButton;
+        TextBlock anonThreadUnread;
+        FrameworkElement headerAnonIcon;
+        Border composerShelf;
+
+        FrameworkElement BuildAnonymousThreadButton() {
+            var button=ComposerRosterButton(AnonThread);
+            ComposerId(button,"AnonymousThread");
+            AutomationProperties.SetName(button,"Анонімні повідомлення");
+            var row=new DockPanel {Margin=new Thickness(6,7,5,7)};
+            var disc=new Border {Width=34,Height=34,CornerRadius=new CornerRadius(17),Background=AeroTheme.Ice,
+                BorderBrush=opticalEdge,BorderThickness=new Thickness(1),Margin=new Thickness(0,0,6,0),
+                Child=IncognitoIcon(Tone("#FF2E5E86",SystemColors.ControlTextBrush),20)};
+            row.Children.Add(disc);
+            anonThreadUnread=ComposerLabel("",Ink);
+            anonThreadUnread.FontSize=11; anonThreadUnread.FontWeight=FontWeights.SemiBold;
+            anonThreadUnread.HorizontalAlignment=HorizontalAlignment.Center;
+            var badge=new Border {Child=anonThreadUnread,Background=AeroTheme.Meadow,CornerRadius=new CornerRadius(9),MinWidth=18,Height=18,
+                Padding=new Thickness(5,0,5,0),VerticalAlignment=VerticalAlignment.Center,Visibility=Visibility.Collapsed};
+            DockPanel.SetDock(badge,Dock.Right);
+            row.Children.Add(badge);
+            var labels=new StackPanel {VerticalAlignment=VerticalAlignment.Center};
+            var title=ComposerLabel("Анонімні",Ink);
+            title.FontWeight=FontWeights.SemiBold; title.TextWrapping=TextWrapping.NoWrap; title.TextTrimming=TextTrimming.CharacterEllipsis;
+            var caption=ComposerLabel("Без підпису",Muted);
+            caption.FontSize=12; caption.TextWrapping=TextWrapping.NoWrap; caption.TextTrimming=TextTrimming.CharacterEllipsis;
+            labels.Children.Add(title); labels.Children.Add(caption);
+            row.Children.Add(labels);
+            button.Content=row;
+            button.Margin=new Thickness(4,6,4,0);
+            button.Visibility=Visibility.Collapsed;
+            DockPanel.SetDock(button,Dock.Bottom);
+            anonThreadButton=button;
+            headerAnonIcon=IncognitoIcon(Tone("#FF2E5E86",SystemColors.ControlTextBrush),20);
+            return button;
+        }
+
+        void UpdateAnonymousThreadButton() {
+            if (anonThreadButton==null) return;
+            bool open=!showingMap && ConversationId==AnonThread;
+            anonThreadButton.Visibility=open || threadMessages.Any(m=>m.Thread==AnonThread) ? Visibility.Visible : Visibility.Collapsed;
+            anonThreadButton.IsEnabled=composerLoaded;
+            SetComposerChecked(anonThreadButton,open);
+            int unread=ConversationUnreadCount(AnonThread);
+            string count=unread>0 ? unread.ToString() : "";
+            var badge=(Border)anonThreadUnread.Parent;
+            if (anonThreadUnread.Text!=count) {
+                badge.Visibility=unread>0 ? Visibility.Visible : Visibility.Collapsed;
+                if (unread>0) Motion.Appear(badge,0.95,0,2,new Point(0.5,0.5),Motion.Quick,false,false);
+            }
+            anonThreadUnread.Text=count;
+            AutomationProperties.SetItemStatus(anonThreadButton,unread>0 ? "Непрочитані: "+unread : "");
+        }
+
         static FrameworkElement IncognitoIcon(Brush ink,double size) {
             var g=new GeometryGroup {FillRule=FillRule.Nonzero};
             g.Children.Add(Geometry.Parse("M5,9 L7.5,3.2 C7.8,2.5 8.5,2.3 9.2,2.7 L12,4.2 L14.8,2.7 C15.5,2.3 16.2,2.5 16.5,3.2 L19,9 Z"));

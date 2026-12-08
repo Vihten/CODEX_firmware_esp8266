@@ -215,7 +215,8 @@ namespace OfficeChat {
                 button.Content=face;
                 return button;
             };
-            row.Children.Add(key("Відповісти",MaterialIcons.Reply,"MessageReply",delegate {StartReply(message);}));
+            // Nothing is written from the anonymous list, so its messages can be forwarded but not answered in place.
+            if (message.Thread!=AnonThread) row.Children.Add(key("Відповісти",MaterialIcons.Reply,"MessageReply",delegate {StartReply(message);}));
             Button forward=null;
             forward=key("Переслати",MaterialIcons.Forward,"MessageForward",delegate {ShowForwardTargets(forward.IsLoaded ? (UIElement)forward : threadPane,message);});
             row.Children.Add(forward);

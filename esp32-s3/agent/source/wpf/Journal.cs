@@ -24,6 +24,7 @@ namespace OfficeChat {
     partial class ChatApp {
         Window inboxToast;
         bool replacingToast;
+        Window attachmentMenuOwner;
         TextBlock toastProgress;
         long progressRevision=Int64.MinValue;
         string progressToastId;
@@ -330,6 +331,16 @@ namespace OfficeChat {
             }
         }
 
+        void CopyAttachment(string id,JournalItem item) {
+            Clipboard.SetFileDropList(new StringCollection {JournalFilePath(id,item)});
+        }
+
+        void RevealAttachment(string id,JournalItem item) {
+            string path=JournalFilePath(id,item);
+            Process.Start(new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                "explorer.exe"),"/select,\""+path+"\"") {UseShellExecute=false});
+        }
+
         FrameworkElement JournalFile(string id,JournalItem item,bool toast,Action<JournalItem> previewReady) {
             bool inlineImage=HistoryRaster(item);
             var caption=JournalItemName(item);
@@ -342,20 +353,18 @@ namespace OfficeChat {
             }
             var row = new JournalFileRow {Margin=new Thickness(0,3,0,1)};
             Func<string> path=delegate { return JournalFilePath(id,item); };
-            var copy = JournalClipboardButton(item.Directory ? "Копіювати папку" : "Копіювати файл",delegate {
-                Clipboard.SetFileDropList(new StringCollection {path()});
-            });
-            var reveal=ActionButton("Показати в папці",delegate {
-                Process.Start(new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
-                    "explorer.exe"),"/select,\""+path()+"\"") {UseShellExecute=false});
-            });
-            JournalActionFace(reveal);
-            reveal.Width=reveal.Height=32;
-            reveal.ToolTip="Показати в папці";
-            reveal.Content=JournalGlyph(reveal,MaterialIcons.FolderOpen);
-            JournalId(reveal,"RevealAttachment");
-            DockPanel.SetDock(copy,Dock.Right); row.Children.Add(copy);
-            DockPanel.SetDock(reveal,Dock.Right); row.Children.Add(reveal);
+            Button copy=null,reveal=null;
+            if(!toast) {
+                copy=JournalClipboardButton(item.Directory ? "Копіювати папку" : "Копіювати файл",delegate {CopyAttachment(id,item);});
+                reveal=ActionButton("Показати в папці",delegate {RevealAttachment(id,item);});
+                JournalActionFace(reveal);
+                reveal.Width=reveal.Height=32;
+                reveal.ToolTip="Показати в папці";
+                reveal.Content=JournalGlyph(reveal,MaterialIcons.FolderOpen);
+                JournalId(reveal,"RevealAttachment");
+                DockPanel.SetDock(copy,Dock.Right); row.Children.Add(copy);
+                DockPanel.SetDock(reveal,Dock.Right); row.Children.Add(reveal);
+            }
             bool dragged = false;
             var open = ActionButton(item.Name,delegate {
                 if (!dragged) Process.Start(new ProcessStartInfo(path()) {UseShellExecute=true,Verb="open"});
@@ -370,10 +379,12 @@ namespace OfficeChat {
             Action availability = delegate {
                 try {
                     path();
-                    open.IsEnabled=copy.IsEnabled=reveal.IsEnabled=true;
+                    open.IsEnabled=true;
+                    if(!toast) copy.IsEnabled=reveal.IsEnabled=true;
                     row.ToolTip=open.ToolTip=item.Name+" · Відкрити або перетягнути";
                 } catch(Exception ex) {
-                    open.IsEnabled=copy.IsEnabled=reveal.IsEnabled=false;
+                    open.IsEnabled=false;
+                    if(!toast) copy.IsEnabled=reveal.IsEnabled=false;
                     row.ToolTip=item.Name+" · "+ex.Message;
                 }
             };
@@ -533,7 +544,7 @@ namespace OfficeChat {
                 try { RefreshIncomingTransfers(); }
                 catch(Exception ex) { Trace.TraceWarning("Office Chat transfer progress: {0}",ex.Message); }
                 if(inboxToast!=null && toastProgress==null) {
-                    if(toastComposing || inboxToast.IsKeyboardFocusWithin || inboxToast.IsMouseOver || inboxToast.IsMouseCaptureWithin || journalDragging)
+                    if(toastComposing || attachmentMenuOwner==inboxToast || inboxToast.IsKeyboardFocusWithin || inboxToast.IsMouseOver || inboxToast.IsMouseCaptureWithin || journalDragging)
                         toastExpires=DateTime.UtcNow.AddSeconds(8);
                     if(DateTime.UtcNow<toastExpires) return;
                     inboxToast.Close();
@@ -644,6 +655,44 @@ namespace OfficeChat {
             };
         }
 
+        Button ToastRailButton(string label,string glyph,string id,Action action) {
+            var button=JournalId(ActionButton(label,action),id);
+            JournalActionFace(button);
+            button.Width=button.Height=button.MinHeight=26;
+            button.Padding=new Thickness(4);
+            button.ToolTip=label;
+            button.Content=JournalGlyph(button,glyph);
+            return button;
+        }
+
+        Button ToastAttachmentAction(Window window,JournalEntry msg,JournalItem[] items,string label,string glyph,string id,
+            Action<string,JournalItem> action) {
+            Button button=null;
+            button=ToastRailButton(label,glyph,id,delegate {
+                if(items.Length==1) {action(msg.Id,items[0]);return;}
+                var menu=new ContextMenu {PlacementTarget=button,Placement=System.Windows.Controls.Primitives.PlacementMode.Left};
+                for(int i=0;i<items.Length;i++) {
+                    var item=items[i];
+                    var choice=new MenuItem {Header=new TextBlock {Text=(i+1)+". "+item.Name}};
+                    AutomationProperties.SetName(choice,item.Name);
+                    choice.Click+=delegate {
+                        try {action(msg.Id,item);}
+                        catch(Exception ex) {MessageBox.Show(window,ex.Message,"Офісний чат");}
+                    };
+                    menu.Items.Add(choice);
+                }
+                EventHandler closeMenu=delegate {menu.IsOpen=false;};
+                window.Closed+=closeMenu;
+                menu.Closed+=delegate {
+                    window.Closed-=closeMenu;
+                    if(attachmentMenuOwner==window) attachmentMenuOwner=null;
+                };
+                attachmentMenuOwner=window;
+                menu.IsOpen=true;
+            });
+            return button;
+        }
+
         void ShowInboxToast(JournalEntry msg) {
             if(msg.Urgent) { ShowUrgentBanner(msg); return; }
             var window=MakeWindow(msg.Sender,320,100);
@@ -653,22 +702,40 @@ namespace OfficeChat {
             window.AllowsTransparency=true;window.Background=Brushes.Transparent;
             window.WindowStartupLocation=WindowStartupLocation.Manual;
             JournalId(window,"IncomingToast");
-            var content=new StackPanel{Margin=new Thickness(14,10,14,12)};
-            window.Content=ToastFrame(new ScrollViewer {Content=content,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+            var content=new StackPanel();
+            var layout=new Grid {Margin=new Thickness(14,10,8,12)};
+            layout.ColumnDefinitions.Add(new ColumnDefinition());
+            layout.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
+            layout.Children.Add(new ScrollViewer {Content=content,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Focusable=false});
+            var rail=JournalId(new StackPanel {VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(4,0,0,0),
+                Opacity=0,IsHitTestVisible=false},"ToastActions");
+            Grid.SetColumn(rail,1);
+            layout.Children.Add(rail);
+            window.Content=ToastFrame(layout);
+            Action showActions=delegate {
+                bool visible=window.IsMouseOver || window.IsKeyboardFocusWithin;
+                rail.Opacity=visible ? 1 : 0;
+                rail.IsHitTestVisible=visible;
+            };
+            window.MouseEnter+=delegate {showActions();};
+            window.MouseLeave+=delegate {showActions();};
+            window.IsKeyboardFocusWithinChanged+=delegate {showActions();};
             var body=JournalId(JournalBody(msg.Text),"ToastText");
             body.MaxHeight=Math.Min(150,SystemParameters.WorkArea.Height/3);
             body.VerticalScrollBarVisibility=ScrollBarVisibility.Auto;
             body.Margin=new Thickness(0,4,0,7);
             AutomationProperties.SetName(body,"Текст повідомлення");
             var header=new DockPanel();
-            var close=GlassClose(window,window.Close,26);
-            close.Margin=new Thickness(4,0,0,0);
-            DockPanel.SetDock(close,Dock.Right);header.Children.Add(close);
-            if(msg.Text.Length>0) {
+            rail.Children.Add(ToastRailButton("Закрити",MaterialIcons.Close,"ToastClose",window.Close));
+            var targets=msg.Items.Where(item=>item.Actionable).ToArray();
+            if(targets.Length>0) {
+                rail.Children.Add(ToastAttachmentAction(window,msg,targets,"Показати в папці",MaterialIcons.FolderOpen,"RevealAttachment",RevealAttachment));
+                rail.Children.Add(ToastAttachmentAction(window,msg,targets,"Копіювати вкладення",MaterialIcons.Copy,"CopyAttachment",CopyAttachment));
+            } else if(msg.Text.Length>0) {
                 var copy=JournalId(JournalCopy(body,13),"ToastCopy");
-                copy.Width=copy.Height=32;
-                DockPanel.SetDock(copy,Dock.Right);header.Children.Add(copy);
+                copy.Width=copy.Height=copy.MinHeight=26;
+                rail.Children.Add(copy);
             }
             Action openConversation=delegate {
                 OpenConversation(msg.ConversationKey);

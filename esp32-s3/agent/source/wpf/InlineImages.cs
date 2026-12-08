@@ -129,7 +129,7 @@ namespace OfficeChat {
                     image.Height=pixels.PixelHeight*scale;
                     image.Source=pixels;
                     fit.Visibility=Visibility.Visible;
-                    if (clipboardImage) caption.Visibility=Visibility.Collapsed;
+                    if (toast || clipboardImage) caption.Visibility=Visibility.Collapsed;
                     if (previewReady!=null) previewReady(item);
                 } catch (Exception) {
                     if (pending==request) {

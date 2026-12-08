@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-param([string]$PreviewPath,[string]$Fixture)
+param([string]$PreviewPath,[string]$HoverPath,[string]$Fixture)
 
 $ErrorActionPreference='Stop'
 if (!$Fixture) {
@@ -12,6 +12,7 @@ if (!$Fixture) {
         [IO.File]::WriteAllBytes((Join-Path $stage 'OfficeChat.exe'),[Convert]::FromBase64String($encoded))
         $options=@()
         if ($PreviewPath) { $options=@('-PreviewPath',[IO.Path]::GetFullPath($PreviewPath)) }
+        if ($HoverPath) { $options+=@('-HoverPath',[IO.Path]::GetFullPath($HoverPath)) }
         & powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File $PSCommandPath -Fixture $stage @options
         if ($LASTEXITCODE) { throw "Toast PNG fixture failed ($LASTEXITCODE)" }
     } finally { [IO.Directory]::Delete($stage,$true) }
@@ -53,15 +54,18 @@ function New-Swatch($name,$left,$right) {
 function Write-Json($path,$data) {
     [IO.File]::WriteAllText($path,($data | ConvertTo-Json -Depth 6))
 }
-function Receive-Attachment($filename) {
+function Receive-Attachment([string[]]$filenames) {
     $id=[guid]::NewGuid().ToString()
     $batch=Join-Path $downloads 'Офісний чат'
+    if ($filenames.Count -gt 1) { $batch=Join-Path $batch "Transfer $id" }
     $null=[IO.Directory]::CreateDirectory($batch)
-    $path=Join-Path $batch $filename
-    [IO.File]::Copy((Join-Path $fixture $filename),$path)
-    $file=@{name=$filename;size=([IO.FileInfo]$path).Length;sha256=(Get-FileHash $path).Hash.ToLowerInvariant();path=$path;directory=$false}
+    $files=@(foreach ($filename in $filenames) {
+        $path=Join-Path $batch $filename
+        [IO.File]::Copy((Join-Path $fixture $filename),$path)
+        @{name=$filename;size=([IO.FileInfo]$path).Length;sha256=(Get-FileHash $path).Hash.ToLowerInvariant();path=$path;directory=$false}
+    })
     Write-Json (Join-Path $mailbox "inbox/$id.json") @{id=$id;sender_id=$peer.id;sender_name=$peer.name;
-        sender_fingerprint=$peer.fingerprint;text='';manifest_sha256=('a'*64);attachment=$file;attachments=@($file)}
+        sender_fingerprint=$peer.fingerprint;text='';manifest_sha256=('a'*64);attachment=$files[0];attachments=$files}
     $app.PollInbox()
     $window=$type.GetField('inboxToast','Instance,NonPublic').GetValue($app)
     Check ($window.IsVisible -and [IO.File]::Exists((Join-Path $mailbox "seen/$id.json"))) 'Incoming popup was not shown and acknowledged'
@@ -72,6 +76,52 @@ function Receive-Attachment($filename) {
 function Bounds($control) {
     Check ($control.IsVisible -and $control.ActualWidth -gt 0 -and $control.ActualHeight -gt 0) 'Expected visible, measured control'
     $control.TransformToAncestor($toast.Content).TransformBounds([Windows.Rect]::new($control.RenderSize))
+}
+function Save-Png($bitmap,$path) {
+    if (!$path) { return }
+    $encoder=[Windows.Media.Imaging.PngBitmapEncoder]::new()
+    $encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bitmap))
+    $stream=[IO.File]::Create($path)
+    try { $encoder.Save($stream) } finally { $stream.Dispose() }
+}
+function Center($element) {
+    $element.TranslatePoint([Windows.Point]::new($element.ActualWidth/2,$element.ActualHeight/2),$toast)
+}
+function Move-Pointer($point) {
+    $p=$toast.PointToScreen($point)
+    [Windows.Forms.Cursor]::Position=[Drawing.Point]::new([int]$p.X,[int]$p.Y)
+    [Windows.Input.Mouse]::Synchronize()
+}
+function Hits($element) {
+    $hit=$toast.InputHitTest((Center $element))
+    $hit -and ($hit -eq $element -or $element.IsAncestorOf($hit))
+}
+# Verify the native target before injecting a desktop click.
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ToastInput {
+    [StructLayout(LayoutKind.Sequential)] public struct Point { public int X,Y; }
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
+}
+"@
+function Click-Control($id) {
+    $button=FindControl $toast $id
+    $center=Center $button
+    Move-Pointer $center
+    Wait-For { $button.IsMouseOver -and (Hits $button) } "Cannot click $id"
+    $position=[Windows.Forms.Cursor]::Position
+    $point=[ToastInput+Point]::new()
+    $point.X=$position.X
+    $point.Y=$position.Y
+    $handle=[Windows.Interop.WindowInteropHelper]::new($toast).Handle
+    Check ([ToastInput]::WindowFromPoint($point) -eq $handle) "Unexpected native target for $id"
+    [ToastInput]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+    [ToastInput]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+}
+function Check-NoConversation {
+    Check (!$type.GetField('composerWindow','Instance,NonPublic').GetValue($app)) 'Control click opened the conversation'
 }
 function Capture {
     $root=$toast
@@ -108,7 +158,11 @@ try {
         . (Join-Path $InstallDirectory 'wpf/Bridge.ps1')
         Initialize-ChatMailbox $MailboxRoot
         # Redirect only the Downloads location through the production resolver's fixture argument.
-        function global:Get-WpfPreviewDownloads { $fixtureDownloads }
+        # The resolver only requests Downloads after accepting the PNG descriptor.
+        function global:Get-WpfPreviewDownloads {
+            [IO.File]::WriteAllText((Join-Path $MailboxRoot 'preview-requested'),'')
+            $fixtureDownloads
+        }
         $global:downloadsResolver=(Get-Command Get-ChatDownloadsDirectory).ScriptBlock
         function global:Get-ChatDownloadsDirectory { & $global:downloadsResolver $fixtureDownloads }
     },$false).Invoke()
@@ -119,16 +173,27 @@ try {
     Write-Json (Join-Path $mailbox 'roster.json') @{self_id='00000001';self_fingerprint='CD'*32;agents=@($peer)}
     Write-Json (Join-Path $mailbox "trusted/$($peer.id).json") $peer
 
+    $savedPointer=[Windows.Forms.Cursor]::Position
+    [IO.File]::WriteAllText((Join-Path $fixture 'broken.png'),'Invalid PNG payload')
     [IO.File]::WriteAllText((Join-Path $fixture 'notes.txt'),'File fallback')
-    $toast=Receive-Attachment 'notes.txt'
-    $label=FindControl $toast 'AttachmentName'
-    Check ($label.IsVisible -and $label.Text.Replace([string][char]0x200B,'') -ceq 'notes.txt') 'File fallback lost its filename'
-    foreach ($id in 'OpenAttachment','RevealAttachment','ToastReply') {
-        Check ((FindControl $toast $id).IsVisible) "File fallback lost $id"
+    foreach ($filename in 'notes.txt','broken.png') {
+        $toast=Receive-Attachment $filename
+        Wait-For { $toast.Content.Opacity -eq 1 } 'Fallback popup did not settle'
+        if ($filename -eq 'broken.png') {
+            $workers=$type.GetField('previewWorkers','NonPublic,Static').GetValue($null)
+            Wait-For {
+                [IO.File]::Exists((Join-Path $mailbox 'preview-requested')) -and $workers.CurrentCount -eq 2
+            } 'Corrupt PNG did not complete the production preview attempt'
+            Check (!(FindControl $toast 'InlineImagePreview').IsVisible) 'Broken PNG displayed an image'
+        }
+        $label=FindControl $toast 'AttachmentName'
+        Check ($label.IsVisible -and $label.Text.Replace([string][char]0x200B,'') -ceq $filename) 'File fallback lost its filename'
+        foreach ($id in 'FileGlyph','AttachmentSize','OpenAttachment','RevealAttachment','ToastReply') {
+            Check ((FindControl $toast $id).IsVisible) "File fallback lost $id"
+        }
+        $toast.Close()
+        Wait-For { !$toast.IsVisible } 'File popup did not close'
     }
-    $toast.Close()
-
-    Wait-For { !$toast.IsVisible } 'File popup did not close'
     New-Swatch 'palette.png' '#1E8279' '#F3BC65'
     $toast=Receive-Attachment 'palette.png'
     Wait-For {
@@ -137,6 +202,16 @@ try {
     } 'Incoming PNG did not render in the popup'
     $image=FindControl $toast 'InlineImagePreview'
     $reply=FindControl $toast 'ToastReply'
+    foreach ($id in 'AttachmentName','FileGlyph','AttachmentSize') {
+        Check (!(FindControl $toast $id).IsVisible) "Decoded image still shows $id"
+    }
+    $rail=FindControl $toast 'ToastActions'
+    $buttons=@('ToastClose','RevealAttachment','CopyAttachment' | ForEach-Object { FindControl $toast $_ })
+    Move-Pointer ([Windows.Point]::new(-32,-32))
+    Wait-For { !$toast.IsMouseOver -and $rail.Opacity -eq 0 } 'Rail visible at rest'
+    foreach ($button in $buttons) {
+        Check ($button -and !(Hits $button)) 'Idle rail has a missing button or intercepts input'
+    }
     foreach ($width in 320,260) {
         $toast.Width=$width
         Wait-For { [math]::Abs($toast.ActualWidth-$width) -lt 1 } "Popup did not resize to $width"
@@ -156,15 +231,73 @@ try {
         Check-Pixel $bitmap $renderedPicture 0.75 'F3BC65'
         if ($width -eq 320) { $preview=$bitmap }
     }
-    if ($PreviewPath) {
-        $encoder=[Windows.Media.Imaging.PngBitmapEncoder]::new()
-        $encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($preview))
-        $stream=[IO.File]::Create($PreviewPath)
-        try { $encoder.Save($stream) } finally { $stream.Dispose() }
+    $toast.Width=320
+    Wait-For { $toast.ActualWidth -eq 320 } 'Default width did not restore'
+    Save-Png $preview $PreviewPath
+    foreach ($target in (FindControl $toast 'ToastSender'),$image,$reply) {
+        Move-Pointer (Center $target)
+        Wait-For { $target.IsMouseOver -and !$rail.IsMouseOver -and $rail.Opacity -eq 1 } 'Hover outside rail did not reveal actions'
     }
-    'PASS incoming popup PNG pixels, reply, resized bounds and file fallback with chat closed'
+    $lastBottom=0
+    foreach ($button in $buttons) {
+        $box=Bounds $button
+        Check ((Hits $button) -and $box.Top -ge $lastBottom -and $box.Left -ge (Bounds $image).Right) 'Incorrect action rail order, position or hit target'
+        $lastBottom=$box.Bottom
+    }
+    Move-Pointer (Center $image)
+    Wait-For { $image.IsMouseOver } 'Image hover lost'
+    Save-Png (Capture) $HoverPath
+    Move-Pointer ([Windows.Point]::new(-32,-32))
+    Wait-For { $rail.Opacity -eq 0 } 'Leaving popup did not hide actions'
+    [void]$toast.Activate()
+    [void](FindControl $toast 'ToastSender').Focus()
+    $next=[Windows.Input.TraversalRequest]::new([Windows.Input.FocusNavigationDirection]::Next)
+    $visited=@()
+    for ($i=0;$i -lt 20 -and $visited.Count -lt 3;$i++) {
+        $current=[Windows.Input.Keyboard]::FocusedElement
+        Check ($current -and $current.MoveFocus($next)) 'Keyboard navigation stopped before reaching rail'
+        $focused=[Windows.Input.Keyboard]::FocusedElement
+        if ($buttons -contains $focused) {
+            Check (!$toast.IsMouseOver -and $rail.Opacity -eq 1) 'Keyboard focus failed to reveal actions'
+            $visited+=[Windows.Automation.AutomationProperties]::GetAutomationId($focused)
+        }
+    }
+    Check (($visited -join ',') -ceq 'ToastClose,RevealAttachment,CopyAttachment') 'Incorrect keyboard traversal order'
+    Click-Control 'ToastReply'
+    Wait-For { (FindControl $toast 'ReplyText').IsKeyboardFocused } 'Reply click did not focus the inline editor'
+    Check-NoConversation
+    Click-Control 'ToastClose'
+    Wait-For { !$toast.IsVisible } 'Close click did not dismiss popup'
+    Check-NoConversation
+
+    # Both attachment commands open an item chooser on a multi-file delivery.
+    $toast=Receive-Attachment @('palette.png','notes.txt')
+    foreach ($id in 'RevealAttachment','CopyAttachment') {
+        Move-Pointer (Center (FindControl $toast 'ToastSender'))
+        Wait-For { (FindControl $toast 'ToastActions').IsHitTestVisible } 'Multi-file rail did not appear'
+        Click-Control $id
+        $menu=$null
+        Wait-For {
+            foreach ($source in [Windows.PresentationSource]::CurrentSources) {
+                $node=$source.RootVisual
+                if ($node -and $node.GetType().Name -eq 'PopupRoot') {
+                    $candidate=[Windows.LogicalTreeHelper]::GetParent($node)
+                    if ($candidate.Child -is [Windows.Controls.ContextMenu]) { $script:menu=$candidate.Child }
+                }
+            }
+            $menu -and $menu.IsOpen
+        } "$id did not open its chooser"
+        $names=@($menu.Items | ForEach-Object { [Windows.Automation.AutomationProperties]::GetName($_) })
+        Check (($names -join ',') -ceq 'palette.png,notes.txt') "$id lost attachment identity"
+        Check ($menu.PlacementTarget -eq (FindControl $toast $id) -and $menu.Items.Count -eq 2) "$id opened the wrong chooser"
+        Check ($toast.IsVisible) "$id dismissed the popup"
+        Check-NoConversation
+        $menu.IsOpen=$false
+    }
+    'PASS image metadata, corrupt fallback, rendered pixels, resize, idle and hover hits, keyboard traversal and independent clicks'
 } finally {
     if ($toast -and $toast.IsVisible) { $toast.Close() }
+    if ($savedPointer) { [Windows.Forms.Cursor]::Position=$savedPointer }
     if ($bootstrap) { $bootstrap.Dispose() }
     if ($rs) { $rs.Dispose() }
 }

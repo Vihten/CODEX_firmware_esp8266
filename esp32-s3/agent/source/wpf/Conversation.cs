@@ -635,6 +635,13 @@ namespace OfficeChat {
                 bounds.Intersect(new Rect(0,0,threadScroll.ViewportWidth,threadScroll.ViewportHeight));
                 if(!bounds.IsEmpty && bounds.Width>0 && bounds.Height>0) ids.Add(m.Entry.Id);
             }
+            // A tapback has no bubble of its own: it is folded into the badge of the message it reacts to,
+            // so it can never scroll into view. It counts as read once its conversation is open.
+            string target,emoji; bool remove;
+            foreach(var m in threadMessages) {
+                if(m.Thread==threadPeer && m.Entry.Unread && !m.Outgoing && ParseReaction(m.Entry.RawText,out target,out emoji,out remove) &&
+                    !ids.Contains(m.Entry.Id)) ids.Add(m.Entry.Id);
+            }
             if(ids.Count==0) return;
             threadMarking=true;
             try {

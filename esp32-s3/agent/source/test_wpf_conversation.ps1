@@ -82,6 +82,11 @@ foreach($transfer in $groupTransfer,$secondTransfer){
         @{id=$peer;name='Ірина';state='pending';file_phase='sending';file_bytes=1024;file_total=2048;bytes_per_second=200;can_cancel=$true},
         @{id=$other;name='Олег';state='delivered';file_total=2048;file_bytes=2048;can_cancel=$false})}
 }
+$sep=[string][char]0x2063
+$tapback=[guid]::NewGuid().ToString()
+$rows+=@{id=$tapback;conversation_id=$peer;sender_name='Робоче місце';text=($sep+'⟦r:'+$rows[45].id+':👍⟧'+$sep+'Реагує 👍');received=[datetimeoffset]::Now.AddSeconds(-30).ToString('o');unread=$true;outgoing=$false}
+$otherTapback=[guid]::NewGuid().ToString()
+$rows+=@{id=$otherTapback;conversation_id=$other;sender_name='Інший';text=($sep+'⟦r:'+$other+'-0000-0000-0000-000000000000:👍⟧'+$sep+'Реагує 👍');received=[datetimeoffset]::Now.ToString('o');unread=$true;outgoing=$false}
 $progress=@{id=$transferId;sender_id=$peer;sender_name='Колега';file_total=100000;file_bytes=30000;bytes_per_second=12500}
 [IO.File]::WriteAllText((Join-Path $Fixture 'incoming-progress.json'),'{}')
 $rs=[RunspaceFactory]::CreateRunspace()
@@ -120,6 +125,8 @@ try {
     $window.UpdateLayout()
     Until { $app.RefreshConversation(); $read.Count -gt 0 -and !(Field 'threadMarking') } 'Active viewport did not acknowledge read'
     Check (!$read.ContainsKey($rows[0].id) -and !$read.ContainsKey($other) -and !$read.ContainsKey($group)) 'Read leaked outside selected viewport'
+    Check ($read.ContainsKey($tapback)) 'Tapback without a bubble stayed unread'
+    Check (!$read.ContainsKey($otherTapback)) 'Tapback read outside its conversation'
     $initialScroll.ScrollToEnd(); $window.UpdateLayout(); Pump
     Until {!(Field 'threadLoading') -and !(Field 'threadMarking')} 'Viewport did not settle'
     $cards=Field 'threadCards'

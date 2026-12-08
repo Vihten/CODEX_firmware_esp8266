@@ -63,6 +63,8 @@ namespace OfficeChat {
 
         sealed class JournalEntry {
             public string Id, Sender, Text, RawText, File, Stamp, ConversationKey;
+            // A reply carries the quoted message's id and a one-line "Name: snippet"; a forward names its author.
+            public string QuoteId="", QuoteLine="", ForwardFrom="";
             public string[] States;
             public JournalItem[] Items;
             public bool Unread, HasFile, CanReply, MissingText, Anonymous, Urgent;
@@ -77,6 +79,7 @@ namespace OfficeChat {
                 var mark = ReactionMark.Match(Text);
                 if (mark.Success) Text = Text.Substring(mark.Length);
                 Text = StripFlags(Text,out Anonymous,out Urgent);
+                Text = StripContext(Text,out QuoteId,out QuoteLine,out ForwardFrom);
                 if (Anonymous && !Yes(row,"outgoing")) Sender = "Анонім";
                 object fileName;
                 File = row.TryGetValue("attachment_name",out fileName) ? (fileName as string ?? "") : "";
@@ -1003,6 +1006,13 @@ namespace OfficeChat {
                 DockPanel.SetDock(stamp,Dock.Right); header.Children.Add(stamp);
             }
             header.Children.Add(sender); content.Children.Add(header);
+            // A reply shows what it answers; a forward names its author, as in the chat.
+            string context=msg.QuoteLine.Length>0 ? "↩ "+msg.QuoteLine : msg.ForwardFrom.Length>0 ? ForwardIntro+msg.ForwardFrom : "";
+            if(context.Length>0) {
+                var line=JournalId(JournalLabel(context,Muted),"ToastContext");
+                line.FontSize=12.5; line.TextTrimming=TextTrimming.CharacterEllipsis; line.Margin=new Thickness(0,4,0,0);
+                content.Children.Add(line);
+            }
             if(msg.Text.Length>0) {
                 content.Children.Add(body);
                 var more=ActionButton("Відкрити розмову",openConversation);

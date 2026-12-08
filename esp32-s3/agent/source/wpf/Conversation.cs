@@ -30,7 +30,7 @@ namespace OfficeChat {
                 CanRecover=ComposerFlag(row,"can_recover");
                 Targets=DetailRows(row,"targets").ToArray();
                 var serializer=new JavaScriptSerializer {MaxJsonLength=Int32.MaxValue};
-                ContentSignature=serializer.Serialize(new object[] {Entry.Text,Entry.File,Entry.MissingText,Entry.Items.Select(
+                ContentSignature=serializer.Serialize(new object[] {Entry.Text,Entry.QuoteId,Entry.QuoteLine,Entry.ForwardFrom,Entry.File,Entry.MissingText,Entry.Items.Select(
                     item=>new object[] {item.Name,item.Key,item.Directory,item.Legacy,item.Size}).ToArray()});
                 Signature=serializer.Serialize(new object[] {Entry.Unread,Entry.Stamp,Entry.Sender,Entry.States,CanRecover,Targets});
             }
@@ -525,6 +525,7 @@ namespace OfficeChat {
             stamp.HorizontalAlignment=HorizontalAlignment.Right;
             var sender=card.Sender=JournalId(JournalLabel("",ThreadInk(message.Outgoing)),"MessageSender");
             sender.FontWeight=FontWeights.SemiBold; stack.Children.Add(sender);
+            AddMessageContext(stack,message);
             if(entry.Text.Length>0 || entry.MissingText) {
                 var body=JournalId(JournalBody(entry.MissingText ? "Текст не збережено" : entry.Text.TrimEnd()),"MessageBody");
                 body.Foreground=ThreadInk(message.Outgoing);

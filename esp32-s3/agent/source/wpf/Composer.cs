@@ -519,6 +519,7 @@ namespace OfficeChat {
             DockPanel.SetDock(quick,Dock.Top);
             rail.Children.Add(quick);
             rail.Children.Add(broadcast);
+            rail.Children.Add(BuildAnonymousThreadButton());
             composerAll=ComposerRosterButton("all");
             composerGroupTitle=ComposerLabel("Усі",Ink);
             composerBoardTop=ComposerRosterButton("board");
@@ -583,6 +584,7 @@ namespace OfficeChat {
                 BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(16),
                 Padding=new Thickness(7,5,7,4),Margin=new Thickness(2,0,2,2)};
             DockPanel.SetDock(shelf,Dock.Bottom);
+            composerShelf=shelf;
             right.Children.Add(shelf);
             conversationSurface.Children.Add(BuildConversationPane());
             // The window supplies one continuous wallpaper behind the header, thread and composer.
@@ -857,7 +859,7 @@ namespace OfficeChat {
         }
 
         public void OpenConversation(string id) {
-            if (id=="all" || id=="board" || IsPeerId(id)) requestedConversation=id;
+            if (id=="all" || id=="board" || id==AnonThread || IsPeerId(id)) requestedConversation=id;
             OpenComposer();
             ApplyRequestedConversation();
         }
@@ -1072,6 +1074,8 @@ namespace OfficeChat {
             SetComposerChecked(composerAll,!showingMap && ConversationId=="all");
             composerBoardTop.IsEnabled=composerLoaded;
             SetComposerChecked(composerBoardTop,!showingMap && ConversationId=="board");
+            UpdateAnonymousThreadButton();
+            bool anonymous=ConversationId==AnonThread;
             if (composerLoaded && !composerBusy && !showingMap && String.IsNullOrEmpty(ConversationId) && !HasComposerDraft() && composerSelection.Count==0)
                 composerWindow.Dispatcher.BeginInvoke(new Action(delegate {
                     if (!showingMap && String.IsNullOrEmpty(ConversationId)) SetOfficeView(true); }));
@@ -1091,12 +1095,13 @@ namespace OfficeChat {
             int bytes=Encoding.UTF8.GetByteCount(ContextPrefix()+body);
             composerHint.Visibility=body.Length==0 ? Visibility.Visible : Visibility.Collapsed;
             var current=composerSeats.FirstOrDefault(seat=>seat.Id==ConversationId);
-            composerHeading.Text=ConversationId=="all" ? "Усі" : current!=null ? current.Name :
+            composerHeading.Text=ConversationId=="all" ? "Усі" : anonymous ? "Анонімні повідомлення" : current!=null ? current.Name :
                 String.IsNullOrEmpty(ConversationId) ? (composerBoard.IsChecked==true && !away ? "Табло" : "Оберіть розмову") : ConversationId;
             bool group=ConversationId=="all";
-            bool showAvatar=group || current!=null;
+            bool showAvatar=group || anonymous || current!=null;
             headerAvatar.Visibility=showAvatar ? Visibility.Visible : Visibility.Collapsed;
             if (group) {headerAvatar.Background=AeroTheme.Ice; headerAvatar.BorderThickness=new Thickness(0); headerAvatar.Child=headerGroupIcon;}
+            else if (anonymous) {headerAvatar.Background=AeroTheme.Ice; headerAvatar.BorderThickness=new Thickness(0); headerAvatar.Child=headerAnonIcon;}
             else {
                 if (headerFigure==null) headerFigure=MakeAvatar(34,false);
                 PaintAvatar(headerFigure,current!=null ? current.Name : "",current!=null ? current.Hue : null,
@@ -1107,14 +1112,16 @@ namespace OfficeChat {
             }
             SetTyping(FigureOf(headerFigure),RosterActivityFresh && current!=null && current.AiWorking);
             headerInitial.Text=current!=null && current.Initial!=null ? current.Initial.Text : "";
-            headerStatus.Text=group ? "Групова розмова" : current!=null ? PeerCaption(current,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) : "";
+            headerStatus.Text=group ? "Групова розмова" : anonymous ? "Відправників не видно" : current!=null ? PeerCaption(current,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) : "";
             headerStatus.Visibility=showAvatar ? Visibility.Visible : Visibility.Collapsed;
             headerPresence.Visibility=current!=null && current.Presence!=null ? Visibility.Visible : Visibility.Collapsed;
             if (headerPresence.Visibility==Visibility.Visible) {
                 headerPresence.Background=current.Presence.Background;
                 headerPresence.BorderBrush=current.Presence.BorderBrush;
             }
-            composerEditor.Visibility=away ? Visibility.Collapsed : Visibility.Visible;
+            // Anonymous messages are read here; there is nobody to write back to in this list.
+            composerEditor.Visibility=away || anonymous ? Visibility.Collapsed : Visibility.Visible;
+            composerShelf.Visibility=anonymous && !showingMap ? Visibility.Collapsed : Visibility.Visible;
             composerSend.Visibility=composerEditor.Visibility;
             composerBoard.Visibility=Visibility.Collapsed; // the "Табло" conversation covers board posts; no extra toggle under the field
             composerClear.Visibility=Visibility.Collapsed; // no "Очистити" link under the field; the draft is cleared by editing or sending

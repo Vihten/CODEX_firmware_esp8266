@@ -81,7 +81,7 @@ namespace OfficeChat {
                 Text = StripFlags(Text,out Anonymous,out Urgent);
                 Text = StripContext(Text,out QuoteId,out QuoteLine,out ForwardFrom);
                 // The real author stays hidden everywhere: name, avatar, and the chat a click opens.
-                if (Anonymous && !Yes(row,"outgoing")) { Sender = "Анонім"; ConversationKey = "all"; }
+                if (Anonymous && !Yes(row,"outgoing")) { Sender = "Анонім"; ConversationKey = AnonThread; }
                 object fileName;
                 File = row.TryGetValue("attachment_name",out fileName) ? (fileName as string ?? "") : "";
                 States = JournalStrings(row,"status");

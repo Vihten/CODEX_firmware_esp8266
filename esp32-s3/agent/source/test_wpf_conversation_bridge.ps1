@@ -189,13 +189,16 @@ try {
     $before = ((Action ConversationSnapshot).conversations | Where-Object id -ceq $peer.id).unread
     Write-ChatObject "$MailboxRoot/inbox/$anonId.json" @{id=$anonId;sender_id=$peer.id;sender_name=$peer.name;sender_fingerprint=$peer.fingerprint;text="${anonMark}secret"}
     $anonSnap = Action ConversationSnapshot
-    Check (($anonSnap.messages | Where-Object id -ceq $anonId).conversation_id -ceq 'all') 'Anonymous message filed under its sender'
+    Check (($anonSnap.messages | Where-Object id -ceq $anonId).conversation_id -ceq 'anon') 'Anonymous message filed under its sender'
     Check (($anonSnap.conversations | Where-Object id -ceq $peer.id).unread -eq $before) 'Anonymous message counted against its sender'
+    $anonRow = $anonSnap.conversations | Where-Object id -ceq 'anon'
+    Check ($anonRow.unread -eq 1 -and $anonRow.name -ceq 'Анонімні повідомлення' -and $anonRow.kind -ceq 'anonymous') 'Anonymous thread missing'
+    Check (!(Invoke-WpfChatAction composer-send (ConvertTo-Json @{text='x';conversation_id='anon';recipients=@();attachments=@()} -Compress) | ConvertFrom-Json).ok) 'Anonymous thread accepted a send'
     Check ((Get-WpfSeatRoster -WithUnread).seats.Where({$_.id -ceq $peer.id})[0].unread -eq $before) 'Anonymous message raised the sender badge'
     [IO.File]::Delete("$MailboxRoot/inbox/$anonId.json")
     Write-ChatObject "$MailboxRoot\incoming-progress.json" @{transfers=@(@{id=$directSent;sender_id=$peer.id;sender_name=$peer.name;anonymous=$true})}
     $anonTransfer = (Action IncomingProgress).transfers[0]
-    Check ($anonTransfer.conversation_id -ceq 'all' -and $anonTransfer.sender_name -ceq 'Анонім') 'Anonymous transfer revealed its sender'
+    Check ($anonTransfer.conversation_id -ceq 'anon' -and $anonTransfer.sender_name -ceq 'Анонім') 'Anonymous transfer revealed its sender'
     Check ((Get-WpfConversationId $directSent @('board',$peer.id)) -ceq $peer.id) 'Supplemental board changed direct thread'
     $oldDelivery=Read-ChatObject "$MailboxRoot/deliveries/$directSent.json"
     $oldDelivery.PSObject.Properties.Remove('queued_ms')

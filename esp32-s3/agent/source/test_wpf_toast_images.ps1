@@ -87,6 +87,17 @@ function Save-Png($bitmap,$path) {
 function Center($element) {
     $element.TranslatePoint([Windows.Point]::new($element.ActualWidth/2,$element.ActualHeight/2),$toast)
 }
+# Resizing or a late picture decode re-anchors the popup to the screen corner. Aim only once it stops moving.
+function Wait-Anchored {
+    $script:anchorLast=$null; $script:anchorSteady=0
+    Wait-For {
+        $toast.UpdateLayout()
+        $now='{0},{1},{2},{3}' -f $toast.Left,$toast.Top,$toast.ActualWidth,$toast.ActualHeight
+        if ($now -eq $script:anchorLast) { $script:anchorSteady++ } else { $script:anchorSteady=0 }
+        $script:anchorLast=$now
+        $script:anchorSteady -ge 3
+    } 'Popup kept moving'
+}
 function Move-Pointer($point) {
     $p=$toast.PointToScreen($point)
     [Windows.Forms.Cursor]::Position=[Drawing.Point]::new([int]$p.X,[int]$p.Y)
@@ -218,6 +229,8 @@ try {
         $toast.UpdateLayout()
         $picture=Bounds $image
         $action=Bounds $reply
+        # The hidden rail no longer reserves a column: the picture spans the card's content width.
+        Check ($picture.Width -ge ($toast.Content.ActualWidth-20-24)*0.95) "Image does not fill the popup at width $width"
         $bounds=[Windows.Rect]::new($toast.Content.RenderSize)
         Check ($bounds.Contains($picture) -and $bounds.Contains($action) -and $picture.Bottom -le $action.Top) "Image or reply clipped at width $width"
         $hwnd=[Windows.Interop.WindowInteropHelper]::new($toast).Handle
@@ -233,6 +246,7 @@ try {
     }
     $toast.Width=320
     Wait-For { $toast.ActualWidth -eq 320 } 'Default width did not restore'
+    Wait-Anchored
     Save-Png $preview $PreviewPath
     foreach ($target in (FindControl $toast 'ToastSender'),$image,$reply) {
         Move-Pointer (Center $target)
@@ -241,7 +255,9 @@ try {
     $lastBottom=0
     foreach ($button in $buttons) {
         $box=Bounds $button
-        Check ((Hits $button) -and $box.Top -ge $lastBottom -and $box.Left -ge (Bounds $image).Right) 'Incorrect action rail order, position or hit target'
+        $picture=Bounds $image
+        Check ((Hits $button) -and $box.Top -ge $lastBottom -and $box.Right -ge $picture.Right-1 -and
+            $box.Left -gt $picture.Left+$picture.Width/2) 'Incorrect action rail order, position or hit target'
         $lastBottom=$box.Bottom
     }
     Move-Pointer (Center $image)
@@ -272,6 +288,13 @@ try {
 
     # Both attachment commands open an item chooser on a multi-file delivery.
     $toast=Receive-Attachment @('palette.png','notes.txt')
+    # The popup grows and re-anchors once the picture decodes. Point at it only after it has settled.
+    Wait-For {
+        $img=FindControl $toast 'InlineImagePreview'
+        $img -and $img.IsVisible -and $img.Source -and $img.ActualWidth -gt 0
+    } 'Multi-file picture did not render'
+    Wait-For { $toast.Content.Opacity -eq 1 } 'Multi-file popup did not settle'
+    Wait-Anchored
     foreach ($id in 'RevealAttachment','CopyAttachment') {
         Move-Pointer (Center (FindControl $toast 'ToastSender'))
         Wait-For { (FindControl $toast 'ToastActions').IsHitTestVisible } 'Multi-file rail did not appear'

@@ -326,8 +326,9 @@ namespace OfficeChat {
         }
 
         sealed class JournalFileRow : DockPanel {
+            public bool Plain;
             protected override void OnRender(DrawingContext drawing) {
-                drawing.DrawRoundedRectangle(JournalFileTint,null,new Rect(RenderSize),9,9);
+                if(!Plain) drawing.DrawRoundedRectangle(JournalFileTint,null,new Rect(RenderSize),9,9);
             }
         }
 
@@ -374,6 +375,19 @@ namespace OfficeChat {
             open.HorizontalContentAlignment = HorizontalAlignment.Stretch;
             open.Padding=new Thickness(8,0,2,0);
             open.Content=face;
+            if(toast && inlineImage && !SystemParameters.HighContrast) {
+                // A decoded picture fills the whole card. The tinted filename row returns only if decoding fails.
+                var picture=((Panel)face).Children[0];
+                open.Template=ToastImageTemplate.Value;
+                row.Margin=new Thickness(0,6,0,2);
+                Action fitRow=delegate {
+                    row.Plain=picture.IsVisible;
+                    open.Padding=row.Plain ? new Thickness(0) : new Thickness(8,0,2,0);
+                    row.InvalidateVisual();
+                };
+                picture.IsVisibleChanged+=delegate {fitRow();};
+                fitRow();
+            }
             JournalId(open,"OpenAttachment");
             if(item.Size.HasValue) AutomationProperties.SetHelpText(open,FormatByteSize(item.Size.Value,"0.##"));
             Action availability = delegate {
@@ -655,14 +669,108 @@ namespace OfficeChat {
             };
         }
 
+        // A picture button has no chrome of its own: the image itself is the surface.
+        static readonly Lazy<ControlTemplate> ToastImageTemplate=new Lazy<ControlTemplate>(() =>
+            (ControlTemplate)System.Windows.Markup.XamlReader.Parse(@"
+            <ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+                 xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='{x:Type Button}'>
+              <Grid Background='Transparent'>
+                <ContentPresenter Margin='{TemplateBinding Padding}' HorizontalAlignment='Stretch' VerticalAlignment='Stretch'/>
+                <Border x:Name='Focus' BorderThickness='2' CornerRadius='12' BorderBrush='#2E9BE0' Visibility='Collapsed' IsHitTestVisible='False'/>
+              </Grid>
+              <ControlTemplate.Triggers>
+                <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='Focus' Property='Visibility' Value='Visible'/></Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>"));
+
+        // A round key for the hover rail. It tints on hover and dips on press.
+        static readonly Lazy<ControlTemplate> ToastRailTemplate=new Lazy<ControlTemplate>(() =>
+            (ControlTemplate)System.Windows.Markup.XamlReader.Parse(@"
+            <ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+                 xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='{x:Type Button}'>
+              <Grid x:Name='Root' RenderTransformOrigin='.5,.5' Background='Transparent'>
+                <Grid.RenderTransform><ScaleTransform/></Grid.RenderTransform>
+                <Ellipse x:Name='Wash' Fill='{TemplateBinding Background}' Opacity='0'/>
+                <Ellipse x:Name='Focus' Stroke='#2E9BE0' StrokeThickness='2' Visibility='Collapsed'/>
+                <ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/>
+              </Grid>
+              <ControlTemplate.Triggers>
+                <Trigger Property='IsMouseOver' Value='True'>
+                  <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                    <DoubleAnimation Storyboard.TargetName='Wash' Storyboard.TargetProperty='Opacity' To='1' Duration='0:0:0.12'/>
+                  </Storyboard></BeginStoryboard></Trigger.EnterActions>
+                  <Trigger.ExitActions><BeginStoryboard><Storyboard>
+                    <DoubleAnimation Storyboard.TargetName='Wash' Storyboard.TargetProperty='Opacity' To='0' Duration='0:0:0.18'/>
+                  </Storyboard></BeginStoryboard></Trigger.ExitActions>
+                </Trigger>
+                <Trigger Property='IsPressed' Value='True'>
+                  <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                    <DoubleAnimation Storyboard.TargetName='Root' Storyboard.TargetProperty='RenderTransform.ScaleX' To='.88' Duration='0:0:0.07'/>
+                    <DoubleAnimation Storyboard.TargetName='Root' Storyboard.TargetProperty='RenderTransform.ScaleY' To='.88' Duration='0:0:0.07'/>
+                  </Storyboard></BeginStoryboard></Trigger.EnterActions>
+                  <Trigger.ExitActions><BeginStoryboard><Storyboard>
+                    <DoubleAnimation Storyboard.TargetName='Root' Storyboard.TargetProperty='RenderTransform.ScaleX' To='1' Duration='0:0:0.24'>
+                      <DoubleAnimation.EasingFunction><BackEase EasingMode='EaseOut' Amplitude='.5'/></DoubleAnimation.EasingFunction>
+                    </DoubleAnimation>
+                    <DoubleAnimation Storyboard.TargetName='Root' Storyboard.TargetProperty='RenderTransform.ScaleY' To='1' Duration='0:0:0.24'>
+                      <DoubleAnimation.EasingFunction><BackEase EasingMode='EaseOut' Amplitude='.5'/></DoubleAnimation.EasingFunction>
+                    </DoubleAnimation>
+                  </Storyboard></BeginStoryboard></Trigger.ExitActions>
+                </Trigger>
+                <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='Focus' Property='Visibility' Value='Visible'/></Trigger>
+                <Trigger Property='IsEnabled' Value='False'><Setter Property='Opacity' Value='.4'/></Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>"));
+
+        static readonly Brush ToastRailWash=Tone("#2E2E9BE0",SystemColors.HighlightBrush);
+        static readonly Brush ToastRailInk=Tone("#1B4F72",SystemColors.WindowTextBrush);
+
         Button ToastRailButton(string label,string glyph,string id,Action action) {
             var button=JournalId(ActionButton(label,action),id);
             JournalActionFace(button);
-            button.Width=button.Height=button.MinHeight=26;
-            button.Padding=new Thickness(4);
+            button.Width=button.Height=button.MinHeight=32;
+            button.Margin=new Thickness(0,1,0,1);
+            button.Padding=new Thickness(0);
             button.ToolTip=label;
-            button.Content=JournalGlyph(button,glyph);
+            if(!SystemParameters.HighContrast) {
+                button.Template=ToastRailTemplate.Value;
+                button.Background=ToastRailWash;
+                button.Foreground=ToastRailInk;
+            }
+            var glyphPath=JournalGlyph(button,glyph);
+            // The cross is drawn edge to edge, so it gets a smaller box to match the weight of the other glyphs.
+            glyphPath.Width=glyphPath.Height=glyph==MaterialIcons.Close ? 13 : 17;
+            button.Content=glyphPath;
             return button;
+        }
+
+        // The hover rail floats over the card's right edge instead of taking a column of its own,
+        // so the picture keeps the full card width.
+        FrameworkElement ToastRailShell(StackPanel rail) {
+            if(SystemParameters.HighContrast) {
+                return new Border {Child=rail,Background=SystemColors.WindowBrush,BorderBrush=SystemColors.WindowTextBrush,
+                    BorderThickness=new Thickness(1),Padding=new Thickness(2)};
+            }
+            return new Border {Child=rail,CornerRadius=new CornerRadius(19),Padding=new Thickness(3),
+                Background=new SolidColorBrush(Color.FromArgb(240,0xFB,0xFE,0xFF)),
+                BorderBrush=new SolidColorBrush(Color.FromArgb(200,0x9C,0xD6,0xF6)),BorderThickness=new Thickness(1),
+                Effect=new System.Windows.Media.Effects.DropShadowEffect {BlurRadius=12,ShadowDepth=2,Opacity=0.22,Color=Color.FromRgb(0x0B,0x3F,0x6E)}};
+        }
+
+        // Fade and slide the rail in from the edge. Keyboard focus and disabled animations switch it at once,
+        // so a focused action is never invisible.
+        static void FadeToastRail(FrameworkElement rail,TranslateTransform slide,bool visible,bool instant) {
+            if(instant || !Motion.Enabled) {
+                rail.BeginAnimation(UIElement.OpacityProperty,null);
+                slide.BeginAnimation(TranslateTransform.XProperty,null);
+                rail.Opacity=visible ? 1 : 0;
+                slide.X=visible ? 0 : 10;
+                return;
+            }
+            var span=TimeSpan.FromMilliseconds(visible ? 160 : 200);
+            var ease=new CubicEase {EasingMode=EasingMode.EaseOut};
+            rail.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(visible ? 1 : 0,span) {EasingFunction=ease});
+            slide.BeginAnimation(TranslateTransform.XProperty,new DoubleAnimation(visible ? 0 : 10,span) {EasingFunction=ease});
         }
 
         Button ToastAttachmentAction(Window window,JournalEntry msg,JournalItem[] items,string label,string glyph,string id,
@@ -703,20 +811,30 @@ namespace OfficeChat {
             window.WindowStartupLocation=WindowStartupLocation.Manual;
             JournalId(window,"IncomingToast");
             var content=new StackPanel();
-            var layout=new Grid {Margin=new Thickness(14,10,8,12)};
-            layout.ColumnDefinitions.Add(new ColumnDefinition());
-            layout.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
+            var layout=new Grid {Margin=new Thickness(12,10,12,12)};
             layout.Children.Add(new ScrollViewer {Content=content,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Focusable=false});
-            var rail=JournalId(new StackPanel {VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(4,0,0,0),
-                Opacity=0,IsHitTestVisible=false},"ToastActions");
-            Grid.SetColumn(rail,1);
-            layout.Children.Add(rail);
+            var rail=new StackPanel();
+            var slide=new TranslateTransform(10,0);
+            var railShell=JournalId(ToastRailShell(rail),"ToastActions");
+            railShell.HorizontalAlignment=HorizontalAlignment.Right;
+            railShell.VerticalAlignment=VerticalAlignment.Top;
+            railShell.Margin=new Thickness(0,-3,-5,0);
+            railShell.RenderTransform=slide;
+            railShell.Opacity=0;
+            railShell.IsHitTestVisible=false;
+            layout.Children.Add(railShell);
+            // A picture runs under the floating rail. Text and file rows keep a gutter for it,
+            // so the actions never cover words when they appear.
+            if(!msg.Items.Any(HistoryRaster)) content.Margin=new Thickness(0,0,38,0);
             window.Content=ToastFrame(layout);
+            bool railShown=false;
             Action showActions=delegate {
                 bool visible=window.IsMouseOver || window.IsKeyboardFocusWithin;
-                rail.Opacity=visible ? 1 : 0;
-                rail.IsHitTestVisible=visible;
+                if(visible==railShown) return;
+                railShown=visible;
+                railShell.IsHitTestVisible=visible;
+                FadeToastRail(railShell,slide,visible,window.IsKeyboardFocusWithin && !window.IsMouseOver);
             };
             window.MouseEnter+=delegate {showActions();};
             window.MouseLeave+=delegate {showActions();};
@@ -733,8 +851,16 @@ namespace OfficeChat {
                 rail.Children.Add(ToastAttachmentAction(window,msg,targets,"Показати в папці",MaterialIcons.FolderOpen,"RevealAttachment",RevealAttachment));
                 rail.Children.Add(ToastAttachmentAction(window,msg,targets,"Копіювати вкладення",MaterialIcons.Copy,"CopyAttachment",CopyAttachment));
             } else if(msg.Text.Length>0) {
-                var copy=JournalId(JournalCopy(body,13),"ToastCopy");
-                copy.Width=copy.Height=copy.MinHeight=26;
+                // Reuse the shared copy button for its rich-text handling and its ✓ feedback, in rail form.
+                var copy=JournalId(JournalCopy(body,17),"ToastCopy");
+                copy.Width=copy.Height=copy.MinHeight=32;
+                copy.Margin=new Thickness(0,1,0,1);
+                copy.Padding=new Thickness(0);
+                if(!SystemParameters.HighContrast) {
+                    copy.Template=ToastRailTemplate.Value;
+                    copy.Background=ToastRailWash;
+                    copy.Foreground=ToastRailInk;
+                }
                 rail.Children.Add(copy);
             }
             Action openConversation=delegate {
@@ -748,6 +874,11 @@ namespace OfficeChat {
             sender.ToolTip="Відкрити розмову";
             sender.HorizontalContentAlignment=HorizontalAlignment.Left;
             sender.BorderThickness=new Thickness(0);sender.Padding=new Thickness(0);
+            if(msg.Time!=default(DateTimeOffset)) {
+                var stamp=JournalId(JournalLabel(msg.Time.LocalDateTime.ToString("HH:mm",CultureInfo.InvariantCulture),Muted),"ToastTime");
+                stamp.FontSize=12; stamp.VerticalAlignment=VerticalAlignment.Center; stamp.Margin=new Thickness(8,0,0,0);
+                DockPanel.SetDock(stamp,Dock.Right); header.Children.Add(stamp);
+            }
             header.Children.Add(sender); content.Children.Add(header);
             if(msg.Text.Length>0) {
                 content.Children.Add(body);

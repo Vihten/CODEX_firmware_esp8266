@@ -91,8 +91,8 @@ namespace OfficeChat {
         // acquire decoded pixels; retain the measured aspect ratio when evicting them.
         FrameworkElement HistoryImageCaption(string id,JournalItem item,FrameworkElement caption,
             ScrollViewer scroll,bool toast,Action<JournalItem> previewReady) {
-            double maxWidth=toast ? 220 : 440;
-            double maxHeight=toast ? Math.Min(140,SystemParameters.WorkArea.Height/4) : 300;
+            double maxWidth=toast ? 640 : 440;
+            double maxHeight=toast ? Math.Min(360,SystemParameters.WorkArea.Height/2.4) : 300;
             bool clipboardImage=Regex.IsMatch(item.Name,@"\AЗображення-[0-9a-fA-F]{64}\.png\z",RegexOptions.CultureInvariant);
             var panel=new StackPanel {ToolTip=item.Name};
             var image=JournalId(new Image {Stretch=Stretch.Uniform},"InlineImagePreview");
@@ -100,6 +100,13 @@ namespace OfficeChat {
             RenderOptions.SetBitmapScalingMode(image,BitmapScalingMode.HighQuality);
             var fit=new Viewbox {Child=image,MaxWidth=maxWidth,MaxHeight=maxHeight,Stretch=Stretch.Uniform,
                 HorizontalAlignment=HorizontalAlignment.Left,Visibility=Visibility.Collapsed};
+            if (toast) {
+                // A notification shows the whole picture across the card, with the card's rounded corners.
+                fit.HorizontalAlignment=HorizontalAlignment.Center;
+                fit.SizeChanged+=delegate {
+                    fit.Clip=new RectangleGeometry(new Rect(fit.RenderSize),12,12);
+                };
+            }
             panel.Children.Add(fit);
             panel.Children.Add(caption);
             CancellationTokenSource pending=null;
@@ -127,6 +134,8 @@ namespace OfficeChat {
                     double scale=Math.Min(maxWidth/pixels.PixelWidth,maxHeight/pixels.PixelHeight);
                     image.Width=pixels.PixelWidth*scale;
                     image.Height=pixels.PixelHeight*scale;
+                    // Small pictures grow at most to twice their size so they stay sharp.
+                    if (toast) fit.MaxWidth=Math.Min(maxWidth,pixels.PixelWidth*2);
                     image.Source=pixels;
                     fit.Visibility=Visibility.Visible;
                     if (toast || clipboardImage) caption.Visibility=Visibility.Collapsed;

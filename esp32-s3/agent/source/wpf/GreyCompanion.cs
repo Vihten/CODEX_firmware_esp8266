@@ -28,8 +28,9 @@ namespace OfficeChat {
             public string Kind;
             public Point From, To;
             public double Length, Time;
+            public int Face; // on a wall (the climb and the leap that grabs it): +1 faces right, -1 faces left
             public GreyLedge Onto;
-            public int Face; // climbing: +1 faces right, -1 faces left
+
         }
 
         readonly List<GreySurface> greySurfaces=new List<GreySurface>();
@@ -75,6 +76,7 @@ namespace OfficeChat {
         GreySnack greyHandSnack, greyGoal;
         Rect greyPouch=Rect.Empty;
         bool greyHeld, greyPressed, greyFloorOpen=true;
+        double greyClimbBias=.5; // how often a bubble within a leap is scaled by its side instead
         Point greyPress, greyCarry, greyCarryLast;
         double greySwing, greySwingSpeed, greyFull, greyFollowReady, greyPouchLift;
 
@@ -629,7 +631,7 @@ namespace OfficeChat {
             if ((greyAct=="sleep" || greyAct=="loaf") && greyRandom.NextDouble()<.7) { StartGreyAct("stretch",1.6); return; }
             if (next=="swat") { greySwatReady=greyClock+.8; StartGreyAct("swat",.5); greyNext="sit"; return; }
             if (next=="desk") { greyAtDesk=true; StartGreyAct("desk",GreyRandom(10,24)); return; }
-            if (next=="climb") { if (!ClimbGrey()) StartGreyAct("sit",GreyRandom(2,4)); return; }
+            if (next=="ascend") { if (!AscendGrey()) StartGreyAct("sit",GreyRandom(2,4)); return; }
             if (next!=null) { StartGreyAct(next,next=="perk" ? GreyRandom(1.6,2.8) : GreyRandom(2.5,6)); return; }
             ChooseGreyAct();
         }
@@ -643,7 +645,7 @@ namespace OfficeChat {
             options.Add(new KeyValuePair<string,double>("wander",5+16*greyEnergy));
             if (greyLedges.Count>1) {
                 options.Add(new KeyValuePair<string,double>("explore",4+22*greyEnergy));
-                options.Add(new KeyValuePair<string,double>("climb",9+18*greyEnergy));
+                options.Add(new KeyValuePair<string,double>("ascend",9+18*greyEnergy));
             }
             // Mischief: a pounce at nothing, a roll on his back, hide-and-peek behind his own ledge.
             options.Add(new KeyValuePair<string,double>("wiggle",4+8*greyEnergy));
@@ -676,10 +678,10 @@ namespace OfficeChat {
                     }
                     case "wander": if (WanderGrey(false)) return; break;
                     case "explore": if (ExploreGrey()) return; break;
-                    case "climb":
-                        if (ClimbGrey()) return;
+                    case "ascend":
+                        if (AscendGrey()) return;
                         // Nothing higher within reach from up here: back down to the rim for a fresh ascent.
-                        if (greyOn!=null && greyOn!=greyFloor && GoGrey(greyFloor,GreyRandom(greyFloor.Left,Math.Max(greyFloor.Left,greyFloor.Right-GreyWidth())),"walk")) { greyNext="climb"; return; }
+                        if (greyOn!=null && greyOn!=greyFloor && GoGrey(greyFloor,GreyRandom(greyFloor.Left,Math.Max(greyFloor.Left,greyFloor.Right-GreyWidth())),"walk")) { greyNext="ascend"; return; }
                         break;
                     case "home": if (HomeGrey()) return; break;
                 }
@@ -702,7 +704,7 @@ namespace OfficeChat {
         bool ExploreGrey() {
             var options=new List<GreyLedge>();
             foreach (var ledge in greyLedges) if (ledge!=greyOn && Math.Abs(ledge.Y-greyFeet)<=135) options.Add(ledge);
-            // Rarely, a long climb up the wall from the floor or a drop down from a bubble.
+            // Rarely, a long way up by several leaps or a drop down from a bubble.
             if (options.Count==0 || greyRandom.NextDouble()<.18) {
                 foreach (var ledge in greyLedges) if (ledge!=greyOn && !options.Contains(ledge)) options.Add(ledge);
             }
@@ -731,9 +733,9 @@ namespace OfficeChat {
             double distance=(to-from).Length, length;
             switch (kind) {
                 case "run": length=distance/120; break;
+                case "climb": length=distance/38; break;
                 case "jump": length=.5+distance/520; break;
                 case "fall": length=.2+Math.Sqrt(2*Math.Max(1,to.Y-from.Y)/1500); break;
-                case "climb": length=distance/38; break;
                 default: length=distance/44; break;
             }
             return Math.Max(.15,length);
@@ -756,17 +758,7 @@ namespace OfficeChat {
                 QueueGrey(gait,here,new Point(x,target.Y),target);
             } else {
                 double rise=greyFeet-target.Y;
-                // A tall bubble right beside him is often climbed up its side instead of leapt onto.
-                if (rise>70 && rise<=135 && greyRandom.NextDouble()<.45 && PlanGreyClimb(current,target,x,gait)) {
-                } else if (Math.Abs(rise)<=135) {
-                    double take=GreyClamp(x,current.Left,current.Right-width);
-                    double land=GreyClamp(take,target.Left,target.Right-width);
-                    if (Math.Abs(land-take)>150) take=GreyClamp(land,current.Left,current.Right-width);
-                    if (Math.Abs(land-take)>150) return false;
-                    QueueGrey(gait,here,new Point(take,current.Y),current);
-                    QueueGrey("jump",new Point(take,current.Y),new Point(land,target.Y),target);
-                    QueueGrey(gait,new Point(land,target.Y),new Point(x,target.Y),target);
-                } else if (rise<0) {
+                if (rise<-135) {
                     // Far below: walk to the nearer end and drop down.
                     double middle=greyX+width/2;
                     bool leftEnd=x+width/2<middle ? true : x+width/2>middle ? false : greyRandom.NextDouble()<.5;
@@ -776,7 +768,40 @@ namespace OfficeChat {
                     QueueGrey(gait,here,new Point(edge,current.Y),current);
                     QueueGrey("fall",new Point(edge,current.Y),new Point(land,target.Y),target);
                     QueueGrey(gait,new Point(land,target.Y),new Point(x,target.Y),target);
-                } else if (!PlanGreyClimb(current,target,x,gait)) return false;
+                } else {
+                    // Up and across he goes ledge by ledge: a leap, or a scramble up the side of
+                    // the bubble he is heading onto. Never up thin air: a place no such chain
+                    // reaches stays out of reach.
+                    var route=GreyRoute(current,target,x);
+                    if (route==null) return false;
+                    var at=here;
+                    for (int i=1;i<route.Count;i++) {
+                        GreyLedge from=route[i-1], onto=route[i];
+                        double take, land, foot, cling, top, over;
+                        int face;
+                        bool hop=GreyHop(from,onto,x,out take,out land);
+                        bool wall=GreyWall(from,onto,at.X,out foot,out cling,out top,out over,out face);
+                        if (wall && (!hop || from.Y-onto.Y>60 && greyRandom.NextDouble()<greyClimbBias)) {
+                            QueueGrey(gait,at,new Point(foot,from.Y),from);
+                            // Where the bubble hangs too high to reach, he first leaps up to grab its side.
+                            if (from.Y-cling>1) {
+                                var grab=new GreyMove {Kind="jump",From=new Point(foot,from.Y),To=new Point(foot,cling),Face=face};
+                                grab.Length=GreyMoveLength("jump",grab.From,grab.To);
+                                greyPath.Enqueue(grab);
+                            }
+                            var climb=new GreyMove {Kind="climb",From=new Point(foot,cling),To=new Point(foot,top),Face=face};
+                            climb.Length=GreyMoveLength("climb",climb.From,climb.To);
+                            greyPath.Enqueue(climb);
+                            QueueGrey("jump",new Point(foot,top),new Point(over,onto.Y),onto);
+                            at=new Point(over,onto.Y);
+                        } else if (hop) {
+                            QueueGrey(gait,at,new Point(take,from.Y),from);
+                            QueueGrey("jump",new Point(take,from.Y),new Point(land,onto.Y),onto);
+                            at=new Point(land,onto.Y);
+                        } else { greyPath.Clear(); return false; }
+                    }
+                    QueueGrey(gait,at,new Point(x,target.Y),target);
+                }
             }
             if (greyPath.Count==0) return false;
             greyMove=null;
@@ -791,36 +816,68 @@ namespace OfficeChat {
             greyOn=new GreyLedge {Left=greyHome.X,Right=greyHome.X+GreyWidth(),Y=greyHome.Y};
         }
 
-        // Up the side of the target bubble itself, from a spot on Grey's ledge right beside it,
-        // then over the rim onto its top. There is no climbing on thin air or the window frame.
-        bool PlanGreyClimb(GreyLedge current,GreyLedge target,double x,string gait) {
-            double width=GreyWidth(), rise=current.Y-target.Y;
-            if (rise<40 || target.Source==null) return false;
-            var box=GreyBounds(target.Source);
-            if (box.IsEmpty) return false;
-            // Upright, Grey's body is a column (art x 22..46) that should hug the bubble's side;
-            // his middle must still stand on the current ledge, which stops short of the bubble above.
-            double scale=greyScale.ScaleX;
-            double low=Math.Max(current.Left-width/2,greyStage.Left), high=Math.Min(current.Right-width/2,greyStage.Right-width);
+        // One ordinary leap between two ledges, heading for x: where he takes off and where he
+        // lands. False when the gap is too tall or too wide for a cat.
+        bool GreyHop(GreyLedge from,GreyLedge onto,double x,out double take,out double land) {
+            double width=GreyWidth();
+            take=land=0;
+            if (from==onto || Math.Abs(from.Y-onto.Y)>135) return false;
+            double fromEnd=Math.Max(from.Left,from.Right-width), ontoEnd=Math.Max(onto.Left,onto.Right-width);
+            take=GreyClamp(x,from.Left,fromEnd);
+            land=GreyClamp(take,onto.Left,ontoEnd);
+            if (Math.Abs(land-take)>150) take=GreyClamp(land,from.Left,fromEnd);
+            return Math.Abs(land-take)<=150;
+        }
+
+        // A scramble up the side of the bubble itself. The wall has to be there for the whole way:
+        // Grey stands right beside the bubble, leaps to its side when its bottom edge is out of
+        // reach (cling), goes up paw over paw to just above the rim (top) and steps over (over).
+        bool GreyWall(GreyLedge from,GreyLedge onto,double near,out double foot,out double cling,out double top,out double over,out int face) {
+            foot=cling=top=over=0;
+            face=0;
+            double width=GreyWidth(), scale=greyScale.ScaleX, rise=from.Y-onto.Y;
+            if (from==onto || rise<40 || onto.Source==null) return false;
+            var box=GreyBounds(onto.Source);
+            if (box.IsEmpty || box.Height<24) return false;
+            // Upright, his body is a column (art x 22..46) that hugs the bubble's side; his
+            // middle must still stand on his own ledge, which stops short of the bubble above.
+            double low=Math.Max(from.Left-width/2,greyStage.Left), high=Math.Min(from.Right-width/2,greyStage.Right-width);
             double fromLeft=box.Left-46*scale, fromRight=box.Right-22*scale;
             bool leftOk=fromLeft>=low-2 && fromLeft<=high+2, rightOk=fromRight>=low-2 && fromRight<=high+2;
             if (!leftOk && !rightOk) return false;
-            bool useLeft=leftOk && (!rightOk || Math.Abs(fromLeft-greyX)<=Math.Abs(fromRight-greyX));
-            double foot=GreyClamp(useLeft ? fromLeft : fromRight,low,high);
-            double land=GreyClamp(useLeft ? box.Left+4 : box.Right-width-4,target.Left,target.Right-width);
-            double top=target.Y-Math.Min(14,rise*.2);
-            greyPath.Clear();
-            QueueGrey(gait,new Point(greyX,greyFeet),new Point(foot,current.Y),current);
-            QueueGrey("climb",new Point(foot,current.Y),new Point(foot,top),null);
-            if (greyPath.Count>0) {
-                foreach (var leg in greyPath) if (leg.Kind=="climb") leg.Face=useLeft ? 1 : -1;
-            }
-            QueueGrey("jump",new Point(foot,top),new Point(land,target.Y),target);
-            QueueGrey(gait,new Point(land,target.Y),new Point(x,target.Y),target);
-            return greyPath.Count>0;
+            bool useLeft=leftOk && (!rightOk || Math.Abs(fromLeft-near)<=Math.Abs(fromRight-near));
+            foot=GreyClamp(useLeft ? fromLeft : fromRight,low,high);
+            // No more than his hind paws hang below the bubble's bottom edge.
+            cling=Math.Min(from.Y,box.Bottom+14*scale);
+            top=onto.Y-Math.Min(14,rise*.2);
+            if (from.Y-cling>135 || cling-top<16) return false;
+            over=GreyClamp(useLeft ? box.Left+4 : box.Right-width-4,onto.Left,Math.Max(onto.Left,onto.Right-width));
+            face=useLeft ? 1 : -1;
+            return true;
         }
 
-        bool ClimbGrey() {
+        // The fewest leaps and scrambles that lead from one ledge to another over the ledges on screen.
+        List<GreyLedge> GreyRoute(GreyLedge current,GreyLedge target,double x) {
+            var came=new Dictionary<GreyLedge,GreyLedge>();
+            var open=new Queue<GreyLedge>();
+            came[current]=null;
+            open.Enqueue(current);
+            double take, land, cling, top;
+            int face;
+            while (open.Count>0 && !came.ContainsKey(target)) {
+                var at=open.Dequeue();
+                if (GreyHop(at,target,x,out take,out land) || GreyWall(at,target,x,out take,out cling,out top,out land,out face)) { came[target]=at; break; }
+                foreach (var ledge in greyLedges)
+                    if (!came.ContainsKey(ledge) && (GreyHop(at,ledge,x,out take,out land) || GreyWall(at,ledge,x,out take,out cling,out top,out land,out face))) { came[ledge]=at; open.Enqueue(ledge); }
+            }
+            if (!came.ContainsKey(target)) return null;
+            var route=new List<GreyLedge>();
+            for (var step=target; step!=null; step=came[step]) route.Insert(0,step);
+            return route;
+        }
+
+        // Heads for a ledge well above him, leaping and scrambling from element to element on the way.
+        bool AscendGrey() {
             var current=greyOn ?? greyFloor;
             var options=new List<GreyLedge>();
             foreach (var ledge in greyLedges) if (ledge!=current && current.Y-ledge.Y>60) options.Add(ledge);
@@ -828,8 +885,7 @@ namespace OfficeChat {
             while (options.Count>0) {
                 var target=options[greyRandom.Next(options.Count)];
                 options.Remove(target);
-                if (PlanGreyClimb(current,target,GreyRandom(target.Left,Math.Max(target.Left,target.Right-width)),"walk")) {
-                    greyMove=null;
+                if (GoGrey(target,GreyRandom(target.Left,Math.Max(target.Left,target.Right-width)),"walk")) {
                     double roll=greyRandom.NextDouble();
                     greyNext=roll<.4 ? "sit" : roll<.6 ? "groom" : roll<.8 ? "loaf" : null;
                     return true;
@@ -837,7 +893,6 @@ namespace OfficeChat {
             }
             return false;
         }
-
         void FallGrey() {
             double width=GreyWidth(), middle=greyX+width/2;
             GreyLedge below=greyFloor;
@@ -891,7 +946,7 @@ namespace OfficeChat {
                 }
             }
             if (Math.Abs(move.To.X-move.From.X)>2) greyRight=move.To.X>move.From.X;
-            if (move.Kind=="climb") greyRight=move.Face!=0 ? move.Face>0 : greyX+GreyWidth()/2>(greyStage.Left+greyStage.Right)/2;
+            if (move.Face!=0) greyRight=move.Face>0;
             if (a<1) return;
             greyX=move.To.X;
             greyFeet=move.To.Y;
@@ -910,7 +965,7 @@ namespace OfficeChat {
             if (next=="desk") { greyAtDesk=true; StartGreyAct("desk",GreyRandom(10,24)); return; }
             if (next=="swat") { greySwatReady=greyClock+.8; StartGreyAct("swat",.5); greyNext="sit"; return; }
             if (next=="eat") { if (greyGoal!=null && greySnacks.Contains(greyGoal)) GreyStartEating(greyGoal); else StartGreyAct("perk",1.4); return; }
-            if (next=="climb") { if (!ClimbGrey()) StartGreyAct("sit",GreyRandom(2,4)); return; }
+            if (next=="ascend") { if (!AscendGrey()) StartGreyAct("sit",GreyRandom(2,4)); return; }
             if (next!=null && next!="land") { StartGreyAct(next,next=="perk" ? GreyRandom(1.6,2.8) : next=="loaf" ? GreyRandom(6,14) : GreyRandom(2.5,6)); return; }
             ChooseGreyAct();
         }
@@ -1257,7 +1312,10 @@ namespace OfficeChat {
                 double a=Math.Min(1,move.Time/move.Length);
                 double distance=Math.Abs(move.To.X-move.From.X)+Math.Abs(move.To.Y-move.From.Y);
                 switch (move.Kind) {
-                    case "jump": pose="jump"; phase=a; return;
+                    case "jump":
+                        // The leap that grabs a bubble's side goes up paws first, already upright.
+                        if (move.Face!=0) { pose="climb"; phase=.5; return; }
+                        pose="jump"; phase=a; return;
                     case "fall": pose="fall"; phase=(move.Time*2.2)%1; return;
                     case "climb": pose="climb"; phase=(GreyTravel(a)*distance/(18*greyScale.ScaleX))%1; return;
                     default:

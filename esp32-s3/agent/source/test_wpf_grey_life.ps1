@@ -44,6 +44,19 @@ function Pointer($point) {
 function Act {Field greyAct}
 function Path {,$type.GetField('greyPath',$flags).GetValue($app)}
 function Snacks {,$type.GetField('greySnacks',$flags).GetValue($app)}
+# A climb is only real along a bubble's own side: the upright body touches it and at most
+# the hind paws hang below its bottom edge. Anything else would be climbing thin air.
+function On-Wall($leg) {
+    $scale=(Field greyScale).ScaleX
+    foreach ($ledge in @(Field greyLedges)) {
+        if (!$ledge.Source) {continue}
+        $box=Invoke-Chat GreyBounds @($ledge.Source)
+        if ($box.IsEmpty) {continue}
+        $beside=[Math]::Abs($leg.From.X+46*$scale-$box.Left) -lt 3 -or [Math]::Abs($leg.From.X+22*$scale-$box.Right) -lt 3
+        if ($beside -and $leg.From.Y -le $box.Bottom+14*$scale+1.5 -and $leg.To.Y -ge $box.Top-15 -and $leg.To.Y -lt $leg.From.Y) {return $true}
+    }
+    return $false
+}
 function Moving {$null -ne (Field greyMove) -or (Path).Count -gt 0}
 function Simulate([double]$seconds,[string]$label) {
     $seen=@{}
@@ -65,7 +78,18 @@ function Simulate([double]$seconds,[string]$label) {
         $move=Field greyMove
         if ($move) {
             $seen[$move.Kind]=1
-            if ($move.Kind -ceq 'climb' -and ![object]::ReferenceEquals($move,$script:lastClimb)) {$script:climbs++; $script:lastClimb=$move}
+            if (![object]::ReferenceEquals($move,$script:lastLeg)) {
+                $script:lastLeg=$move
+                if ($move.Kind -ceq 'climb') {
+                    $script:climbs++
+                    Check (On-Wall $move) "$label climbed thin air at x=$($move.From.X) from $($move.From.Y) to $($move.To.Y)"
+                } elseif ($move.Kind -ceq 'jump') {
+                    if ($move.From.Y-$move.To.Y -gt 40) {$script:leaps++}
+                    Check ($move.From.Y-$move.To.Y -le 137) "$label leapt $($move.From.Y-$move.To.Y) px up in one bound"
+                } elseif ($move.Kind -cne 'fall') {
+                    Check ([Math]::Abs($move.From.Y-$move.To.Y) -lt 5) "$label walked through the air from $($move.From) to $($move.To)"
+                }
+            }
         }
     }
     return $seen
@@ -133,7 +157,7 @@ try {
     }
 
     $all=@{}
-    $script:climbs=0; $script:lastClimb=$null
+    $script:climbs=0; $script:leaps=0; $script:lastLeg=$null
     foreach ($size in @(@(960,720),@(620,520),@(1280,900))) {
         $window.Width=$size[0]; $window.Height=$size[1]
         Pump
@@ -144,27 +168,43 @@ try {
     foreach ($needed in 'sit','groom','loaf','sleep','stretch','catch','emerge','walk','jump') {
         Check ($all.ContainsKey($needed)) "Grey never did '$needed' in $Minutes simulated minutes (saw $($all.Keys -join ','))"
     }
-    Check ($script:climbs -ge [Math]::Max(2,[int]($Minutes/4))) "Grey climbed only $($script:climbs) times in $Minutes simulated minutes"
-    # Distant ledges: up the side wall from the floor, and a drop back down.
+    Check ($script:climbs+$script:leaps -ge [Math]::Max(4,[int]($Minutes/2)) -and $script:climbs -ge 1) "Grey went up only by $($script:climbs) climbs and $($script:leaps) leaps in $Minutes simulated minutes"
+    # Distant ledges: a chain of leaps and wall scrambles up from the floor, and a drop back down.
     $window.Width=960; $window.Height=720; Pump
     for ($i=0;$i -lt 20;$i++) {Tick}
     $floor=Field greyFloor
-    (Path).Clear(); Set-Field greyMove $null
-    Set-Field greyOn $floor; Set-Field greyFeet ([double]$floor.Y)
+    function Ground {
+        (Path).Clear(); Set-Field greyMove $null
+        Set-Field greyOn $floor; Set-Field greyFeet ([double]$floor.Y); Set-Field greyX ([double]$floor.Left+10)
+    }
+    function Check-Route($what) {
+        foreach ($leg in @((Path).ToArray())) {
+            if ($leg.Kind -ceq 'climb') {Check (On-Wall $leg) "$what climbs thin air at x=$($leg.From.X) from $($leg.From.Y) to $($leg.To.Y)"}
+            elseif ($leg.Kind -ceq 'jump') {Check ($leg.From.Y-$leg.To.Y -le 137) "$what leaps $($leg.From.Y-$leg.To.Y) px up in one bound"}
+            elseif ($leg.Kind -cne 'fall') {Check ([Math]::Abs($leg.From.Y-$leg.To.Y) -lt 5) "$what walks through the air from $($leg.From) to $($leg.To)"}
+        }
+    }
+    Ground
     $far=@(Field greyLedges) | Where-Object {$_ -ne $floor -and $floor.Y-$_.Y -gt 140} | Sort-Object Y
     Check ($far) 'Fixture has no ledge far above the floor'
-    $high=$far | Where-Object {Invoke-Chat GoGrey @($_,[double]$_.Left,'walk')} | Select-Object -First 1
-    Check ($high) 'Grey could not plan a climb to any high bubble'
+    # With leaps preferred he gets there bound by bound.
+    Set-Field greyClimbBias ([double]0)
+    $high=$far | Where-Object {Ground; Invoke-Chat GoGrey @($_,[double]$_.Left,'walk')} | Select-Object -First 1
+    Check ($high) 'Grey could not plan a way up to any high bubble'
+    Ground
+    $null=Invoke-Chat GoGrey @($high,[double]$high.Left,'walk')
+    Check (@((Path).ToArray() | Where-Object {$_.Kind -ceq 'jump' -or $_.Kind -ceq 'climb'}).Count -ge 2) 'A far bubble was reached in a single bound'
+    Check-Route 'The way up'
+    # With scrambling preferred the same trip goes up the sides of the bubbles themselves.
+    Set-Field greyClimbBias ([double]1)
+    Ground
     $null=Invoke-Chat GoGrey @($high,[double]$high.Left,'walk')
     Set-Field greyNext 'sit'
     $climb=@((Path).ToArray() | Where-Object Kind -ceq 'climb')
-    Check ($climb.Count -eq 1) 'Route to a high bubble has no climb'
-    # The climb runs up the bubble's own side, never up empty air or the window frame.
-    $box=Invoke-Chat GreyBounds @($high.Source)
-    $width=68*(Field greyScale).ScaleX
-    Check ($climb[0].From.X+$width -ge $box.Left-.5 -and $climb[0].From.X -le $box.Right+.5 -and
-        ($climb[0].From.X -lt $box.Left -or $climb[0].From.X+$width -gt $box.Right)) "Climb at x=$($climb[0].From.X) is not beside the bubble $box"
-    for ($i=0;$i -lt 900 -and (Moving);$i++) {Tick}
+    Check ($climb.Count -ge 1) 'A route that prefers scrambling has no climb'
+    Check-Route 'The scramble up'
+    for ($i=0;$i -lt 1500 -and (Moving);$i++) {Tick}
+    Set-Field greyClimbBias ([double].5)
     Check ((Field greyOn) -and [object]::ReferenceEquals((Field greyOn).Source,$high.Source) -and [Math]::Abs((Field greyFeet)-$high.Y) -lt .5) 'Grey did not arrive on the high bubble'
     Check (Invoke-Chat GoGrey @($floor,[double]$floor.Left,'walk')) 'Grey could not plan the way down'
     Set-Field greyNext 'sit'

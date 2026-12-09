@@ -176,6 +176,9 @@ try {
         $checked=@($select.Keys | Where-Object { $select[$_].IsChecked })
         Check ($checked.Count -eq 1 -and $checked[0] -ceq $id -and (Snapshot).board_sound -ceq $id) "Wrong selection for $id"
         Check (!(Field boardPreview) -and !(Field boardPreviewStream)) "Selecting $id played a preview"
+        $current=Control $popup.Child 'BoardCurrentPreview'
+        Check ($current.IsEnabled -eq ($id -ne 'mute') -and
+            [Windows.Automation.AutomationProperties]::GetName($current) -ceq [Windows.Automation.AutomationProperties]::GetName($select[$id]).Replace('Обрати: ','Прослухати: ')) "Selected sound preview out of sync: $id"
     }
     $savedSound=Snapshot
     Close-SettingsPopup $popup

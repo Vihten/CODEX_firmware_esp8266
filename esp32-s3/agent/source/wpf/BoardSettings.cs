@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Globalization;
 using System.IO;
 using System.Media;
@@ -132,13 +132,15 @@ namespace OfficeChat {
             var volume=AddBoardSlider(levels,trigger,"BoardVolume","Гучність сигналу табло","Гучність",
                 "board-chime-volume.txt",0,400,200,"Без звуку");
             levels.Children.Add(new Border {Height=1,Background=ChromeEdge,Margin=new Thickness(0,16,0,16)});
-            AddBoardSlider(levels,trigger,"BoardTextSpeed","Швидкість тексту на табло","Швидкість тексту на табло",
+            AddBoardSlider(levels,trigger,"BoardTextSpeed","Швидкість тексту на табло","Швидкість тексту",
                 "board-text-speed.txt",50,400,100,"50%");
+            FrameworkElement selectedPreview;
             boardSoundPads=BuildBoardSoundPads(id=>PreviewBoardSound(id,(int)volume.Value),id=>{
                 if (!composerSelection.ContainsKey("board") || !CanEditConversation() || id==BoardSound) return;
                 SetBoardSound(id);
                 ComposerEdited();
-            },out refreshBoardSound);
+            },out refreshBoardSound,out selectedPreview);
+            content.Children.Insert(content.Children.IndexOf(columns),selectedPreview);
             ComposerId(boardSoundPads,"BoardSoundPads");
             Grid.SetColumn(boardSoundPads,2);
             columns.Children.Add(boardSoundPads);
@@ -173,7 +175,7 @@ namespace OfficeChat {
                     return;
                 }
                 double scale=Math.Max(1,AeroCaption.UiScale);
-                panel.Width=Math.Min(550,Math.Max(260,Math.Min(composerWindow.ActualWidth-28,SystemParameters.WorkArea.Width/scale-28)));
+                panel.Width=Math.Min(464,Math.Max(260,Math.Min(composerWindow.ActualWidth-28,SystemParameters.WorkArea.Width/scale-28)));
                 panel.MaxHeight=Math.Max(120,SystemParameters.WorkArea.Height/scale-36);
                 boardSettingsPopup.PlacementTarget=boardSettingsOpener;
                 boardSettingsPopup.IsOpen=true;
@@ -195,7 +197,10 @@ namespace OfficeChat {
             ComposerId(percent,id+"Percent");
             DockPanel.SetDock(percent,Dock.Right);
             header.Children.Add(percent);
-            header.Children.Add(ComposerLabel(title,Ink));
+            var caption=PickerCaption(title);
+            caption.Margin=new Thickness(0);
+            if (SystemParameters.HighContrast) caption.Foreground=Ink;
+            header.Children.Add(caption);
             body.Children.Add(header);
             var slider=new Slider {Minimum=minimum,Maximum=maximum,SmallChange=1,LargeChange=25,TickFrequency=1,
                 IsSnapToTickEnabled=true,IsMoveToPointEnabled=true,MinHeight=26,VerticalContentAlignment=VerticalAlignment.Center};

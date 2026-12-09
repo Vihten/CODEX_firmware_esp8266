@@ -483,6 +483,7 @@ namespace OfficeChat {
                 Margin=new Thickness(2,2,2,0),IsHitTestVisible=false});
             root.Margin=new Thickness(12);
             shell.Children.Add(root);
+            AddGreySurface(shell,composerWindow,1);
             AeroTheme.ApplyScrollbars(composerWindow);
             composerWindow.Content=new AeroCaption(composerWindow,shell);
             InitLiquid();

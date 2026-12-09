@@ -260,6 +260,7 @@ namespace OfficeChat {
             var close=GlassClose(root,window.Close,40);
             close.HorizontalAlignment=HorizontalAlignment.Right; close.VerticalAlignment=VerticalAlignment.Top; close.Margin=new Thickness(0,14,14,0);
             root.Children.Add(close);
+            AddGreySurface(root,window,2);
             window.Content=root;
             window.KeyDown+=delegate(object s,KeyEventArgs e) { if (e.Key==Key.Escape) window.Close(); };
             // Pulse the red glow so the eye is drawn to it.

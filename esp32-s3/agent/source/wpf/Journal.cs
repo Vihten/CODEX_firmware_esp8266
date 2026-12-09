@@ -218,7 +218,7 @@ namespace OfficeChat {
 
 
 
-        Border ToastFrame(FrameworkElement content) {
+        Border ToastFrame(FrameworkElement content,Window owner) {
             // Dense frosted glass: readable over any window behind it, still with the Aero sheen.
             Brush frost=JournalOpal;
             if (!SystemParameters.HighContrast) {
@@ -235,11 +235,12 @@ namespace OfficeChat {
                     VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(1),IsHitTestVisible=false});
                 var parent=content.Parent as Panel; if (parent!=null) parent.Children.Remove(content);
                 shell.Children.Add(content);
+                AddGreySurface(shell,owner,2);
                 return new Border {Child=shell,Background=frost,CornerRadius=new CornerRadius(18),
                     BorderBrush=new SolidColorBrush(Color.FromArgb(230,0x7C,0xC8,0xF2)),BorderThickness=new Thickness(1.2),Margin=new Thickness(10),
                     Effect=new System.Windows.Media.Effects.DropShadowEffect {BlurRadius=22,ShadowDepth=3,Opacity=0.3,Color=Color.FromRgb(0x0B,0x3F,0x6E)}};
             }
-            return new Border {Child=content,Background=frost,
+            return new Border {Child=WithGreySurface(content,owner,2),Background=frost,
                 CornerRadius=new CornerRadius(18),BorderBrush=JournalEdge,BorderThickness=new Thickness(1),Margin=new Thickness(10),
                 Effect=new System.Windows.Media.Effects.DropShadowEffect {BlurRadius=22,ShadowDepth=3,Opacity=0.28,Color=Color.FromRgb(0x0B,0x3F,0x6E)}};
         }
@@ -926,7 +927,7 @@ namespace OfficeChat {
             title.FontWeight=FontWeights.SemiBold;
             title.VerticalAlignment=VerticalAlignment.Center;
             layout.Children.Add(title);
-            window.Content=ToastFrame(layout);
+            window.Content=ToastFrame(layout,window);
             PresentToast(window);
         }
 
@@ -962,7 +963,7 @@ namespace OfficeChat {
             // so the actions never cover words when they appear.
             bool picture=msg.Items.Any(HistoryRaster);
             if(!picture) content.Margin=new Thickness(0,0,38,0);
-            window.Content=ToastFrame(layout);
+            window.Content=ToastFrame(layout,window);
             // The reply key floats at the bottom-right like the rail: over the picture's corner,
             // or in a strip below text and files. It appears only with the rest of the actions.
             Button reply=null;
@@ -1171,7 +1172,7 @@ namespace OfficeChat {
             progress.Children.Add(toastTransferBar);
             labels.Children.Add(progress);
             content.Children.Add(labels);
-            window.Content=ToastFrame(content);
+            window.Content=ToastFrame(content,window);
             JournalId(window,"IncomingTransferToast");
             progressToastId=transfer.Id;
             window.Closed+=delegate {

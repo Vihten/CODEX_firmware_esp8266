@@ -127,23 +127,23 @@ namespace OfficeChat {
             AutomationProperties.SetName(desk,"Грей");
 
             var picture=new DrawingGroup();
-            var outline=FrozenBrush(Color.FromRgb(47,63,78));
-            var coat=new LinearGradientBrush(Color.FromRgb(155,168,179),Color.FromRgb(84,100,116),78);
+            var outline=FrozenBrush(Color.FromRgb(54,54,54));
+            var coat=new LinearGradientBrush(Color.FromRgb(153,153,153),Color.FromRgb(82,82,82),78);
             var faceFill=new RadialGradientBrush {
                 Center=new Point(.48,.78),GradientOrigin=new Point(.46,.93),RadiusX=.77,RadiusY=.88
             };
-            faceFill.GradientStops.Add(new GradientStop(Color.FromRgb(182,213,218),0));
-            faceFill.GradientStops.Add(new GradientStop(Color.FromRgb(134,150,161),.48));
-            faceFill.GradientStops.Add(new GradientStop(Color.FromRgb(87,103,119),1));
+            faceFill.GradientStops.Add(new GradientStop(Color.FromRgb(179,179,179),0));
+            faceFill.GradientStops.Add(new GradientStop(Color.FromRgb(139,139,139),.48));
+            faceFill.GradientStops.Add(new GradientStop(Color.FromRgb(89,89,89),1));
             faceFill.Freeze();
-            var gloss=new LinearGradientBrush(Color.FromArgb(215,255,255,255),Color.FromArgb(12,255,255,255),90);
+            var gloss=new LinearGradientBrush(Color.FromArgb(175,228,228,228),Color.FromArgb(12,228,228,228),90);
             gloss.Freeze();
-            var cheeks=new LinearGradientBrush(Color.FromRgb(109,126,141),Color.FromRgb(159,183,192),80);
-            var ear=new LinearGradientBrush(Color.FromRgb(106,100,119),Color.FromRgb(157,146,157),75);
+            var cheeks=new LinearGradientBrush(Color.FromRgb(112,112,112),Color.FromRgb(157,157,157),80);
+            var ear=new LinearGradientBrush(Color.FromRgb(92,92,92),Color.FromRgb(139,139,139),75);
             var amber=new LinearGradientBrush(Color.FromRgb(255,223,140),Color.FromRgb(198,138,47),80);
             var glint=FrozenBrush(Colors.White);
             var line=new Pen(outline,1.15) {StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round,LineJoin=PenLineJoin.Round};
-            var whisker=new Pen(FrozenBrush(Color.FromArgb(212,222,238,240)),0.84);
+            var whisker=new Pen(FrozenBrush(Color.FromArgb(212,216,216,216)),0.84);
             var back=new ScaleTransform(1,1,40,65);
             var eyes=new ScaleTransform(1,1,35,41);
             var mouth=new ScaleTransform(1,0,34,54);
@@ -152,14 +152,14 @@ namespace OfficeChat {
             var rightWhiskers=new RotateTransform(0,43,51);
             using (var dc=picture.Open()) {
                 dc.DrawRectangle(Brushes.Transparent,null,new Rect(-7,-2,89,71));
-                dc.DrawEllipse(FrozenBrush(Color.FromArgb(54,59,67,72)),null,new Point(40,65),35,3);
+                dc.DrawEllipse(FrozenBrush(Color.FromArgb(54,62,62,62)),null,new Point(40,65),35,3);
                 dc.PushTransform(back);
                 // Broad back rising behind a low head, forepaws tucked under the chin.
                 dc.DrawGeometry(coat,line,Geometry.Parse("M5 49 C1 29 14 8 33 5 C54 0 74 11 78 33 C83 51 75 63 60 65 L23 65 Q9 65 5 55 Z"));
                 dc.DrawGeometry(gloss,null,Geometry.Parse("M15 19 C25 3 51 3 65 14 Q69 18 64 17 C48 11 33 11 19 20 Q13 24 15 19 Z"));
                 dc.Pop();
                 // Tail follows the left flank and curls inward beside the forepaw.
-                var tail=new LinearGradientBrush(Color.FromRgb(179,195,203),Color.FromRgb(81,98,113),74);
+                var tail=new LinearGradientBrush(Color.FromRgb(161,161,161),Color.FromRgb(80,80,80),74);
                 dc.DrawGeometry(tail,line,Geometry.Parse("M15 18 C6 19 -3 28 -5 40 C-7 49 -4 58 2 60 Q8 63 12 56 Q13 53 10 52 C5 53 4 49 5 43 C6 35 10 29 17 26 Z"));
                 dc.DrawGeometry(cheeks,line,Geometry.Parse("M9 50 C7 45 10 40 16 42 L41 52 Q57 52 60 58 Q63 65 53 66 L17 65 Q6 65 9 59 Z"));
                 dc.DrawGeometry(faceFill,line,Geometry.Parse("M11 36 L8 18 Q8 15 11 16 L25 22 Q37 18 47 23 L61 17 Q64 16 63 19 L60 34 C64 44 60 55 51 59 Q38 65 23 60 C11 56 7 49 11 36 Z"));
@@ -175,8 +175,8 @@ namespace OfficeChat {
                 dc.Pop();
                 dc.Pop();
                 dc.PushTransform(mouth);
-                dc.DrawGeometry(FrozenBrush(Color.FromRgb(68,42,47)),null,Geometry.Parse("M28 54 Q34 52 40 54 C40 60 38 64 34 64 C30 64 28 60 28 54 Z"));
-                dc.DrawGeometry(FrozenBrush(Color.FromRgb(182,118,120)),null,Geometry.Parse("M30 60 Q34 57 38 60 Q37 63 34 63 Q31 63 30 60 Z"));
+                dc.DrawGeometry(FrozenBrush(Color.FromRgb(55,51,52)),null,Geometry.Parse("M28 54 Q34 52 40 54 C40 60 38 64 34 64 C30 64 28 60 28 54 Z"));
+                dc.DrawGeometry(FrozenBrush(Color.FromRgb(158,117,120)),null,Geometry.Parse("M30 60 Q34 57 38 60 Q37 63 34 63 Q31 63 30 60 Z"));
                 dc.Pop();
                 dc.DrawGeometry(outline,null,Geometry.Parse("M30 48 Q34 46 38 48 L34 52 Z"));
                 dc.DrawGeometry(null,line,Geometry.Parse("M34 51 V54 Q31 56 28 54 M34 54 Q37 56 40 54 M21 64 Q21 60 24 60 M46 65 Q48 61 51 61"));
@@ -188,6 +188,7 @@ namespace OfficeChat {
                 dc.Pop();
             }
             var portrait=new Image {Source=new DrawingImage(picture),Width=77,Height=68,Stretch=Stretch.Uniform};
+            greyHomePortrait=portrait;
             var breath=GreyIdleMotion(0,1,1.4,1.035,3,1,4.9,1.07,7.2,1,8,1);
             var blink=GreyIdleMotion(0,1,2.1,1,2.27,.12,2.38,.12,2.65,1,6.5,1,6.65,.12,6.87,1,8,1);
             // A quick meow, a pause, then a longer yawn. The rest of the cycle is quiet.

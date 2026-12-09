@@ -21,7 +21,7 @@ try {
     $refs += @('WindowsBase','PresentationCore','PresentationFramework') | ForEach-Object { "/reference:$fx/WPF/$_" + '.dll' }
     $psDll = Join-Path $env:SystemRoot 'Microsoft.NET/assembly/GAC_MSIL/System.Management.Automation/v4.0_3.0.0.0__31bf3856ad364e35/System.Management.Automation.dll'
     $refs += "/reference:$psDll"
-    $files = @('Program.cs','MaterialIcons.cs','Motion.cs','AeroTheme.cs','AeroCaption.cs','Common.cs','Composer.cs','BoardSettings.cs','BoardSoundPads.cs','Typing.cs','EmojiPicker.cs','Journal.cs','InlineImages.cs','Conversation.cs','TransferIndicator.cs','OfficeMap.cs','Avatars.cs','Reactions.cs','Replies.cs','ColorEmojiInput.cs','ClipboardAttachments.cs','ClipboardPreview.cs','Urgent.cs','Effects.cs','UploadAnim.cs','LiquidDrop.cs') | ForEach-Object { (Get-Item -LiteralPath (Join-Path $PSScriptRoot $_)).FullName }
+    $files = @('Program.cs','MaterialIcons.cs','Motion.cs','AeroTheme.cs','AeroCaption.cs','Common.cs','Composer.cs','BoardSettings.cs','BoardSoundPads.cs','Typing.cs','EmojiPicker.cs','Journal.cs','InlineImages.cs','Conversation.cs','TransferIndicator.cs','OfficeMap.cs','GreyCompanionSprite.cs','GreyCompanion.cs','Avatars.cs','Reactions.cs','Replies.cs','ColorEmojiInput.cs','ClipboardAttachments.cs','ClipboardPreview.cs','Urgent.cs','Effects.cs','UploadAnim.cs','LiquidDrop.cs') | ForEach-Object { (Get-Item -LiteralPath (Join-Path $PSScriptRoot $_)).FullName }
     . (Join-Path $source 'agent_chat_audio.ps1')
     $soundSource = Join-Path $temp 'BoardSounds.cs'
     [IO.File]::WriteAllText($soundSource,(Get-AgentBoardSoundsSource))

@@ -181,7 +181,7 @@ namespace OfficeChat {
             if(diagnosticWindows.TryGetValue(id,out window)) { BringForward(window); return; }
             if(id.Length==0) { ShowNetwork(true); return; }
             window=MakeWindow("Стан зв’язку · "+id,590,430);
-            window.Content=DiagnosticPanel(window,id);
+            window.Content=WithGreySurface(DiagnosticPanel(window,id),window,2);
             window.Closed+=delegate{diagnosticWindows.Remove(id);};
             diagnosticWindows[id]=window;
             window.Show();
@@ -287,7 +287,7 @@ namespace OfficeChat {
             tabs.Items.Add(NetworkTab("Комп’ютери мережі",PeersPanel()));
             tabs.Items.Add(NetworkTab("Стан зв’язку",DiagnosticPanel(window,"")));
             tabs.SelectedIndex=report ? 1 : 0;
-            window.Content=tabs;
+            window.Content=WithGreySurface(tabs,window,2);
             networkWindow=window;
             networkTabs=tabs;
             window.Closed+=delegate{networkWindow=null;networkTabs=null;};

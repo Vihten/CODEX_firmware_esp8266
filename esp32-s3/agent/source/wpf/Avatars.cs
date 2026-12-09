@@ -717,7 +717,7 @@ namespace OfficeChat {
         Popup CreatePickerPopup(FrameworkElement content,FrameworkElement anchor,out Border frame) {
             var frosted=new LinearGradientBrush(Color.FromArgb(250,0xF7,0xFC,0xFF),Color.FromArgb(246,0xD6,0xEE,0xFB),90);
             frosted.Freeze();
-            frame=new Border {Child=content,CornerRadius=new CornerRadius(20),Background=frosted,BorderBrush=opticalEdge,
+            frame=new Border {Child=WithGreySurface(content,composerWindow,3),CornerRadius=new CornerRadius(20),Background=frosted,BorderBrush=opticalEdge,
                 BorderThickness=new Thickness(1),Effect=new System.Windows.Media.Effects.DropShadowEffect {BlurRadius=24,ShadowDepth=4,Opacity=0.25,Color=Color.FromRgb(0x0B,0x4F,0x8A)}};
             var shell=new Border {Child=frame,Padding=new Thickness(14),Background=Brushes.Transparent};
             if (AeroCaption.UiScale>1) shell.LayoutTransform=new ScaleTransform(AeroCaption.UiScale,AeroCaption.UiScale);

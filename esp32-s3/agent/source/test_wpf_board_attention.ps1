@@ -45,6 +45,101 @@ function Control($node,$id) {
 function Activate-Control($button) {
     $button.GetType().GetMethod('OnClick',$flags).Invoke($button,@())
 }
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class BoardPickerMouse {
+    [StructLayout(LayoutKind.Sequential)] struct Point { public int X,Y; }
+    [StructLayout(LayoutKind.Sequential)] struct MouseInput {
+        public int X,Y; public uint Data,Flags,Time; public UIntPtr Extra;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Input { public uint Type; public MouseInput Mouse; }
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd,System.Text.StringBuilder text,int size);
+    [DllImport("user32.dll")] static extern IntPtr GetThreadDpiAwarenessContext();
+    [DllImport("user32.dll")] static extern int GetAwarenessFromDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] static extern uint SendInput(uint count, Input[] inputs, int size);
+    public static void Click(IntPtr popup,int x,int y) {
+        Point p;
+        if (!GetCursorPos(out p) || p.X!=x || p.Y!=y)
+            throw new InvalidOperationException("Pointer moved before fixture click");
+        IntPtr hit=WindowFromPoint(p);
+        if (hit!=popup) {
+            uint pid; GetWindowThreadProcessId(hit,out pid);
+            var name=new System.Text.StringBuilder(256); GetClassName(hit,name,name.Capacity);
+            throw new InvalidOperationException(String.Format("Picker at {0},{1}: expected HWND {2:X}, hit {3:X} class {4} PID {5}, DPI awareness {6}",
+                x,y,popup.ToInt64(),hit.ToInt64(),name,pid,GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext())));
+        }
+        if (GetAsyncKeyState(1)<0)
+            throw new InvalidOperationException("Mouse button is already pressed");
+        var inputs=new Input[2];
+        inputs[0].Mouse.Flags=2; inputs[1].Mouse.Flags=4;
+        if (SendInput(2,inputs,Marshal.SizeOf(typeof(Input)))!=2)
+            throw new InvalidOperationException("Native mouse input was not delivered");
+    }
+}
+"@
+function Pump-PickerInput {
+    $frame=[Windows.Threading.DispatcherFrame]::new()
+    $null=$window.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::ApplicationIdle,[Action]{$frame.Continue=$false})
+    [Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+function Click-PickerControl($id) {
+    Check ($id -cin 'BoardSelect_pulse','BoardCurrentPreview','BoardPreview_rise') "Unexpected native input target $id"
+    $popup=Field boardSettingsPopup
+    $button=Control $popup.Child $id
+    Check ($popup.IsOpen -and $button.IsVisible -and $button.IsEnabled) "Cannot click $id"
+    $center=[Windows.Point]::new($button.ActualWidth/2,$button.ActualHeight/2)
+    $screen=$button.PointToScreen($center)
+    $position=[Drawing.Point]::new([int]$screen.X,[int]$screen.Y)
+    [Windows.Forms.Cursor]::Position=$position
+    [Windows.Input.Mouse]::Synchronize()
+    $hover=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        Pump-PickerInput
+        if ($button.IsMouseOver) {break}
+        Start-Sleep -Milliseconds 10
+    } while ($hover.ElapsedMilliseconds -lt 1200)
+    $hit=$popup.Child.InputHitTest($popup.Child.PointFromScreen([Windows.Point]::new($position.X,$position.Y)))
+    Check ($hit -eq $button -or ($hit -and $button.IsAncestorOf($hit))) "Fixture hit test missed $id at $position"
+    $source=[Windows.PresentationSource]::FromVisual($popup.Child)
+    $receipt=@{clicked=$false}
+    $handler=[Windows.RoutedEventHandler]{$receipt.clicked=$true}
+    $button.Add_Click($handler)
+    try {
+        [BoardPickerMouse]::Click($source.Handle,$position.X,$position.Y)
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        do {
+            Pump-PickerInput
+            if (!$receipt.clicked) {Start-Sleep -Milliseconds 10}
+        } while (!$receipt.clicked -and $clock.ElapsedMilliseconds -lt 1500)
+        Check $receipt.clicked "Native click did not reach $id (board=$withBoard, open=$($popup.IsOpen), hover=$($button.IsMouseOver), target=$([Windows.Input.Mouse]::DirectlyOver))"
+    } finally { $button.Remove_Click($handler) }
+}
+function Test-PickerMouse($withBoard) {
+    # Allow the opening animation to settle before translating to screen coordinates.
+    $popup=Field boardSettingsPopup
+    $settle=[Diagnostics.Stopwatch]::StartNew()
+    do { Pump-PickerInput; Start-Sleep -Milliseconds 10 } while ($settle.ElapsedMilliseconds -lt 450)
+    Check (!$select.pulse.IsChecked -and !(Field boardPreview)) 'Expected an unselected pulse and silent preview'
+    Click-PickerControl BoardSelect_pulse
+    Check ($select.pulse.IsChecked -and !(Field boardPreview)) 'Native selection failed or started playback'
+    foreach ($sample in 'pulse','rise') {
+        if ($sample -eq 'pulse') {Click-PickerControl BoardCurrentPreview} else {Click-PickerControl BoardPreview_rise}
+        $stream=Field boardPreviewStream
+        $expected=$type.Assembly.GetType('OfficeChat.BoardSounds')::Wave($sample,200)
+        Check ((Field boardPreview) -and $stream -and [Convert]::ToBase64String($stream.ToArray()) -ceq
+            [Convert]::ToBase64String($expected)) "Native preview did not play $sample"
+        Check ($popup.IsOpen -and $select.pulse.IsChecked) "Native preview changed selection or dismissed the picker"
+    }
+    $snap=Snapshot
+    if ($withBoard) {Check ($snap.board_sound -ceq 'pulse') 'Board snapshot lost native selection'}
+    else {Check (!$snap.PSObject.Properties['board_sound']) 'Peer snapshot included a board sound'}
+}
 function Get-SettingsPopup($opener) {
     $popup=Field boardSettingsPopup
     Check ($popup -is [Windows.Controls.Primitives.Popup] -and $popup.IsOpen) 'Settings popup did not open'
@@ -115,7 +210,12 @@ function Capture($surface,$name) {
     $stream=[IO.File]::Create((Join-Path $ScreenshotDirectory $name))
     try { $encoder.Save($stream) } finally { $stream.Dispose() }
 }
+# Native input shares the interactive desktop between fixture processes.
+$mouseLock=[Threading.Mutex]::new($false,'Local\OfficeChatBoardPickerMouseFixture')
+$ownsMouse=$false
 try {
+    try { $ownsMouse=$mouseLock.WaitOne(30000) } catch [Threading.AbandonedMutexException] { $ownsMouse=$true }
+    Check $ownsMouse 'Another board picker fixture is using the pointer'
     Invoke-Composer BuildComposer
     # Keep the reflection harness local to the sender controls.
     $type.GetField('threadLoading',$flags).SetValue($app,$true)
@@ -130,9 +230,12 @@ try {
     Publish
     Invoke-Composer SelectConversation @('board')
     $window.ShowInTaskbar=$false
+    $window.Topmost=$true
     $window.WindowStartupLocation='Manual'
     $window.Width=$ComposerWidth
-    $window.Left=-24000
+    $savedPointer=[Windows.Forms.Cursor]::Position
+    $window.Left=[Windows.SystemParameters]::WorkArea.Left+8
+    $window.Top=[Windows.SystemParameters]::WorkArea.Top+8
     $window.Show()
     $window.UpdateLayout()
     $gain=Control $window 'BoardSettingsButton'
@@ -185,11 +288,15 @@ try {
     Check (!$popup.IsOpen -and $window.IsVisible) 'Close button did not dismiss only settings'
     Invoke-Composer SelectConversation @($peer.id)
     Check (!$link.IsVisible -and !(Snapshot).PSObject.Properties['board_sound']) 'Peer draft contains board sound'
+    Activate-Control $gain
+    $popup=Get-SettingsPopup $gain
+    Test-PickerMouse $false
+    Close-SettingsPopup $popup
     Invoke-Composer SelectConversation @('board')
     Check ($select.bell.IsChecked -and (Snapshot).board_sound -ceq 'bell') 'Parked sound-only draft lost'
     Click $link
     $popup=Get-SettingsPopup $link
-    Activate-Control $select.rise
+    Test-PickerMouse $true
     Invoke-Composer ApplyComposerDraft @((Data $savedSound))
     Invoke-Composer UpdateComposerControls
     Check ($select.bell.IsChecked -and (Snapshot).board_sound -ceq 'bell') 'Saved sound failed to restore'
@@ -323,7 +430,7 @@ try {
     Check (!(Snapshot).attention_recipients) 'Board toggle retained attention'
     Invoke-Composer ApplyComposerDraft @((Data $draft))
     Invoke-Composer ResetComposerDraft
-    Check (!(Snapshot).attention_recipients -and (Snapshot).board_sound -ceq 'fart') 'Reset retained board settings'
+    Check (!(Snapshot).attention_recipients -and (Snapshot).board_sound -ceq 'pulse') 'Reset did not restore the selected default or clear attention'
     $draft.PSObject.Properties.Remove('board_sound')
     Invoke-Composer ApplyComposerDraft @((Data $draft))
     Check ((Snapshot).board_sound -ceq 'fart') 'Legacy draft default'
@@ -339,8 +446,11 @@ try {
     $type.GetField('composerExit',$flags).SetValue($app,$true)
     $window.Close()
     Check (!$popup.IsOpen -and !$window.IsVisible) 'Closing the composer left settings open'
-    'PASS avatar picker frame, anchored popup lifecycle, both entrypoints, popup bounds and captures; board sound presets, local preview, draft isolation, map and conversation actions, narrow and normal layouts; board volume and text speed ranges, keyboard, persistence, failed save and compact layout; board picker eligibility, count, snapshot, parked restore, pin rotation, board toggle and reset'
+    'PASS native selection and preview with and without a board recipient; avatar picker frame, anchored popup lifecycle, both entrypoints, popup bounds and captures; board sound presets, local preview, draft isolation, map and conversation actions, narrow and normal layouts; board volume and text speed ranges, keyboard, persistence, failed save and compact layout; board picker eligibility, count, snapshot, parked restore, pin rotation, board toggle and reset'
 } finally {
     if ($window -and $window.IsLoaded) {$type.GetField('composerExit',$flags).SetValue($app,$true);$window.Close()}
+    if ($savedPointer) { [Windows.Forms.Cursor]::Position=$savedPointer }
+    if ($ownsMouse) { $mouseLock.ReleaseMutex() }
+    $mouseLock.Dispose()
     [IO.Directory]::Delete($app.Root,$true)
 }

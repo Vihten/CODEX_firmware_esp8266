@@ -13,6 +13,7 @@ namespace OfficeChat {
     partial class ChatApp {
         const string BoardSettingsTitle="Параметри табло";
 
+        string defaultBoardSound="fart";
         string BoardSound="fart";
         Action<string> refreshBoardSound;
         FrameworkElement boardSoundPads;
@@ -136,9 +137,11 @@ namespace OfficeChat {
                 "board-text-speed.txt",50,400,100,"50%");
             FrameworkElement selectedPreview;
             boardSoundPads=BuildBoardSoundPads(id=>PreviewBoardSound(id,(int)volume.Value),id=>{
-                if (!composerSelection.ContainsKey("board") || !CanEditConversation() || id==BoardSound) return;
+                bool boardDraft=composerSelection.ContainsKey("board");
+                if (boardDraft && !CanEditConversation()) return;
+                if (!boardDraft) defaultBoardSound=id;
                 SetBoardSound(id);
-                ComposerEdited();
+                if (boardDraft) ComposerEdited();
             },out refreshBoardSound,out selectedPreview);
             content.Children.Insert(content.Children.IndexOf(columns),selectedPreview);
             ComposerId(boardSoundPads,"BoardSoundPads");

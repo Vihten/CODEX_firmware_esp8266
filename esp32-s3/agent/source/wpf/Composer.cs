@@ -971,7 +971,7 @@ namespace OfficeChat {
                         if (slot.Length>0) pinnedDesks[id]=slot;
                     }
                 }
-                SetBoardSound(composerSelection.ContainsKey("board") ? Detail(data,"board_sound") : "fart");
+                SetBoardSound(composerSelection.ContainsKey("board") ? Detail(data,"board_sound") : defaultBoardSound);
                 attentionRecipients.Clear();
                 if (composerSelection.ContainsKey("board")) {
                     foreach (var row in DetailRows(data,"attention_recipients")) {
@@ -1177,8 +1177,9 @@ namespace OfficeChat {
             UpdateMapControls();
             bool hasBoard=composerSelection.ContainsKey("board");
             boardSoundLink.Visibility=hasBoard ? Visibility.Visible : Visibility.Collapsed;
-            boardSoundPads.IsEnabled=boardSoundLink.IsEnabled=hasBoard && editable;
-            if (!hasBoard) SetBoardSound("fart");
+            boardSoundLink.IsEnabled=editable;
+            boardSoundPads.IsEnabled=!hasBoard || editable;
+            if (!hasBoard) SetBoardSound(defaultBoardSound);
             UpdateAttentionControls(editable);
         }
 
@@ -1466,7 +1467,7 @@ namespace OfficeChat {
             composerApplying=true;
             try {
                 StopBoardPreview();
-                SetBoardSound("fart");
+                SetBoardSound(defaultBoardSound);
                 attentionRecipients.Clear();
                 composerText.Clear();
                 SetComposerContext("","","",false);

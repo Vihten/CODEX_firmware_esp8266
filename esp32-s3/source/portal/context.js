@@ -12,7 +12,7 @@
     const awaitingState = new Map();
     const commandRoutes = new Set(['/save', '/power', '/brightness', '/external-light', '/schedule',
       '/sky-colors', '/quota-rotation', '/agent-color', '/restart', '/update', '/memorial', '/black-hole', '/air-alert', '/buzzer-test', '/buzzer-volume',
-      '/agent-upgrade', '/agent-rename', '/agent-uninstall']);
+      '/agent-check-all', '/agent-upgrade', '/agent-rename', '/agent-uninstall']);
     let pollSequence = 0, refreshAfterActive = false;
     const memorialForm = one('#memorial-settings');
     const airAlertForm = one('#air-alert-settings');

@@ -17,7 +17,7 @@
     const awaitingState = new Map();
     const commandRoutes = new Set(['/save', '/power', '/brightness', '/external-light', '/schedule',
       '/sky-colors', '/quota-rotation', '/agent-color', '/restart', '/update', '/memorial', '/black-hole', '/air-alert', '/buzzer-test', '/buzzer-volume',
-      '/agent-upgrade', '/agent-rename', '/agent-uninstall']);
+      '/agent-check-all', '/agent-upgrade', '/agent-rename', '/agent-uninstall']);
     let pollSequence = 0, refreshAfterActive = false;
     const memorialForm = one('#memorial-settings');
     const airAlertForm = one('#air-alert-settings');
@@ -212,6 +212,7 @@
     const confirmationTimeout = 15000;
     const acceptedMessage = record => {
       switch (record.path) {
+        case '/agent-check-all': return 'Запит у черзі. Підключені агенти перевірять GitHub під час наступного звернення до табло.';
         case '/buzzer-test': return 'Запит перевірки надіслано.';
         case '/black-hole': return record.data.get('mode') === 'stop' ? 'Запит зупинки надіслано.' : 'Запит відтворення чорної діри на 60 секунд надіслано.';
         case '/restart': return 'Запит перезапуску прийнято. Стан підключення оновлюється окремо.';
@@ -1008,12 +1009,15 @@
         }
       });
     };
+    const checkAll = one('[data-agent-check-all]');
     const updateAgents = incoming => {
       const agents = new Map();
       incoming.slice(0, 12).forEach(agent => {
         if (agent && typeof agent.id === 'string' && /^[0-9a-f]{8}$/i.test(agent.id) && agent.id !== '00000000')
           agents.set(agent.id.toUpperCase(), agent);
       });
+      if (checkAll) checkAll.disabled = !Array.from(agents.values()).some(agent =>
+        agent.online && agent.github_check && agent.update_capable && !agent.update_pending && agent.management_state !== 1);
       reconcileAgents(agents);
       let changed = false;
       all(agentSelector).forEach(row => {

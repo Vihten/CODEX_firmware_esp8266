@@ -87,7 +87,7 @@ struct RenderStatus {
   uint8_t lightSecondOutput = 0;
 };
 
-enum class CommandKind : uint8_t { Wifi, Power, Brightness, Schedule, Color, SkyColors, Restart, Update, AgentPoll, AgentUpgrade, AgentRename, AgentUninstall, MemorialSave, MemorialPlay, MemorialStop, AirAlertSave, AirAlertTest, AirAlertStop, ExternalLight, BuzzerTest, BuzzerVolume, BlackHolePlay, BlackHoleStop, QuotaRotation };
+enum class CommandKind : uint8_t { Wifi, Power, Brightness, Schedule, Color, SkyColors, Restart, Update, AgentPoll, AgentUpgrade, AgentRename, AgentUninstall, MemorialSave, MemorialPlay, MemorialStop, AirAlertSave, AirAlertTest, AirAlertStop, ExternalLight, BuzzerTest, BuzzerVolume, BlackHolePlay, BlackHoleStop, QuotaRotation, AgentCheckAll };
 struct NetworkCommand {
   uint64_t agentVersion = 0;
   uint64_t agentNonceCounter = 0;

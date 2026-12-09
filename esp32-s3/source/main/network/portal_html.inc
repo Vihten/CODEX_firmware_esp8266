@@ -165,11 +165,17 @@ void writeAgentControls(Html &html, const char *name, uint32_t id, uint32_t rgb,
 
 void writeAgents(Html &html, const View &view) {
   unsigned connected = 0;
-  for (const auto &agent : view.control.agents) connected += agent.present;
+  bool canCheck = false;
+  const uint32_t now = uptimeMs();
+  for (const auto &agent : view.control.agents) {
+    connected += agent.present;
+    if (agent.present && view.agentUpdates.canCheckNow(agent.clientId, now)) canCheck = true;
+  }
   html.render("templates/agents/heading.html", [&](unsigned token) {
     switch (token) {
       case 0: html.format("%u", connected); break;
       case 1: html.format("%u", unsigned(kAgentCapacity)); break;
+      case 2: html.attribute(canCheck && view.agentUpdateKeyReady ? "" : "@disabled"); break;
     }
   });
   html.file("templates/shell/snapshot-notice.html");

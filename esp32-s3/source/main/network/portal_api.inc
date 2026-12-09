@@ -1068,6 +1068,14 @@ esp_err_t commandPost(httpd_req_t *request) {
       command.kind = CommandKind::MemorialPlay;
     } else if (!std::strcmp(mode, "stop")) command.kind = CommandKind::MemorialStop;
     else return error(request, "400 Bad Request", "Invalid memorial action.");
+  } else if (!std::strcmp(uri, "/agent-check-all")) {
+    bool eligible = false;
+    const uint32_t now = uptimeMs();
+    for (const auto &agent : view.control.agents)
+      if (agent.present && view.agentUpdates.canCheckNow(agent.clientId, now)) { eligible = true; break; }
+    if (!view.agentUpdateKeyReady || !eligible)
+      return error(request, "409 Conflict", "Немає доступних агентів для перевірки.");
+    command.kind = CommandKind::AgentCheckAll;
   } else if (!std::strcmp(uri, "/restart")) command.kind = CommandKind::Restart;
   else if (!std::strcmp(uri, "/update")) command.kind = CommandKind::Update;
   else return error(request, "404 Not Found", "Unknown command.");
@@ -1083,7 +1091,7 @@ esp_err_t commandPost(httpd_req_t *request) {
   if (!queued) return error(request, "503 Service Unavailable", unavailable ? "Controller maintenance; retry." : "Command queue full; retry.");
   if (!std::strcmp(form.get("__async"), "1")) return acceptedCommand(request);
   httpd_resp_set_status(request, "303 See Other");
-  httpd_resp_set_hdr(request, "Location", command.kind == CommandKind::Color ? "/agents" :
+  httpd_resp_set_hdr(request, "Location", (command.kind == CommandKind::Color || command.kind == CommandKind::AgentCheckAll) ? "/agents" :
       command.kind == CommandKind::QuotaRotation || command.kind == CommandKind::SkyColors || command.kind == CommandKind::Wifi || command.kind == CommandKind::Update || command.kind == CommandKind::Restart || command.kind == CommandKind::BuzzerTest || command.kind == CommandKind::BuzzerVolume ||
       command.kind == CommandKind::AirAlertSave || command.kind == CommandKind::AirAlertTest || command.kind == CommandKind::AirAlertStop ||
       command.kind == CommandKind::BlackHolePlay || command.kind == CommandKind::BlackHoleStop ||
@@ -1147,7 +1155,7 @@ bool initializeHttp() {
       !registerRoute("/logs", HTTP_GET, diagnosticJournal) ||
       !registerRoute("/logs.txt", HTTP_GET, diagnosticJournal) ||
       !registerRoute("/agent", HTTP_POST, telemetryPost)) return failed();
-  for (const char *uri : {"/save", "/power", "/brightness", "/external-light", "/buzzer-test", "/buzzer-volume", "/schedule", "/sky-colors", "/quota-rotation", "/agent-color", "/restart", "/update", "/memorial", "/black-hole", "/air-alert"})
+  for (const char *uri : {"/save", "/power", "/brightness", "/external-light", "/buzzer-test", "/buzzer-volume", "/schedule", "/sky-colors", "/quota-rotation", "/agent-color", "/agent-check-all", "/restart", "/update", "/memorial", "/black-hole", "/air-alert"})
     if (!registerRoute(uri, HTTP_POST, commandPost)) return failed();
   for (const char *uri : {"/assets/css/portal.css", "/assets/css/preview.css", "/assets/js/portal.js", "/assets/js/preview.js", "/assets/js/boot.js", "/assets/js/token-history.js"})
     if (!registerRoute(uri, HTTP_GET, staticAsset)) return failed();

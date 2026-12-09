@@ -125,6 +125,11 @@ struct Table {
     const uint64_t next = agentUpdateTarget(version, target(id, now));
     return next > failed && next > entry->failed ? next : 0;
   }
+  bool canCheckNow(uint32_t id, uint32_t now) const {
+    const auto *entry = find(id);
+    return entry && entry->githubChecks() && now - entry->polledAt < freshMs &&
+        entry->actionState != 1 && !target(id, now);
+  }
   bool request(uint32_t id, uint64_t release, uint32_t now) {
     for (auto &entry : entries) if (id && entry.clientId == id &&
         now - entry.polledAt < freshMs && entry.canRequest(release) && entry.actionState != 1) {

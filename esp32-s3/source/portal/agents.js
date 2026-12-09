@@ -88,12 +88,15 @@
         }
       });
     };
+    const checkAll = one('[data-agent-check-all]');
     const updateAgents = incoming => {
       const agents = new Map();
       incoming.slice(0, 12).forEach(agent => {
         if (agent && typeof agent.id === 'string' && /^[0-9a-f]{8}$/i.test(agent.id) && agent.id !== '00000000')
           agents.set(agent.id.toUpperCase(), agent);
       });
+      if (checkAll) checkAll.disabled = !Array.from(agents.values()).some(agent =>
+        agent.online && agent.github_check && agent.update_capable && !agent.update_pending && agent.management_state !== 1);
       reconcileAgents(agents);
       let changed = false;
       all(agentSelector).forEach(row => {

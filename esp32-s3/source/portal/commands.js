@@ -56,6 +56,7 @@
     const confirmationTimeout = 15000;
     const acceptedMessage = record => {
       switch (record.path) {
+        case '/agent-check-all': return 'Запит у черзі. Підключені агенти перевірять GitHub під час наступного звернення до табло.';
         case '/buzzer-test': return 'Запит перевірки надіслано.';
         case '/black-hole': return record.data.get('mode') === 'stop' ? 'Запит зупинки надіслано.' : 'Запит відтворення чорної діри на 60 секунд надіслано.';
         case '/restart': return 'Запит перезапуску прийнято. Стан підключення оновлюється окремо.';

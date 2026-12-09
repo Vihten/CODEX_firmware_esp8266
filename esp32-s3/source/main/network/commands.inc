@@ -63,6 +63,13 @@ void serviceCommands() {
             ++model.actionSequence, command.agentName, uptimeMs())) message("Команду надіслано; очікування агента.");
         else message("Канал керування агентом недоступний.");
         break;
+      case CommandKind::AgentCheckAll: {
+        const uint32_t now = uptimeMs();
+        for (const auto &agent : model.control.agents)
+          if (agent.present && model.agentUpdates.canCheckNow(agent.clientId, now))
+            model.agentUpdates.request(agent.clientId, agent_release::version, now);
+        break;
+      }
       case CommandKind::AgentUpgrade:
         if (!knownAgent(model.control, command.clientId) || !model.agentUpdates.request(command.clientId, agent_release::version, uptimeMs()))
           message("Agent update channel is not ready; request not queued.");

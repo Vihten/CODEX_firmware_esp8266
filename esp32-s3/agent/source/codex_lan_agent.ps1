@@ -461,7 +461,7 @@ function Initialize-Session([System.IO.FileInfo]$File) {
     )
     try {
         $tailBytes = 4MB
-        $start = [Math]::Max(0, $stream.Length - $tailBytes)
+        $start = [Math]::Max(0L, $stream.Length - $tailBytes)
         [void]$stream.Seek($start, [System.IO.SeekOrigin]::Begin)
         $reader = [System.IO.StreamReader]::new($stream)
         try {

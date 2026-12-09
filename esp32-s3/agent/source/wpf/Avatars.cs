@@ -707,17 +707,22 @@ namespace OfficeChat {
             }
             page.Children.Add(swatches);
             marks();
-            var frosted=new LinearGradientBrush(Color.FromArgb(250,0xF7,0xFC,0xFF),Color.FromArgb(246,0xD6,0xEE,0xFB),90);
-            frosted.Freeze();
-            var frame=new Border {Child=page,CornerRadius=new CornerRadius(20),Background=frosted,BorderBrush=opticalEdge,
-                BorderThickness=new Thickness(1),Effect=new System.Windows.Media.Effects.DropShadowEffect {BlurRadius=24,ShadowDepth=4,Opacity=0.25,Color=Color.FromRgb(0x0B,0x4F,0x8A)}};
-            var shell=new Border {Child=frame,Padding=new Thickness(14),Background=Brushes.Transparent};
-            if (AeroCaption.UiScale>1) shell.LayoutTransform=new ScaleTransform(AeroCaption.UiScale,AeroCaption.UiScale);
-            selfPicker=new Popup {Child=shell,PlacementTarget=anchor,Placement=PlacementMode.Bottom,StaysOpen=false,
-                AllowsTransparency=true,PopupAnimation=PopupAnimation.None,HorizontalOffset=-14};
+            Border frame;
+            selfPicker=CreatePickerPopup(page,anchor,out frame);
             selfPicker.Closed+=delegate { selfViews.Remove(preview); selfHalos.Remove(preview.Halo); selfPickerClosedAt=Environment.TickCount; };
             selfPicker.IsOpen=true;
             Motion.Appear(frame,0.84,0,-10,new Point(0.1,0),Motion.Bubble,true,true);
+        }
+
+        Popup CreatePickerPopup(FrameworkElement content,FrameworkElement anchor,out Border frame) {
+            var frosted=new LinearGradientBrush(Color.FromArgb(250,0xF7,0xFC,0xFF),Color.FromArgb(246,0xD6,0xEE,0xFB),90);
+            frosted.Freeze();
+            frame=new Border {Child=content,CornerRadius=new CornerRadius(20),Background=frosted,BorderBrush=opticalEdge,
+                BorderThickness=new Thickness(1),Effect=new System.Windows.Media.Effects.DropShadowEffect {BlurRadius=24,ShadowDepth=4,Opacity=0.25,Color=Color.FromRgb(0x0B,0x4F,0x8A)}};
+            var shell=new Border {Child=frame,Padding=new Thickness(14),Background=Brushes.Transparent};
+            if (AeroCaption.UiScale>1) shell.LayoutTransform=new ScaleTransform(AeroCaption.UiScale,AeroCaption.UiScale);
+            return new Popup {Child=shell,PlacementTarget=anchor,Placement=PlacementMode.Bottom,StaysOpen=false,
+                AllowsTransparency=true,PopupAnimation=PopupAnimation.None,HorizontalOffset=-14};
         }
 
         static TextBlock PickerCaption(string text) {

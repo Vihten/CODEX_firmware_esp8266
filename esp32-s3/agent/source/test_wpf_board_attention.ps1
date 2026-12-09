@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-param([string]$TestExe,[string]$ScreenshotDirectory)
+param([string]$TestExe,[string]$ScreenshotDirectory,[ValidateSet(520,900)][int]$ComposerWidth=900)
 $ErrorActionPreference='Stop'
 if (!$TestExe) {
     $stage=[IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('attention-test-'+[guid]::NewGuid()))).FullName
@@ -11,8 +11,10 @@ if (!$TestExe) {
         $exe=Join-Path $stage 'OfficeChat.exe'
         [IO.File]::WriteAllBytes($exe,[Convert]::FromBase64String($encoded))
         $capture = if ($ScreenshotDirectory) { @('-ScreenshotDirectory',$ScreenshotDirectory) } else { @() }
-        & powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File $PSCommandPath -TestExe $exe @capture
-        if ($LASTEXITCODE) {throw "Composer test failed ($LASTEXITCODE)"}
+        foreach ($width in 520,900) {
+            & powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File $PSCommandPath -TestExe $exe -ComposerWidth $width @capture
+            if ($LASTEXITCODE) {throw "Composer test failed at width $width ($LASTEXITCODE)"}
+        }
     } finally {
         [IO.Directory]::Delete($stage,$true)
     }
@@ -40,28 +42,70 @@ function Control($node,$id) {
         if ($null -ne $found) {return $found}
     }
 }
-function Select-Pad($radio) {
-    # OnClick exercises the radio toggle and routed click just like keyboard activation.
-    $radio.GetType().GetMethod('OnClick',$flags).Invoke($radio,@())
+function Activate-Control($button) {
+    $button.GetType().GetMethod('OnClick',$flags).Invoke($button,@())
+}
+function Get-SettingsPopup($opener) {
+    $popup=Field boardSettingsPopup
+    Check ($popup -is [Windows.Controls.Primitives.Popup] -and $popup.IsOpen) 'Settings popup did not open'
+    $actualId=[Windows.Automation.AutomationProperties]::GetAutomationId($popup.PlacementTarget)
+    $openerId=[Windows.Automation.AutomationProperties]::GetAutomationId($opener)
+    Check ($popup.PlacementTarget -eq $opener -and $popup.Placement -eq 'Bottom') "Expected Bottom at $openerId, got $($popup.Placement) at $actualId"
+    Check (!$popup.StaysOpen -and $popup.AllowsTransparency) 'Expected transparent, auto-closing picker'
+    $popup.Child.UpdateLayout()
+    $popupSource=[Windows.PresentationSource]::FromVisual($popup.Child)
+    $ownerSource=[Windows.PresentationSource]::FromVisual($window.Content)
+    Check ($popupSource -and $ownerSource -and $popupSource -ne $ownerSource) 'Settings share the composer presentation source'
+    $null=Assert-ControlBounds $window.Content $opener 'Composer opener behind popup'
+    return $popup
+}
+function Close-SettingsPopup($popup) {
+    Click (Control $popup.Child 'BoardSettingsClose')
+    $popup.Dispatcher.Invoke([Action]{},[Windows.Threading.DispatcherPriority]::Background)
+    Check (!$popup.IsOpen -and !$gain.IsChecked) 'Close button left settings open'
+}
+function Assert-PickerFrame($shell,$reference) {
+    Check ($shell -is [Windows.Controls.Border] -and $shell.Padding -eq $reference.Padding -and
+        $shell.Background.Color.A -eq 0) 'Missing transparent avatar picker shell'
+    $frame=$shell.Child
+    $expected=$reference.Child
+    Check ($frame -is [Windows.Controls.Border] -and $frame.CornerRadius -eq $expected.CornerRadius -and
+        $frame.BorderThickness -eq $expected.BorderThickness) 'Avatar picker frame geometry changed'
+    foreach ($property in 'Background','BorderBrush','Effect') {
+        Check ($frame.$property -and [Windows.Markup.XamlWriter]::Save($frame.$property) -ceq
+            [Windows.Markup.XamlWriter]::Save($expected.$property)) "Settings frame differs from avatar picker: $property"
+    }
 }
 function Assert-ControlBounds($surface,$control,$id) {
     Check ($control.IsVisible -and $control.IsEnabled -and $control.ActualWidth -gt 0 -and $control.ActualHeight -gt 0) "Unavailable $id"
     $box=$control.TransformToAncestor($surface).TransformBounds([Windows.Rect]::new($control.RenderSize))
     Check ($box.Left -ge -1 -and $box.Top -ge -1 -and $box.Right -le $surface.ActualWidth+1 -and
-        $box.Bottom -le $surface.ActualHeight+1) "$id outside composer at $($window.Width): $box"
+        $box.Bottom -le $surface.ActualHeight+1) "$id outside its surface at $($window.Width): $box"
     $center=[Windows.Point]::new($box.Left+$box.Width/2,$box.Top+$box.Height/2)
     $hit=$surface.InputHitTest($center)
     Check ($hit -and ($hit -eq $control -or $control.IsAncestorOf($hit))) "$id covered at $($window.Width)"
     return $box
 }
-function Capture($window,$name) {
-    # Advance WPF render ticks so the screenshot includes the settled map or conversation.
+function Get-ComposerSamples($surface) {
+    $width=[int]$surface.ActualWidth
+    $height=[int]$surface.ActualHeight
+    $bitmap=[Windows.Media.Imaging.RenderTargetBitmap]::new($width,$height,96,96,[Windows.Media.PixelFormats]::Pbgra32)
+    $bitmap.Render($surface)
+    $pixel=[byte[]]::new(4)
+    for ($y=20;$y -lt $height;$y+=32) {
+        for ($x=20;$x -lt $width;$x+=32) {
+            $bitmap.CopyPixels([Windows.Int32Rect]::new($x,$y,1,1),$pixel,4,0)
+            if ($pixel[3] -eq 255) { [int]$pixel[0]+$pixel[1]+$pixel[2] } else { -1 }
+        }
+    }
+}
+function Capture($surface,$name) {
+    # Let the picker animation settle before rendering its transparent child.
     $clock=[Diagnostics.Stopwatch]::StartNew()
     do {
-        $window.Dispatcher.Invoke([Action]{},[Windows.Threading.DispatcherPriority]::Render)
+        $surface.Dispatcher.Invoke([Action]{},[Windows.Threading.DispatcherPriority]::Render)
         Start-Sleep -Milliseconds 16
     } while ($clock.ElapsedMilliseconds -lt 450)
-    $surface=$window.Content
     $bitmap=[Windows.Media.Imaging.RenderTargetBitmap]::new([int]$surface.ActualWidth,[int]$surface.ActualHeight,96,96,[Windows.Media.PixelFormats]::Pbgra32)
     $bitmap.Render($surface)
     if (!$ScreenshotDirectory) {return}
@@ -87,90 +131,108 @@ try {
     Invoke-Composer SelectConversation @('board')
     $window.ShowInTaskbar=$false
     $window.WindowStartupLocation='Manual'
+    $window.Width=$ComposerWidth
     $window.Left=-24000
     $window.Show()
     $window.UpdateLayout()
     $gain=Control $window 'BoardSettingsButton'
     $link=Control $window 'BoardSoundSettings'
     Check ($link.IsVisible -and $link.IsEnabled) 'Missing board conversation sound action'
+    $initial=Field boardSettingsPopup
+    Check ($initial -is [Windows.Controls.Primitives.Popup] -and !$initial.IsOpen) 'Expected a closed settings popup at startup'
+    Invoke-Composer ToggleSelfPicker @($link)
+    $avatar=Field selfPicker
+    Check ($avatar.IsOpen) 'Avatar picker frame reference unavailable'
+    $reference=$avatar.Child
+    $avatar.IsOpen=$false
+    $window.Dispatcher.Invoke([Action]{},[Windows.Threading.DispatcherPriority]::Background)
+    $before=@(Get-ComposerSamples $window.Content)
     Click $link
-    $window.UpdateLayout()
+    $popup=Get-SettingsPopup $link
+    $after=@(Get-ComposerSamples $window.Content)
+    $darker=0
+    $opaque=0
+    for ($i=0;$i -lt $before.Count;$i++) {
+        if ($before[$i] -lt 0 -or $after[$i] -lt 0) {continue}
+        $opaque++
+        if ($before[$i]-$after[$i] -gt 30) {$darker++}
+    }
+    Check ($opaque -gt 0 -and $darker -lt $opaque/2) 'Opening settings darkened the composer'
+    Assert-PickerFrame $popup.Child $reference
     $select=@{}
     $preview=@{}
     foreach ($id in 'fart','bell','pulse','rise','mute') {
-        $select[$id]=Control $window "BoardSelect_$id"
+        $select[$id]=Control $popup.Child "BoardSelect_$id"
         Check ($select[$id] -is [Windows.Controls.RadioButton] -and $select[$id].Focusable) "Missing sound radio $id"
         if ($id -ne 'mute') {
-            $preview[$id]=Control $window "BoardPreview_$id"
+            $preview[$id]=Control $popup.Child "BoardPreview_$id"
             Check ($preview[$id] -is [Windows.Controls.Button] -and $preview[$id].Focusable) "Missing preview button $id"
         }
     }
-    Check (!(Control $window 'BoardPreview_mute')) 'Mute has a preview'
+    Check (!(Control $popup.Child 'BoardPreview_mute')) 'Mute has a preview'
     Check ($select.fart.IsChecked -and (Snapshot).board_sound -ceq 'fart') 'Wrong default sound'
     foreach ($id in 'pulse','rise','mute','fart','bell') {
-        Select-Pad $select[$id]
+        Activate-Control $select[$id]
         $checked=@($select.Keys | Where-Object { $select[$_].IsChecked })
         Check ($checked.Count -eq 1 -and $checked[0] -ceq $id -and (Snapshot).board_sound -ceq $id) "Wrong selection for $id"
         Check (!(Field boardPreview) -and !(Field boardPreviewStream)) "Selecting $id played a preview"
     }
     $savedSound=Snapshot
-    Click (Control $window 'BoardSettingsClose')
-    Check (!$gain.IsChecked) 'Close button left overlay open'
+    Close-SettingsPopup $popup
+    Check (!$popup.IsOpen -and $window.IsVisible) 'Close button did not dismiss only settings'
     Invoke-Composer SelectConversation @($peer.id)
     Check (!$link.IsVisible -and !(Snapshot).PSObject.Properties['board_sound']) 'Peer draft contains board sound'
     Invoke-Composer SelectConversation @('board')
     Check ($select.bell.IsChecked -and (Snapshot).board_sound -ceq 'bell') 'Parked sound-only draft lost'
-    $gain.IsChecked=$false
     Click $link
-    Select-Pad $select.rise
+    $popup=Get-SettingsPopup $link
+    Activate-Control $select.rise
     Invoke-Composer ApplyComposerDraft @((Data $savedSound))
     Invoke-Composer UpdateComposerControls
     Check ($select.bell.IsChecked -and (Snapshot).board_sound -ceq 'bell') 'Saved sound failed to restore'
-    foreach ($width in 520,900) {
-        $window.Width=$width
-        foreach ($view in 'map','chat') {
-            $gain.IsChecked=$false
-            Invoke-Composer SetOfficeView @(($view -eq 'map'))
-            $window.UpdateLayout()
-            Check ($link.IsVisible -and $link.IsEnabled) "Missing sound action in $view"
-            Click $link
-            $window.UpdateLayout()
-            Check ($window.ActualWidth -eq $width -and $select.bell.IsChecked) "Wrong viewport or selection in $view"
-            $panel=Control $window 'BoardSettingsPanel'
-            $levels=Control $panel 'BoardSettingsLevels'
-            $soundPads=Control $panel 'BoardSoundPads'
-            $left=$levels.TransformToAncestor($panel).TransformBounds([Windows.Rect]::new($levels.RenderSize))
-            $right=$soundPads.TransformToAncestor($panel).TransformBounds([Windows.Rect]::new($soundPads.RenderSize))
-            $panelBox=[Windows.Rect]::new($panel.RenderSize)
-            Check ($panelBox.Contains($left) -and $panelBox.Contains($right) -and $left.Right -le $right.Left -and [Math]::Abs($left.Top-$right.Top) -le 1 -and
-                $left.Width -gt 0 -and $right.Width -gt 0) "Overlay columns overlap or stack in $view at $width"
-            $null=Assert-ControlBounds $window.Content (Control $panel 'BoardSettingsClose') 'BoardSettingsClose'
-            $pads=@{}
-            foreach ($id in $select.Keys) {
-                $nameBox=Assert-ControlBounds $window.Content $select[$id] "BoardSelect_$id"
-                if ($preview.ContainsKey($id)) {
-                    $pads[$id]=Assert-ControlBounds $window.Content $preview[$id] "BoardPreview_$id"
-                    Check ($nameBox.Top -ge $pads[$id].Bottom-1 -and $nameBox.Left -lt $pads[$id].Right -and
-                        $nameBox.Right -gt $pads[$id].Left) "Name detached from $id pad"
-                }
+    foreach ($view in 'map','chat') {
+        if ($popup.IsOpen) { Close-SettingsPopup $popup }
+        Invoke-Composer SetOfficeView @(($view -eq 'map'))
+        $window.UpdateLayout()
+        Check ($link.IsVisible -and $link.IsEnabled) "Missing sound action in $view"
+        $opener=if ($view -eq 'map') { $gain } else { $link }
+        Activate-Control $opener
+        $popup=Get-SettingsPopup $opener
+        Check ($window.ActualWidth -eq $ComposerWidth -and $select.bell.IsChecked) "Wrong viewport or selection in $view"
+        $panel=Control $popup.Child 'BoardSettingsPanel'
+        $levels=Control $panel 'BoardSettingsLevels'
+        $soundPads=Control $panel 'BoardSoundPads'
+        $left=$levels.TransformToAncestor($panel).TransformBounds([Windows.Rect]::new($levels.RenderSize))
+        $right=$soundPads.TransformToAncestor($panel).TransformBounds([Windows.Rect]::new($soundPads.RenderSize))
+        $panelBox=[Windows.Rect]::new($panel.RenderSize)
+        Check ($panelBox.Contains($left) -and $panelBox.Contains($right) -and $left.Right -le $right.Left -and [Math]::Abs($left.Top-$right.Top) -le 1 -and
+            $left.Width -gt 0 -and $right.Width -gt 0) "Settings columns overlap or stack in $view at $ComposerWidth"
+        $null=Assert-ControlBounds $popup.Child (Control $panel 'BoardSettingsClose') 'BoardSettingsClose'
+        $pads=@{}
+        foreach ($id in $select.Keys) {
+            $nameBox=Assert-ControlBounds $popup.Child $select[$id] "BoardSelect_$id"
+            if ($preview.ContainsKey($id)) {
+                $pads[$id]=Assert-ControlBounds $popup.Child $preview[$id] "BoardPreview_$id"
+                Check ($nameBox.Top -ge $pads[$id].Bottom-1 -and $nameBox.Left -lt $pads[$id].Right -and
+                    $nameBox.Right -gt $pads[$id].Left) "Name detached from $id pad"
             }
-            Check ($pads.fart.Right -le $pads.bell.Left -and $pads.pulse.Right -le $pads.rise.Left -and
-                $pads.fart.Bottom -le $pads.pulse.Top -and [Math]::Abs($pads.fart.Top-$pads.bell.Top) -le 1 -and
-                [Math]::Abs($pads.pulse.Top-$pads.rise.Top) -le 1 -and [Math]::Abs($pads.fart.Left-$pads.pulse.Left) -le 1 -and
-                [Math]::Abs($pads.bell.Left-$pads.rise.Left) -le 1) "Expected two columns of sound pads in $view at $width"
-            foreach ($id in 'BoardVolumeSlider','BoardTextSpeedSlider') {
-                $null=Assert-ControlBounds $window.Content (Control $window $id) $id
-            }
-            Capture $window "board-settings-$view-$width.png"
         }
+        Check ($pads.fart.Right -le $pads.bell.Left -and $pads.pulse.Right -le $pads.rise.Left -and
+            $pads.fart.Bottom -le $pads.pulse.Top -and [Math]::Abs($pads.fart.Top-$pads.bell.Top) -le 1 -and
+            [Math]::Abs($pads.pulse.Top-$pads.rise.Top) -le 1 -and [Math]::Abs($pads.fart.Left-$pads.pulse.Left) -le 1 -and
+            [Math]::Abs($pads.bell.Left-$pads.rise.Left) -le 1) "Expected two columns of sound pads in $view at $ComposerWidth"
+        foreach ($id in 'BoardVolumeSlider','BoardTextSpeedSlider') {
+            $null=Assert-ControlBounds $popup.Child (Control $popup.Child $id) $id
+        }
+        Capture $popup.Child "board-settings-$view-$ComposerWidth.png"
     }
-    $slider=Control $window 'BoardVolumeSlider'
-    $percent=Control $window 'BoardVolumePercent'
+    $slider=Control $popup.Child 'BoardVolumeSlider'
+    $percent=Control $popup.Child 'BoardVolumePercent'
     $path=Join-Path $app.Root 'board-chime-volume.txt'
     Check ($slider.Value -eq 200 -and $percent.Text -ceq '200%' -and !(Test-Path $path)) 'Default gain or read-only opening failed'
     Check ($slider.Focusable -and [Windows.Automation.AutomationProperties]::GetName($slider) -and $slider.Minimum -eq 0 -and $slider.Maximum -eq 400) 'Inaccessible gain range'
-    $speed=Control $window 'BoardTextSpeedSlider'
-    $speedPercent=Control $window 'BoardTextSpeedPercent'
+    $speed=Control $popup.Child 'BoardTextSpeedSlider'
+    $speedPercent=Control $popup.Child 'BoardTextSpeedPercent'
     $speedPath=Join-Path $app.Root 'board-text-speed.txt'
     Check ($gain.ToolTip -ceq 'Параметри табло' -and [Windows.Automation.AutomationProperties]::GetName($gain) -ceq $gain.ToolTip) 'Entrypoint must describe both settings'
     Check ($speed.Focusable -and [Windows.Automation.AutomationProperties]::GetName($speed) -ceq 'Швидкість тексту на табло') 'Speed accessibility'
@@ -197,15 +259,17 @@ try {
     $escape.RoutedEvent=[Windows.Input.Keyboard]::PreviewKeyDownEvent
     [void]$speed.Focus()
     $speed.RaiseEvent($escape)
-    Check ($escape.Handled -and !$gain.IsChecked -and !$slider.IsVisible -and $link.IsKeyboardFocused) 'Escape did not return focus to conversation sound link'
+    $window.Dispatcher.Invoke([Action]{},[Windows.Threading.DispatcherPriority]::Background)
+    Check ($escape.Handled -and !$popup.IsOpen -and $link.IsKeyboardFocused) 'Escape did not return focus to conversation sound link'
     [IO.File]::WriteAllText($path,'73')
-    $gain.IsChecked=$true
+    Activate-Control $gain
+    $popup=Get-SettingsPopup $gain
     Check ($slider.Value -eq 73 -and $speed.Value -eq 399) 'Reopen ignored stored gain'
     $window.Width=$window.MinWidth
     $window.UpdateLayout()
     Check ($slider.ActualWidth -gt 75 -and $gain.ActualWidth -ge 32) 'Compact gain control clipped'
     Check ($speed.ActualWidth -eq $slider.ActualWidth -and $speedPercent.ActualWidth -gt 20) 'Compact speed control clipped'
-    Select-Pad $select.mute
+    Activate-Control $select.mute
     foreach ($id in 'fart','bell','pulse','rise') {
         Click $preview[$id]
         $stream=Field boardPreviewStream
@@ -213,14 +277,14 @@ try {
         Check ((Field boardPreview) -and $stream -and [Convert]::ToBase64String($stream.ToArray()) -ceq [Convert]::ToBase64String($expected)) "Wrong preview waveform or gain for $id"
         Check ($select.mute.IsChecked -and (Snapshot).board_sound -ceq 'mute') "Previewing $id changed selection"
     }
-    $gain.IsChecked=$false
+    Close-SettingsPopup $popup
     Check (!$stream.CanRead -and !(Field boardPreview)) 'Closing settings retained preview'
-    Check (!$stream.CanRead -and !(Field boardPreview)) 'Closing retained preview resources'
     [IO.File]::WriteAllText($path,'401')
     [IO.File]::WriteAllText($speedPath,'49')
-    $gain.IsChecked=$true
+    Activate-Control $gain
+    $popup=Get-SettingsPopup $gain
     Check ($slider.Value -eq 200 -and $speed.Value -eq 100 -and [IO.File]::ReadAllText($speedPath) -ceq '49' -and [IO.File]::ReadAllText($path) -ceq '401') 'Invalid gain fallback mutated storage'
-    $gain.IsChecked=$false
+    Close-SettingsPopup $popup
     $window.Width=900
     $button=Field composerAttention
     Check ($button.Visibility -eq 'Visible' -and $button.IsEnabled) 'Board picker unavailable'
@@ -260,8 +324,20 @@ try {
     $draft.PSObject.Properties.Remove('board_sound')
     Invoke-Composer ApplyComposerDraft @((Data $draft))
     Check ((Snapshot).board_sound -ceq 'fart') 'Legacy draft default'
-    'PASS board sound presets, local preview, draft isolation, map and conversation actions, narrow and normal layouts; board volume and text speed ranges, keyboard, persistence, failed save and compact layout; board picker eligibility, count, snapshot, parked restore, pin rotation, board toggle and reset'
+    Click $link
+    $popup=Get-SettingsPopup $link
+    $window.Hide()
+    $window.Dispatcher.Invoke([Action]{},[Windows.Threading.DispatcherPriority]::Background)
+    Check (!$popup.IsOpen) 'Settings remained visible with the composer hidden'
+    $window.Show()
+    Check (!$popup.IsOpen) 'Showing the composer reopened settings without a request'
+    Click $link
+    $popup=Get-SettingsPopup $link
+    $type.GetField('composerExit',$flags).SetValue($app,$true)
+    $window.Close()
+    Check (!$popup.IsOpen -and !$window.IsVisible) 'Closing the composer left settings open'
+    'PASS avatar picker frame, anchored popup lifecycle, both entrypoints, popup bounds and captures; board sound presets, local preview, draft isolation, map and conversation actions, narrow and normal layouts; board volume and text speed ranges, keyboard, persistence, failed save and compact layout; board picker eligibility, count, snapshot, parked restore, pin rotation, board toggle and reset'
 } finally {
-    if ($window) {$type.GetField('composerExit',$flags).SetValue($app,$true);$window.Close()}
+    if ($window -and $window.IsLoaded) {$type.GetField('composerExit',$flags).SetValue($app,$true);$window.Close()}
     [IO.Directory]::Delete($app.Root,$true)
 }

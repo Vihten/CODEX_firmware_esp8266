@@ -16,7 +16,12 @@ namespace OfficeChat {
         string BoardSound="fart";
         Action<string> refreshBoardSound;
         FrameworkElement boardSoundPads;
-        ToggleButton boardSettingsTrigger;
+        Popup boardSettingsPopup;
+        Control dismissedBoardAnchor;
+        int boardDismissedAt;
+        bool SuppressBoardClick(Control anchor) {
+            return dismissedBoardAnchor==anchor && unchecked(Environment.TickCount-boardDismissedAt)<400;
+        }
         Control boardSettingsOpener;
         Button boardSoundLink;
         SoundPlayer boardPreview;
@@ -84,7 +89,7 @@ namespace OfficeChat {
             } finally { File.Delete(temp); }
         }
 
-        ToggleButton BuildBoardSettings(Grid shell,Grid composer) {
+        ToggleButton BuildBoardSettings() {
             var trigger=new ToggleButton {Width=34,Height=36,Margin=new Thickness(2,0,0,0),Padding=new Thickness(5),
                 VerticalAlignment=VerticalAlignment.Center,Template=ComposerTemplate(typeof(ToggleButton),12,true,false),
                 Background=AeroTheme.Pearl,BorderBrush=ChromeEdge,BorderThickness=new Thickness(1),ToolTip=BoardSettingsTitle};
@@ -94,20 +99,14 @@ namespace OfficeChat {
             speaker.Stroke=Ink;
             trigger.Content=speaker;
 
-            boardSettingsTrigger=trigger;
-            var overlay=new Grid {Background=Tone("#70415A70",SystemColors.ControlDarkBrush),Visibility=Visibility.Collapsed};
-            shell.Children.Add(overlay);
             var content=new StackPanel();
             var scroll=new ScrollViewer {Content=content,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Focusable=false};
-            var panel=new Border {Child=scroll,MaxWidth=700,VerticalAlignment=VerticalAlignment.Center,
-                Margin=new Thickness(14),Padding=new Thickness(16),Background=ActionFace,BorderBrush=ChromeEdge,
-                BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(16)};
+            var panel=new Border {Child=scroll,Padding=new Thickness(16,14,16,16)};
             ComposerId(panel,"BoardSettingsPanel");
             AutomationProperties.SetName(panel,BoardSettingsTitle);
             KeyboardNavigation.SetTabNavigation(panel,KeyboardNavigationMode.Cycle);
             KeyboardNavigation.SetControlTabNavigation(panel,KeyboardNavigationMode.Cycle);
-            overlay.Children.Add(panel);
 
             var header=new DockPanel {Margin=new Thickness(0,0,0,14)};
             content.Children.Add(header);
@@ -117,7 +116,7 @@ namespace OfficeChat {
             DockPanel.SetDock(close,Dock.Right);
             header.Children.Add(close);
             var title=ComposerLabel(BoardSettingsTitle,Ink);
-            title.FontSize=20;
+            title.FontSize=16;
             title.FontWeight=FontWeights.SemiBold;
             title.VerticalAlignment=VerticalAlignment.Center;
             header.Children.Add(title);
@@ -145,26 +144,47 @@ namespace OfficeChat {
             columns.Children.Add(boardSoundPads);
             refreshBoardSound(BoardSound);
 
+            Border popupFrame;
+            boardSettingsPopup=CreatePickerPopup(panel,trigger,out popupFrame);
+            boardSettingsPopup.Closed+=delegate {
+                Control opener=boardSettingsOpener;
+                if (opener!=null && Mouse.LeftButton==MouseButtonState.Pressed &&
+                    new Rect(opener.RenderSize).Contains(Mouse.GetPosition(opener))) {
+                    dismissedBoardAnchor=opener;
+                    boardDismissedAt=Environment.TickCount;
+                }
+                trigger.IsChecked=false;
+                boardSettingsOpener=null;
+                StopBoardPreview();
+            };
+            panel.PreviewKeyDown+=delegate(object sender,KeyEventArgs e) {
+                if (e.Key==Key.Escape) {
+                    Control opener=boardSettingsOpener;
+                    trigger.IsChecked=false;
+                    if (opener!=null) opener.Focus();
+                    e.Handled=true;
+                }
+            };
             trigger.Checked+=delegate {
                 if (boardSettingsOpener==null) boardSettingsOpener=trigger;
-                overlay.Visibility=Visibility.Visible;
-                composer.IsEnabled=false;
+                if (SuppressBoardClick(boardSettingsOpener)) {
+                    boardSettingsOpener=null;
+                    trigger.IsChecked=false;
+                    return;
+                }
+                double scale=Math.Max(1,AeroCaption.UiScale);
+                panel.Width=Math.Min(550,Math.Max(260,Math.Min(composerWindow.ActualWidth-28,SystemParameters.WorkArea.Width/scale-28)));
+                panel.MaxHeight=Math.Max(120,SystemParameters.WorkArea.Height/scale-36);
+                boardSettingsPopup.PlacementTarget=boardSettingsOpener;
+                boardSettingsPopup.IsOpen=true;
+                Motion.Appear(popupFrame,0.84,0,-10,new Point(0.1,0),Motion.Bubble,true,true);
                 volume.Focus();
             };
-            trigger.Unchecked+=delegate {
-                StopBoardPreview();
-                overlay.Visibility=Visibility.Collapsed;
-                composer.IsEnabled=true;
-                if (boardSettingsOpener==null || !boardSettingsOpener.Focus()) trigger.Focus();
-                boardSettingsOpener=null;
+            trigger.Unchecked+=delegate { boardSettingsPopup.IsOpen=false; };
+            composerWindow.IsVisibleChanged+=delegate {
+                if (!composerWindow.IsVisible) trigger.IsChecked=false;
             };
-            overlay.MouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs e) {
-                if (e.OriginalSource==overlay) {trigger.IsChecked=false; e.Handled=true;}
-            };
-            overlay.PreviewKeyDown+=delegate(object sender,KeyEventArgs e) {
-                if (e.Key==Key.Escape) { trigger.IsChecked=false; e.Handled=true; }
-            };
-            composerWindow.Closing+=delegate { if (trigger.IsChecked==true) trigger.IsChecked=false; };
+            composerWindow.Closing+=delegate { trigger.IsChecked=false; };
             return trigger;
         }
 

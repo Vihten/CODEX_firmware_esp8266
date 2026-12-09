@@ -18,6 +18,8 @@ def verify(package, screenshot, narrow_screenshot=None):
     ps = ["powershell.exe", "-NoProfile", "-STA", "-ExecutionPolicy", "RemoteSigned"]
     env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
     options = dict(env=env, creationflags=subprocess.CREATE_NO_WINDOW)
+    subprocess.run(ps + ["-File", str(HERE / "test_wpf_office_map_cell.ps1"),
+                         "-PackageDirectory", str(package)], check=True, **options)
     with tempfile.TemporaryDirectory(prefix="wpf-map-") as temp, ExitStack() as cleanup:
         base = Path(temp)
         install = base / "package"

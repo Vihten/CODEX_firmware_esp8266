@@ -100,7 +100,7 @@ namespace OfficeChat {
             Motion.BubbleToggle(button);
         }
 
-        void AddEmptyDesk(Grid grid,int col,int row) {
+        Border AddEmptyDesk(Grid grid,int col,int row) {
             var block=new Border {Margin=new Thickness(6),CornerRadius=new CornerRadius(16),
                 Background=new SolidColorBrush(Color.FromArgb(70,255,255,255)),
                 BorderBrush=new SolidColorBrush(Color.FromArgb(120,255,255,255)),BorderThickness=new Thickness(1),
@@ -108,6 +108,48 @@ namespace OfficeChat {
             AutomationProperties.SetName(block,"Вільний стіл");
             Grid.SetColumn(block,col); Grid.SetRow(block,row);
             grid.Children.Add(block);
+            return block;
+        }
+
+        void AddGreyCatDesk(Grid grid,int col,int row) {
+            var desk=AddEmptyDesk(grid,col,row);
+            desk.IsEnabled=false;
+            ComposerId(desk,"GreyCatDesk");
+            AutomationProperties.SetName(desk,"Грей");
+
+            var picture=new DrawingGroup();
+            var outline=FrozenBrush(Color.FromRgb(56,55,56));
+            var coat=new LinearGradientBrush(Color.FromRgb(157,153,150),Color.FromRgb(75,73,73),63);
+            var cheeks=new LinearGradientBrush(Color.FromRgb(125,122,120),Color.FromRgb(83,80,78),75);
+            var ear=FrozenBrush(Color.FromRgb(83,75,74));
+            var amber=FrozenBrush(Color.FromRgb(210,162,74));
+            var glint=FrozenBrush(Color.FromRgb(252,237,204));
+            var line=new Pen(outline,1.45) {StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round,LineJoin=PenLineJoin.Round};
+            var whisker=new Pen(FrozenBrush(Color.FromArgb(155,200,195,185)),0.8);
+            using (var dc=picture.Open()) {
+                dc.DrawEllipse(FrozenBrush(Color.FromArgb(54,59,67,72)),null,new Point(40,65),35,3);
+                // Broad back rising behind a low head, forepaws tucked under the chin.
+                dc.DrawGeometry(coat,line,Geometry.Parse("M5 49 C1 29 14 8 33 5 C54 0 74 11 78 33 C83 51 75 63 60 65 L23 65 Q9 65 5 55 Z"));
+                dc.DrawGeometry(cheeks,line,Geometry.Parse("M9 50 C7 45 10 40 16 42 L41 52 Q57 52 60 58 Q63 65 53 66 L17 65 Q6 65 9 59 Z"));
+                dc.DrawGeometry(coat,line,Geometry.Parse("M11 36 L8 18 Q8 15 11 16 L25 22 Q37 18 47 23 L61 17 Q64 16 63 19 L60 34 C64 44 60 55 51 59 Q38 65 23 60 C11 56 7 49 11 36 Z"));
+                dc.DrawGeometry(ear,null,Geometry.Parse("M11 19 L22 24 L14 30 Z M60 20 L56 30 L50 25 Z"));
+                dc.DrawGeometry(amber,line,Geometry.Parse("M16 37 Q21 36 29 41 Q25 48 19 44 Q16 42 16 37 Z M41 41 Q47 36 54 37 Q53 43 48 45 Q44 46 41 41 Z"));
+                dc.DrawEllipse(outline,null,new Point(23,40.6),2.1,3.1);
+                dc.DrawEllipse(outline,null,new Point(47.2,40.6),2.1,3.1);
+                dc.DrawEllipse(glint,null,new Point(22.3,39.5),0.85,0.85);
+                dc.DrawEllipse(glint,null,new Point(46.6,39.5),0.85,0.85);
+                dc.DrawGeometry(outline,null,Geometry.Parse("M30 48 Q34 46 38 48 L34 52 Z"));
+                dc.DrawGeometry(null,line,Geometry.Parse("M34 51 V54 Q31 56 28 54 M34 54 Q37 56 40 54 M21 64 Q21 60 24 60 M46 65 Q48 61 51 61"));
+                dc.DrawGeometry(null,whisker,Geometry.Parse("M25 50 Q16 47 6 47 M25 52 Q15 52 7 55 M43 50 Q52 46 63 46 M43 52 Q55 51 64 54"));
+            }
+            picture.Freeze();
+            var portrait=new Image {Source=new DrawingImage(picture),Width=77,Height=68,Stretch=Stretch.Uniform};
+            var name=ComposerLabel("Грей",Ink);
+            name.FontSize=17; name.FontWeight=FontWeights.SemiBold;
+            name.TextAlignment=TextAlignment.Center; name.Margin=new Thickness(0,6,0,0);
+            var face=new StackPanel {HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
+            face.Children.Add(portrait); face.Children.Add(name);
+            desk.Child=face;
         }
 
         void BuildOfficeMap(DockPanel footer) {
@@ -133,9 +175,8 @@ namespace OfficeChat {
             grid.RowDefinitions.Add(new RowDefinition {Height=new GridLength(150)});
             // The board hangs on the front wall, centred above the whole room.
             AddMapDesk(grid,"Табло",0,0,7,1);
-            // Desks nobody uses right now stay on the plan as quiet empty blocks.
             AddEmptyDesk(grid,0,1);
-            AddEmptyDesk(grid,1,1);
+            AddGreyCatDesk(grid,1,1);
             AddMapDesk(grid,"Влад",0,2,1,1);
             AddMapDesk(grid,"Олексій",1,2,1,1);
             AddMapDesk(grid,"Нестор",3,1,1,1);

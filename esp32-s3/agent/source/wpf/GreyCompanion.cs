@@ -63,6 +63,21 @@ namespace OfficeChat {
         FrameworkElement greyNoticeCard;
         bool greyNoticePending, greyNoticeOwn;
 
+        // Hands-on play: carrying Grey by the scruff and feeding him from the treat pouch.
+        sealed class GreySnack {
+            public GreyTreatLayer.Treat Art;
+            public FrameworkElement Source; // the element it lies on; null for the floor
+            public double Offset, Speed, TargetX, Age;
+            public bool Hand, Landed, Eaten, Skip;
+        }
+        GreyTreatLayer greyTreats;
+        readonly List<GreySnack> greySnacks=new List<GreySnack>();
+        GreySnack greyHandSnack, greyGoal;
+        Rect greyPouch=Rect.Empty;
+        bool greyHeld, greyPressed, greyFloorOpen=true;
+        Point greyPress, greyCarry, greyCarryLast;
+        double greySwing, greySwingSpeed, greyFull, greyFollowReady, greyPouchLift;
+
         FrameworkElement WithGreySurface(FrameworkElement content,Window owner,int priority) {
             var grid=new Grid();
             grid.Children.Add(content);
@@ -96,6 +111,38 @@ namespace OfficeChat {
                 SelectGreySurface();
             };
             layer.IsVisibleChanged+=delegate { SelectGreySurface(); };
+            // The layer itself never takes clicks. Presses are only watched on their way down the
+            // host: a plain click still reaches whatever lies under Grey, a drag picks him up.
+            host.PreviewMouseLeftButtonDown+=(sender,e)=>{
+                if (greyActive!=surface || !greyMotion) return;
+                if (!GreyPress(e.GetPosition(layer))) return;
+                host.CaptureMouse();
+                e.Handled=true;
+                RenderGreyPose(greyTime.Elapsed.TotalSeconds);
+            };
+            host.PreviewMouseMove+=(sender,e)=>{
+                if (greyActive!=surface || !greyPressed && !greyHeld && greyHandSnack==null) return;
+                var point=e.GetPosition(layer);
+                if (e.LeftButton!=MouseButtonState.Pressed) {
+                    GreyRelease(point);
+                    if (host.IsMouseCaptured) host.ReleaseMouseCapture();
+                    return;
+                }
+                if (!GreyDrag(point)) return;
+                if (!host.IsMouseCaptured) host.CaptureMouse();
+                RenderGreyPose(greyTime.Elapsed.TotalSeconds);
+            };
+            host.PreviewMouseLeftButtonUp+=(sender,e)=>{
+                if (greyActive!=surface) return;
+                bool mine=GreyRelease(e.GetPosition(layer));
+                if (host.IsMouseCaptured) host.ReleaseMouseCapture();
+                if (mine) e.Handled=true;
+            };
+            host.LostMouseCapture+=(sender,e)=>{
+                // A child losing capture to the host bubbles here too; only a real loss drops him.
+                if (greyActive!=surface || Mouse.Captured==host) return;
+                if (greyHeld || greyHandSnack!=null) GreyRelease(greyCarry);
+            };
             layer.SizeChanged+=delegate { if (greyActive==surface) { greyScanAt=-1; RenderGreyPose(greyTime.Elapsed.TotalSeconds); } };
             host.Children.Add(layer);
         }
@@ -110,7 +157,11 @@ namespace OfficeChat {
                     item.Priority!=best.Priority ? item.Priority>best.Priority : item.Activation>best.Activation)) best=item;
             }
             if (best!=greyActive) {
-                if (greyActive!=null) greyActive.Layer.Children.Remove(greySprite);
+                GreyDropEverything();
+                if (greyActive!=null) {
+                    greyActive.Layer.Children.Remove(greySprite);
+                    greyActive.Layer.Children.Remove(greyTreats);
+                }
                 greyActive=best;
                 greyPlaced=false;
                 if (best!=null) {
@@ -121,8 +172,10 @@ namespace OfficeChat {
                         greySprite=new GreyCompanionSprite {Width=68,Height=54,Focusable=false,IsHitTestVisible=false,RenderTransform=transform};
                         greyTimer=new DispatcherTimer(DispatcherPriority.Background);
                         greyTimer.Tick+=delegate {RenderGreyPose(greyTime.Elapsed.TotalSeconds);};
+                        greyTreats=new GreyTreatLayer();
                     }
                     best.Layer.Children.Add(greySprite);
+                    best.Layer.Children.Add(greyTreats);
                 }
             }
             greyMotion=best!=null && Motion.Enabled;
@@ -163,7 +216,7 @@ namespace OfficeChat {
             double width=GreyWidth(), height=GreyHeight(), feet=GreyFeetOffset();
             bool wasMap=greyOnMap;
             greyOnMap=greyActive.Priority==1 && officeMap!=null && officeMap.IsVisible && greyHomePortrait!=null;
-            if (wasMap!=greyOnMap) greyPlaced=false;
+            if (wasMap!=greyOnMap) { greyPlaced=false; GreyDropEverything(); }
             // In a conversation the message pane is the stage. Its header, composer,
             // navigation rail and attachment controls all lie outside these bounds.
             Rect stage=new Rect(0,0,layer.ActualWidth,layer.ActualHeight);
@@ -206,24 +259,32 @@ namespace OfficeChat {
                 greyFeet=greyFloor.Y;
                 greyPlaced=false;
                 greyFade=1;
+                GreyDropEverything();
+                greyPouch=Rect.Empty;
+                greyTreats.PouchShown=false;
+                greyTreats.Refresh();
                 ApplyGreyFrame("rest",.5,false,0,0,0);
                 return;
             }
             double dt=greyLast<0 ? 0 : GreyClamp(seconds-greyLast,0,.1);
             greyLast=seconds;
             greyClock+=dt;
-            if (!greyPlaced) PlaceGrey();
+            if (!greyPlaced) { if (greyHeld) greyPlaced=true; else PlaceGrey(); }
             if (greyScanAt<0 || greyClock>=greyScanAt) ScanGreyLedges();
             ReadGreyPointer(dt);
             StepGrey(dt);
+            StepGreySnacks(dt);
+            UpdateGreyPouch(dt);
             greyX=GreyClamp(greyX,stage.Left,stage.Right-width);
             greyFeet=GreyClamp(greyFeet,stage.Top+feet,greyFloor.Y);
             greyRelX=stage.Width>width ? (greyX-stage.Left)/(stage.Width-width) : .5;
             string pose; double phase;
             GreyPoseNow(out pose,out phase);
             ApplyGreyFrame(pose,phase,greyRight,greyLook,greyHearts,greyClock);
-            bool busy=greyMove!=null || greyAct=="swat" || greyAct=="stretch" || greyAct=="catch" || greyAct=="land" || greyHearts>0 || greyPointerIn;
-            double ms=greyAtDesk ? 250 : busy ? 40 : greyAct=="sleep" || greyAct=="loaf" ? 110 : 66;
+            bool busy=greyMove!=null || greyAct=="swat" || greyAct=="stretch" || greyAct=="catch" || greyAct=="land" || greyHearts>0 || greyPointerIn ||
+                greyAct=="eat" || greyAct=="beg" || greyAct=="wiggle" || greyAct=="roll" || greyAct=="peek" || greyAct=="emerge";
+            foreach (var snack in greySnacks) if (!snack.Landed) { busy=true; break; }
+            double ms=greyHeld || greyHandSnack!=null ? 33 : greyAtDesk ? 250 : busy ? 40 : greyAct=="sleep" || greyAct=="loaf" ? 110 : 66;
             // A chat left in the background still lives, just at a calmer frame rate.
             if (!greyActive.Owner.IsActive && !greyPointerIn) ms=Math.Max(ms,greyMove!=null ? 66 : 125);
             var interval=TimeSpan.FromMilliseconds(ms);
@@ -240,10 +301,12 @@ namespace OfficeChat {
             if (greyAtDesk) return;
             greySprite.Pose(pose,phase,right,look,hearts,clock);
             greySprite.Opacity=greyFade;
-            if (greyMotion && greyMove==null && greyAct=="emerge") {
+            if (greyMotion && greyMove==null && (greyAct=="emerge" || greyAct=="peek")) {
                 // Rising from behind the element: everything below its top edge stays hidden.
                 double a=Math.Min(1,greyActTime/greyActLength), eased=1-(1-a)*(1-a)*(1-a);
                 double sink=(1-eased)*GreyHeight();
+                // Peeking is the reverse game: duck down until only ears and eyes show, then pop back up.
+                if (greyAct=="peek") sink=.5*GreyHeight()*GreyClamp(Math.Min(greyActTime/.45,(greyActLength-greyActTime)/.3),0,1);
                 greyPosition.Y+=sink;
                 greySprite.Clip=new RectangleGeometry(new Rect(-40,-60,150,60+GreyCompanionSprite.Floor-sink/greyScale.ScaleX+1));
             } else if (greySprite.Clip!=null) greySprite.Clip=null;
@@ -288,6 +351,7 @@ namespace OfficeChat {
         void GreyEnterThread() {
             if (greyActive==null || greyActive.Priority!=1) return;
             greyPlaced=false;
+            GreyDropEverything();
         }
 
         IEnumerable<FrameworkElement> GreyCandidates() {
@@ -344,7 +408,8 @@ namespace OfficeChat {
             greyFloor.Left=greyShelf.IsEmpty ? stage.Left+2 : Math.Max(stage.Left+2,greyShelf.Left+12);
             greyFloor.Right=greyShelf.IsEmpty ? stage.Right-2 : Math.Min(stage.Right-2,greyShelf.Right-12);
             var clear=GreyClearSpan(boxes,null,greyFloor.Left,greyFloor.Right,greyFloor.Y-feet,greyFloor.Y+GreyHeight()-feet);
-            if (clear.Value-clear.Key>=width*1.2) { greyFloor.Left=clear.Key; greyFloor.Right=clear.Value; }
+            greyFloorOpen=clear.Value-clear.Key>=width*1.2;
+            if (greyFloorOpen) { greyFloor.Left=clear.Key; greyFloor.Right=clear.Value; }
             greyLedges.Clear();
             greyLedges.Add(greyFloor);
             foreach (var pair in boxes) {
@@ -425,7 +490,14 @@ namespace OfficeChat {
             var near=new Rect(greyX-8,greyFeet-feet-8,width+16,height+16);
             // Under the pointer Grey turns see-through so text stays readable, unless he is being petted.
             double fade=greyPointerIn && near.Contains(greyPointer) ? (greyHearts>.3 ? .8 : .35) : 1;
+            // While he is carried, fed or eating he stays solid: the user is looking right at him.
+            if (greyHeld || greyHandSnack!=null || greyAct=="eat") { fade=1; greyHover=0; }
             greyFade+=(fade-greyFade)*Math.Min(1,dt*9);
+        }
+
+        Rect GreyBody() {
+            double width=GreyWidth(), height=GreyHeight(), feet=GreyFeetOffset();
+            return new Rect(greyX+width*.1,greyFeet-feet+height*.1,width*.8,height*.8);
         }
 
         Point GreyHead() {
@@ -447,6 +519,8 @@ namespace OfficeChat {
             double width=GreyWidth();
             bool asleep=greyAct=="sleep";
             greyEnergy=GreyClamp(greyEnergy+dt*(asleep ? .03 : greyAct=="loaf" ? .008 : greyMove!=null ? -.012 : -.004),0,1);
+            greyFull=Math.Max(0,greyFull-dt/50);
+            if (greyHeld) { StepGreyHeld(dt); return; }
             if (greyMove==null && greyPath.Count==0) {
                 // The bubble may have scrolled away or shrunk under Grey's feet.
                 if (!TrackGreyLedge(greyOn)) FallGrey();
@@ -462,7 +536,8 @@ namespace OfficeChat {
                 }
             }
             if (greyNoticePending) ReactGreyToMessage();
-            ReactGreyToPointer(dt);
+            // Order of interest: a treat beats petting, which beats pointer games.
+            if (!ReactGreyToSnacks(dt)) ReactGreyToPointer(dt);
             if (greyMove!=null || greyPath.Count>0) { AdvanceGreyMove(dt); }
             else {
                 greyActTime+=dt;
@@ -471,7 +546,8 @@ namespace OfficeChat {
             // The head follows the pointer when it is near, the composer while typing,
             // and otherwise glances around now and then.
             var head=GreyHead();
-            if (greyPointerIn && (greyPointer-head).Length<260 && !asleep) {
+            if (greyHandSnack!=null && !asleep) greyLookGoal=GreyClamp((greyHandSnack.Art.At.Y-head.Y)/90,-1,1);
+            else if (greyPointerIn && (greyPointer-head).Length<260 && !asleep) {
                 greyLookGoal=GreyClamp((greyPointer.Y-head.Y)/90,-1,1);
                 if (GreyIdle() && greyClock>=greyTurnReady && Math.Abs(greyPointer.X-head.X)>30 && (greyPointer.X>head.X)!=greyRight) {
                     greyRight=!greyRight; greyTurnReady=greyClock+.9;
@@ -489,6 +565,7 @@ namespace OfficeChat {
         void ReactGreyToPointer(double dt) {
             if (!greyPointerIn || greyAtDesk) return;
             if (greyAct=="sleep" && greyHover>1.2) { greyHover=0; greyNext="sit"; StartGreyAct("stretch",1.6); return; }
+            if (greyAct=="roll" || greyAct=="peek" || greyAct=="wiggle" || greyAct=="eat" || greyAct=="beg") return;
             // Parked under the pointer for a while: Grey politely moves out of the way.
             if (greyHover>3.4 && GreyIdle()) { greyHover=0; greyHearts=0; if (!WanderGrey(true)) StartGreyAct("sit",1); return; }
             if (!GreyIdle() || greyAct=="loaf") return;
@@ -537,9 +614,21 @@ namespace OfficeChat {
             string next=greyNext;
             greyNext=null;
             if (greyAct=="desk") { SettleGreyAtDesk(); greyAtDesk=false; StartGreyAct("stretch",1.6); greyNext="sit"; return; }
+            if (greyAct=="eat") { FinishGreyMeal(); return; }
+            if (greyAct=="wiggle") {
+                // The pounce the wiggle was winding up for.
+                var on=greyOn ?? greyFloor;
+                double leap=GreyClamp(greyX+(greyRight ? 1 : -1)*GreyRandom(42,72),on.Left,on.Right-GreyWidth());
+                greyPath.Clear();
+                QueueGrey("jump",new Point(greyX,greyFeet),new Point(leap,on.Y),on);
+                greyNext=greyRandom.NextDouble()<.5 ? "sit" : null;
+                return;
+            }
+            if (greyAct=="beg" && next==null) next="sit";
             if ((greyAct=="sleep" || greyAct=="loaf") && greyRandom.NextDouble()<.7) { StartGreyAct("stretch",1.6); return; }
             if (next=="swat") { greySwatReady=greyClock+.8; StartGreyAct("swat",.5); greyNext="sit"; return; }
             if (next=="desk") { greyAtDesk=true; StartGreyAct("desk",GreyRandom(10,24)); return; }
+            if (next=="climb") { if (!ClimbGrey()) StartGreyAct("sit",GreyRandom(2,4)); return; }
             if (next!=null) { StartGreyAct(next,next=="perk" ? GreyRandom(1.6,2.8) : GreyRandom(2.5,6)); return; }
             ChooseGreyAct();
         }
@@ -553,8 +642,12 @@ namespace OfficeChat {
             options.Add(new KeyValuePair<string,double>("wander",5+16*greyEnergy));
             if (greyLedges.Count>1) {
                 options.Add(new KeyValuePair<string,double>("explore",4+22*greyEnergy));
-                options.Add(new KeyValuePair<string,double>("climb",6+14*greyEnergy));
+                options.Add(new KeyValuePair<string,double>("climb",8+18*greyEnergy));
             }
+            // Mischief: a pounce at nothing, a roll on his back, hide-and-peek behind his own ledge.
+            options.Add(new KeyValuePair<string,double>("wiggle",2+8*greyEnergy));
+            options.Add(new KeyValuePair<string,double>("roll",2+3*greyEnergy));
+            if (!greyOnMap) options.Add(new KeyValuePair<string,double>("peek",3+3*greyEnergy));
             if (greyFeet-GreyFeetOffset()-greyStage.Top>40) options.Add(new KeyValuePair<string,double>("catch",3+8*greyEnergy));
             if (greyOnMap && greyDeskInView) options.Add(new KeyValuePair<string,double>("home",7));
             for (int attempt=0;attempt<4;attempt++) {
@@ -570,9 +663,23 @@ namespace OfficeChat {
                     case "loaf": StartGreyAct("loaf",GreyRandom(7,16)); return;
                     case "sleep": StartGreyAct("sleep",GreyRandom(16,42)); return;
                     case "catch": StartGreyAct("catch",3.6); return;
+                    case "roll": StartGreyAct("roll",GreyRandom(2.8,4.6)); return;
+                    case "peek": StartGreyAct("peek",GreyRandom(2.6,4)); return;
+                    case "wiggle": {
+                        var on=greyOn ?? greyFloor;
+                        double room=on.Right-on.Left-GreyWidth();
+                        if (room<34) break;
+                        greyRight=on.Right-GreyWidth()-greyX>greyX-on.Left;
+                        StartGreyAct("wiggle",GreyRandom(.9,1.4));
+                        return;
+                    }
                     case "wander": if (WanderGrey(false)) return; break;
                     case "explore": if (ExploreGrey()) return; break;
-                    case "climb": if (ClimbGrey()) return; break;
+                    case "climb":
+                        if (ClimbGrey()) return;
+                        // Nothing higher within reach from up here: back down to the rim for a fresh ascent.
+                        if (greyOn!=null && greyOn!=greyFloor && GoGrey(greyFloor,GreyRandom(greyFloor.Left,Math.Max(greyFloor.Left,greyFloor.Right-GreyWidth())),"walk")) { greyNext="climb"; return; }
+                        break;
                     case "home": if (HomeGrey()) return; break;
                 }
             }
@@ -690,11 +797,11 @@ namespace OfficeChat {
             if (rise<40 || target.Source==null) return false;
             var box=GreyBounds(target.Source);
             if (box.IsEmpty) return false;
-            // Upright, Grey's body is a narrow column (art x 24..44) that should hug the bubble's side;
+            // Upright, Grey's body is a column (art x 22..46) that should hug the bubble's side;
             // his middle must still stand on the current ledge, which stops short of the bubble above.
             double scale=greyScale.ScaleX;
             double low=Math.Max(current.Left-width/2,greyStage.Left), high=Math.Min(current.Right-width/2,greyStage.Right-width);
-            double fromLeft=box.Left-44*scale, fromRight=box.Right-24*scale;
+            double fromLeft=box.Left-46*scale, fromRight=box.Right-22*scale;
             bool leftOk=fromLeft>=low-2 && fromLeft<=high+2, rightOk=fromRight>=low-2 && fromRight<=high+2;
             if (!leftOk && !rightOk) return false;
             bool useLeft=leftOk && (!rightOk || Math.Abs(fromLeft-greyX)<=Math.Abs(fromRight-greyX));
@@ -793,13 +900,352 @@ namespace OfficeChat {
             if (greyOn==null) greyOn=greyFloor;
             string next=greyNext;
             greyNext=null;
-            if (move.Kind=="fall" || move.Kind=="jump") { greyNext=next=="land" ? null : next; StartGreyAct("land",.3); return; }
+            if (move.Kind=="fall" || move.Kind=="jump") {
+                greyNext=next=="land" ? null : next;
+                if (next=="eat" && greyGoal!=null && greySnacks.Contains(greyGoal)) { GreyStartEating(greyGoal); return; }
+                StartGreyAct("land",.3);
+                return;
+            }
             if (next=="desk") { greyAtDesk=true; StartGreyAct("desk",GreyRandom(10,24)); return; }
             if (next=="swat") { greySwatReady=greyClock+.8; StartGreyAct("swat",.5); greyNext="sit"; return; }
+            if (next=="eat") { if (greyGoal!=null && greySnacks.Contains(greyGoal)) GreyStartEating(greyGoal); else StartGreyAct("perk",1.4); return; }
+            if (next=="climb") { if (!ClimbGrey()) StartGreyAct("sit",GreyRandom(2,4)); return; }
             if (next!=null && next!="land") { StartGreyAct(next,next=="perk" ? GreyRandom(1.6,2.8) : next=="loaf" ? GreyRandom(6,14) : GreyRandom(2.5,6)); return; }
             ChooseGreyAct();
         }
 
+        // ---- Carrying -------------------------------------------------------------------
+        // Press, drag and release arrive in the layer's coordinates from the host's mouse events
+        // (and straight from the fixtures). Press returns true only when it took the click itself.
+        bool GreyPress(Point point) {
+            greyPressed=false;
+            if (!greyMotion || greyActive==null || greyHeld || greyHandSnack!=null) return false;
+            greyCarry=greyCarryLast=point;
+            if (!greyPouch.IsEmpty) {
+                var grab=greyPouch;
+                grab.Inflate(5,5);
+                if (grab.Contains(point)) { GreyPullSnack(point); return true; }
+            }
+            if (greyAtDesk || greyActive.Priority>2 || greyAct=="emerge") return false;
+            if (GreyBody().Contains(point)) { greyPressed=true; greyPress=point; }
+            return false;
+        }
+
+        // True while Grey or a treat is in the user's hand.
+        bool GreyDrag(Point point) {
+            greyCarry=point;
+            if (greyHandSnack!=null) { greyHandSnack.Art.At=GreyHandPoint(point); greyTreats.Refresh(); return true; }
+            if (greyHeld) return true;
+            if (!greyPressed || (point-greyPress).Length<=5) return false;
+            // Picked up by the scruff.
+            greyPressed=false;
+            greyHeld=true;
+            greyPath.Clear();
+            greyMove=null;
+            greyOn=null;
+            greyGoal=null;
+            greyNext=null;
+            greyAtDesk=false;
+            greyCarryLast=point;
+            greySwing=greySwingSpeed=0;
+            greyHearts=0;
+            greyFade=1;
+            StartGreyAct("held",1e9);
+            return true;
+        }
+
+        bool GreyRelease(Point point) {
+            bool mine=greyHeld || greyHandSnack!=null;
+            greyPressed=false;
+            if (greyHandSnack!=null) {
+                var snack=greyHandSnack;
+                greyHandSnack=null;
+                snack.Art.At=GreyHandPoint(point);
+                GreyDropSnack(snack);
+            }
+            if (greyHeld) {
+                greyCarry=point;
+                StepGreyHeld(0);
+                greyHeld=false;
+                double width=GreyWidth();
+                greyX=GreyClamp(greyX,greyStage.Left,greyStage.Right-width);
+                greyFeet=GreyClamp(greyFeet,greyStage.Top+GreyFeetOffset(),greyFloor.Y);
+                StartGreyAct("land",.3);
+                FallGrey();
+                // Set down, he washes the indignity off.
+                greyNext="groom";
+                if (greyPath.Count==0) { greyFeet=(greyOn ?? greyFloor).Y; greyNext="groom"; }
+            }
+            return mine;
+        }
+
+        Point GreyHandPoint(Point point) {
+            return new Point(GreyClamp(point.X,greyStage.Left+4,greyStage.Right-4),GreyClamp(point.Y,greyStage.Top+4,greyFloor.Y-4));
+        }
+
+        void StepGreyHeld(double dt) {
+            double scale=greyScale.ScaleX;
+            double grab=greyRight ? GreyCompanionSprite.Scruff.X : 68-GreyCompanionSprite.Scruff.X;
+            greyX=greyCarry.X-grab*scale;
+            greyFeet=greyCarry.Y+(GreyCompanionSprite.Floor-GreyCompanionSprite.Scruff.Y)*scale;
+            if (dt>0) {
+                // He swings from the hand like a furry pendulum.
+                double speed=(greyCarry.X-greyCarryLast.X)/dt*(greyRight ? 1 : -1);
+                double want=GreyClamp(speed*.06,-26,26);
+                greySwingSpeed+=((want-greySwing)*70-greySwingSpeed*7)*dt;
+                greySwing=GreyClamp(greySwing+greySwingSpeed*dt,-28,28);
+                greyCarryLast=greyCarry;
+            }
+            greyActTime+=dt;
+            greyHearts=Math.Max(0,greyHearts-dt);
+            greyLook+=(0-greyLook)*Math.Min(1,dt*5);
+            greyHover=0;
+            greyFade=1;
+        }
+
+        // Anything in hand or on the floor goes away: surface changes, still mode, a new conversation.
+        void GreyDropEverything() {
+            bool busy=greyHeld || greyAct=="held" || greyAct=="eat" || greyAct=="beg";
+            greyHeld=greyPressed=false;
+            greyHandSnack=greyGoal=null;
+            greySnacks.Clear();
+            if (greyTreats!=null && greyTreats.Treats.Count>0) { greyTreats.Treats.Clear(); greyTreats.Refresh(); }
+            if (busy) { greyNext=null; StartGreyAct("sit",1); }
+        }
+
+        // ---- Treats ---------------------------------------------------------------------
+        void GreyPullSnack(Point point) {
+            var snack=new GreySnack {Hand=true,Art=new GreyTreatLayer.Treat {At=GreyHandPoint(point),Kind=greyRandom.Next(GreyTreatLayer.Kinds)}};
+            // A handful at most lies around; the oldest crumbs are swept away.
+            for (int i=0;i<greySnacks.Count && greySnacks.Count>=5;i++) {
+                var old=greySnacks[i];
+                if (old==greyGoal || old.Eaten) continue;
+                greySnacks.RemoveAt(i);
+                greyTreats.Treats.Remove(old.Art);
+                i--;
+            }
+            greySnacks.Add(snack);
+            greyTreats.Treats.Add(snack.Art);
+            greyHandSnack=snack;
+            greyTreats.Refresh();
+        }
+
+        void GreyRemoveSnack(GreySnack snack) {
+            greySnacks.Remove(snack);
+            greyTreats.Treats.Remove(snack.Art);
+            if (greyGoal==snack) greyGoal=null;
+            greyTreats.Refresh();
+        }
+
+        // Let go: back into the pouch, straight into his mouth, or down onto whatever lies below.
+        void GreyDropSnack(GreySnack snack) {
+            snack.Hand=false;
+            var at=snack.Art.At;
+            if (!greyPouch.IsEmpty && greyPouch.Contains(at)) { GreyRemoveSnack(snack); return; }
+            if (GreyCanEat() && (at-GreyHead()).Length<GreyWidth()*.42) { GreyStartEating(snack); return; }
+            GreyLedge under=null;
+            foreach (var ledge in greyLedges)
+                if (ledge.Source!=null && ledge.Y>at.Y+2 && ledge.Left-6<=at.X && at.X<=ledge.Right+6 && (under==null || ledge.Y<under.Y)) under=ledge;
+            snack.Landed=false;
+            snack.Speed=0;
+            if (under!=null) {
+                snack.Source=under.Source;
+                snack.TargetX=GreyClamp(at.X,under.Left+5,under.Right-5);
+            } else {
+                snack.Source=null;
+                snack.TargetX=GreyClamp(at.X,greyFloor.Left+5,greyFloor.Right-5);
+            }
+        }
+
+        bool GreyCanEat() {
+            return !greyHeld && !greyAtDesk && greyFull<4 && greyMove==null && greyPath.Count==0 &&
+                (greyAct=="sit" || greyAct=="perk" || greyAct=="groom" || greyAct=="loaf" || greyAct=="beg" || greyAct=="catch" || greyAct=="roll" || greyAct=="land");
+        }
+
+        void GreyStartEating(GreySnack snack) {
+            greyGoal=snack;
+            snack.Hand=false;
+            snack.Eaten=true;
+            snack.Landed=true;
+            double dx=snack.Art.At.X-(greyX+GreyWidth()/2);
+            if (Math.Abs(dx)>4) greyRight=dx>0;
+            greyNext=null;
+            greyPath.Clear();
+            greyMove=null;
+            StartGreyAct("eat",1.8);
+        }
+
+        void FinishGreyMeal() {
+            if (greyGoal!=null) GreyRemoveSnack(greyGoal);
+            greyGoal=null;
+            greyFull+=1;
+            greyHearts=1;
+            greyEnergy=GreyClamp(greyEnergy+.08,0,1);
+            // A full belly calls for a nap in loaf form; otherwise he licks his chops.
+            if (greyFull>=4) StartGreyAct("loaf",GreyRandom(10,18));
+            else StartGreyAct("groom",GreyRandom(1.6,2.6));
+        }
+
+        void StepGreySnacks(double dt) {
+            if (greySnacks.Count==0) return;
+            bool changed=false;
+            double scale=greyScale.ScaleX;
+            for (int i=greySnacks.Count-1;i>=0;i--) {
+                var snack=greySnacks[i];
+                var at=snack.Art.At;
+                if (snack.Hand) continue;
+                if (snack.Eaten) {
+                    // In his mouth: it follows the munching head and dwindles.
+                    var lips=greySprite.Lips;
+                    var mouth=new Point(greyX+lips.X*scale,greyFeet-GreyFeetOffset()+lips.Y*scale+2.5);
+                    at.X+=(mouth.X-at.X)*Math.Min(1,dt*12);
+                    at.Y+=(mouth.Y-at.Y)*Math.Min(1,dt*12);
+                    snack.Art.At=at;
+                    snack.Art.Fade=greyAct=="eat" ? GreyClamp(1.25-greyActTime/greyActLength,0,1) : 0;
+                    changed=true;
+                    continue;
+                }
+                var box=Rect.Empty;
+                double land=greyFloor.Y;
+                if (snack.Source!=null) {
+                    box=GreyBounds(snack.Source);
+                    if (box.IsEmpty || box.Top+1>greyFloor.Y || box.Top<greyStage.Top) {
+                        // Its bubble scrolled away: it tumbles to the floor.
+                        snack.Source=null;
+                        snack.Landed=false;
+                        snack.TargetX=GreyClamp(at.X,greyFloor.Left+5,greyFloor.Right-5);
+                    } else land=box.Top+1;
+                }
+                double rest=land-4.5;
+                if (!snack.Landed) {
+                    snack.Speed+=1500*dt;
+                    at.Y+=snack.Speed*dt;
+                    at.X+=(snack.TargetX-at.X)*Math.Min(1,dt*8);
+                    snack.Art.Turn+=dt*260;
+                    if (at.Y>=rest) {
+                        at.Y=rest;
+                        at.X=snack.TargetX;
+                        snack.Landed=true;
+                        snack.Art.Turn=0;
+                        if (snack.Source!=null) snack.Offset=at.X-box.Left;
+                    }
+                    snack.Art.At=at;
+                    changed=true;
+                    continue;
+                }
+                var settled=new Point(snack.Source!=null ? box.Left+snack.Offset : GreyClamp(at.X,greyFloor.Left+5,greyFloor.Right-5),rest);
+                if (settled!=at) { snack.Art.At=settled; changed=true; }
+                snack.Age+=dt;
+                if (snack.Age>45 && snack!=greyGoal) {
+                    snack.Art.Fade-=dt;
+                    changed=true;
+                    if (snack.Art.Fade<=0) GreyRemoveSnack(snack);
+                }
+            }
+            if (changed) greyTreats.Refresh();
+        }
+
+        // True while a treat has Grey's attention, so pointer games stay out of the way.
+        bool ReactGreyToSnacks(double dt) {
+            if (greySnacks.Count==0 || greyAtDesk) return false;
+            if (greyAct=="eat") return true;
+            if (greyGoal!=null) {
+                if (greySnacks.Contains(greyGoal) && (greyMove!=null || greyPath.Count>0)) return true;
+                greyGoal=null;
+            }
+            double width=GreyWidth(), scale=greyScale.ScaleX;
+            bool calm=GreyCanEat();
+            var hand=greyHandSnack;
+            if (hand!=null) {
+                if (greyAct=="sleep" && greyFull<4) { greyNext="perk"; StartGreyAct("stretch",1.2); return true; }
+                if (!calm) return greyFull<4;
+                var head=GreyHead();
+                var at=hand.Art.At;
+                double dx=at.X-head.X, dy=at.Y-head.Y;
+                if (Math.Abs(dx)>12 && greyClock>=greyTurnReady && (dx>0)!=greyRight) { greyRight=dx>0; greyTurnReady=greyClock+.5; }
+                if (Math.Sqrt(dx*dx+dy*dy)<width*.4) {
+                    // Close enough: he takes it straight from the hand.
+                    greyHandSnack=null;
+                    GreyStartEating(hand);
+                    return true;
+                }
+                if (Math.Abs(dx)<width*.9 && dy<-8 && dy>-170) {
+                    if (greyAct!="beg") StartGreyAct("beg",1.2);
+                    else greyActLength=Math.Max(greyActLength,greyActTime+.5);
+                } else if (greyClock>=greyFollowReady && Math.Abs(dy)<190 && Math.Abs(dx)>width*.6) {
+                    // He trots along his ledge to stay under the treat.
+                    greyFollowReady=greyClock+.7;
+                    var on=greyOn ?? greyFloor;
+                    double x=GreyClamp(at.X-width/2,on.Left,on.Right-width);
+                    if (Math.Abs(x-greyX)>12 && GoGrey(on,x,"walk")) greyNext="sit";
+                }
+                return true;
+            }
+            if (greyFull>=4) return false;
+            GreySnack best=null;
+            double nearest=Double.MaxValue;
+            foreach (var snack in greySnacks) {
+                if (!snack.Landed || snack.Skip || snack.Eaten || snack.Art.Fade<1) continue;
+                double distance=Math.Abs(snack.Art.At.X-(greyX+width/2))+Math.Abs(snack.Art.At.Y-greyFeet);
+                if (distance<nearest) { nearest=distance; best=snack; }
+            }
+            if (best==null) return false;
+            if (greyAct=="sleep") { greyNext="perk"; StartGreyAct("stretch",1.2); return true; }
+            if (!calm) return false;
+            GreyLedge ledge=greyFloor;
+            if (best.Source!=null) {
+                ledge=null;
+                foreach (var known in greyLedges) if (known.Source==best.Source) { ledge=known; break; }
+            }
+            if (ledge!=null) {
+                bool fromLeft=greyX+width/2<=best.Art.At.X;
+                // In the eating pose his mouth is about 52 art units from the sprite's back edge.
+                double x=GreyClamp(best.Art.At.X-(fromLeft ? 52 : 16)*scale,ledge.Left,ledge.Right-width);
+                var on=greyOn ?? greyFloor;
+                if ((on==ledge || on.Source!=null && on.Source==ledge.Source) && Math.Abs(x-greyX)<2) { GreyStartEating(best); return true; }
+                if (GoGrey(ledge,x,"run")) { greyGoal=best; greyNext="eat"; return true; }
+            }
+            // Out of reach up there: it gets nudged off and falls to the floor.
+            if (best.Source!=null) {
+                best.Source=null;
+                best.Landed=false;
+                best.Speed=0;
+                best.TargetX=GreyClamp(best.Art.At.X,greyFloor.Left+5,greyFloor.Right-5);
+                return true;
+            }
+            best.Skip=true;
+            return false;
+        }
+
+        // The pouch stands on the composer's rim at a free end of the floor, never over a message.
+        void UpdateGreyPouch(double dt) {
+            bool show=greyActive.Priority==1 && !greyOnMap && !greyShelf.IsEmpty && greyFloorOpen &&
+                greyFloor.Right-greyFloor.Left>GreyWidth()*1.5;
+            var pouch=Rect.Empty;
+            if (show) {
+                double edge=Math.Min(greyStage.Right-2,greyShelf.Right-12);
+                bool rightFree=greyFloor.Right>=edge-1, leftFree=greyFloor.Left<=Math.Max(greyStage.Left+2,greyShelf.Left+12)+1;
+                double x=rightFree || !leftFree ? greyFloor.Right-15 : greyFloor.Left+15;
+                pouch=new Rect(x-GreyTreatLayer.PouchSize.Width/2,greyFloor.Y+1-GreyTreatLayer.PouchSize.Height,GreyTreatLayer.PouchSize.Width,GreyTreatLayer.PouchSize.Height);
+            }
+            double lift=0;
+            if (show && greyHandSnack==null && !greyHeld) {
+                var near=pouch;
+                near.Inflate(5,5);
+                if (greyPointerIn && near.Contains(greyPointer)) lift=1;
+            }
+            double eased=greyPouchLift+(lift-greyPouchLift)*Math.Min(1,dt*10);
+            if (Math.Abs(eased-lift)<.02) eased=lift;
+            var at=show ? new Point(pouch.Left+pouch.Width/2,pouch.Bottom) : new Point();
+            if (pouch!=greyPouch || eased!=greyPouchLift || greyTreats.PouchShown!=show) {
+                greyPouch=pouch;
+                greyPouchLift=eased;
+                greyTreats.PouchShown=show;
+                greyTreats.PouchAt=at;
+                greyTreats.PouchLift=eased;
+                greyTreats.Refresh();
+            }
+        }
         void GreyPoseNow(out string pose,out double phase) {
             var move=greyMove;
             if (move!=null) {
@@ -826,6 +1272,12 @@ namespace OfficeChat {
                 case "loaf": pose="rest"; phase=(t/3.4)%1; return;
                 case "perk": pose="perk"; phase=Math.Min(1,t/length); return;
                 case "emerge": pose="sit"; phase=0; return;
+                case "peek": pose="perk"; phase=0; return;
+                case "eat": pose="eat"; phase=(t/1.3)%1; return;
+                case "beg": pose="beg"; phase=(t/.7)%1; return;
+                case "wiggle": pose="wiggle"; phase=(t/1.1)%1; return;
+                case "roll": pose="roll"; phase=(t/1.7)%1; return;
+                case "held": pose="held"; phase=GreyClamp(.5+greySwing/56,0,1); return;
                 case "desk": pose="rest"; phase=.5; return;
                 default: pose="sit"; phase=(t/3)%1; return;
             }

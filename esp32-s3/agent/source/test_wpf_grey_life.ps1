@@ -43,6 +43,7 @@ function Pointer($point) {
 }
 function Act {Field greyAct}
 function Path {,$type.GetField('greyPath',$flags).GetValue($app)}
+function Snacks {,$type.GetField('greySnacks',$flags).GetValue($app)}
 function Moving {$null -ne (Field greyMove) -or (Path).Count -gt 0}
 function Simulate([double]$seconds,[string]$label) {
     $seen=@{}
@@ -140,7 +141,7 @@ try {
         $seen=Simulate ($Minutes*60/3) "$($size[0])x$($size[1])"
         foreach ($k in $seen.Keys) {$all[$k]=1}
     }
-    foreach ($needed in 'sit','groom','loaf','sleep','stretch','catch','emerge','walk','jump') {
+    foreach ($needed in 'sit','groom','loaf','sleep','stretch','catch','emerge','walk','jump','wiggle','roll','peek') {
         Check ($all.ContainsKey($needed)) "Grey never did '$needed' in $Minutes simulated minutes (saw $($all.Keys -join ','))"
     }
     Check ($script:climbs -ge [Math]::Max(2,[int]($Minutes/4))) "Grey climbed only $($script:climbs) times in $Minutes simulated minutes"
@@ -245,7 +246,95 @@ try {
     for ($i=0;$i -lt 100 -and (Moving);$i++) {Tick}
     Check (!(Moving) -and [Math]::Abs((Field greyFeet)-(Field greyOn).Y) -lt .5) 'Grey did not land on something after falling'
     $perch.Visibility='Visible'; Pump
-    'PASS Grey roams bubble ledges within bounds, covers every activity, swats, purrs, wakes, reacts to messages and falls when a bubble goes.'
+
+    # Carrying: a plain click leaves Grey (and the click) alone; a drag lifts him by the scruff.
+    function Seat {
+        for ($i=0;$i -lt 400 -and (Moving);$i++) {Tick}
+        (Path).Clear(); Set-Field greyMove $null
+        $base=Field greyFloor
+        Set-Field greyOn $base; Set-Field greyFeet ([double]$base.Y); Set-Field greyX ([double]$base.Left+10)
+        Set-Field greyRight $true
+        Invoke-Chat StartGreyAct @('sit',[double]60)
+        Tick
+    }
+    for ($i=0;$i -lt 20;$i++) {Tick}
+    Seat
+    $scale=(Field greyScale).ScaleX
+    $body=[Windows.Point]::new((Field greyX)+34*$scale,(Field greyFeet)-22*$scale)
+    Check (!(Invoke-Chat GreyPress @($body))) 'Pressing Grey swallowed the click'
+    Check (!(Invoke-Chat GreyRelease @($body)) -and !(Field greyHeld)) 'A plain click picked Grey up'
+    $null=Invoke-Chat GreyPress @($body)
+    Check (!(Invoke-Chat GreyDrag @([Windows.Point]::new($body.X+3,$body.Y))) -and !(Field greyHeld)) 'A twitch of the mouse picked Grey up'
+    $shelf=@(Field greyLedges) | Where-Object {$_.Source -and $cards -contains $_.Source} | Sort-Object Y | Select-Object -Last 1
+    Check ($shelf) 'Expected a bubble to drop Grey on'
+    $drop=[Windows.Point]::new(($shelf.Left+$shelf.Right)/2,$shelf.Y-70)
+    Check ((Invoke-Chat GreyDrag @($drop)) -and (Field greyHeld) -and (Act) -ceq 'held') 'Dragging did not lift Grey'
+    Tick
+    Check ((Field greySprite).Action -ceq 'held' -and [Math]::Abs((Field greyX)+44*$scale-$drop.X) -lt 1.5) 'A carried Grey does not hang from the hand'
+    $sway=[Windows.Point]::new($drop.X+30,$drop.Y)
+    $null=Invoke-Chat GreyDrag @($sway); Tick
+    $null=Invoke-Chat GreyDrag @($drop); Tick
+    Check (Invoke-Chat GreyRelease @($drop)) 'Letting go of Grey was not handled'
+    Check (!(Field greyHeld) -and (Moving)) 'A released Grey did not fall'
+    for ($i=0;$i -lt 200 -and (Moving);$i++) {Tick}
+    Check ((Field greyOn) -and [object]::ReferenceEquals((Field greyOn).Source,$shelf.Source) -and [Math]::Abs((Field greyFeet)-(Field greyOn).Y) -lt .5) 'Dropped Grey did not land on the bubble below'
+
+    # Feeding: the pouch stands clear of every message and hands out treats.
+    Seat
+    Set-Field greyFull ([double]0)
+    $pouch=Field greyPouch
+    Check (!$pouch.IsEmpty -and (Field greyTreats).PouchShown) 'No treat pouch in the conversation'
+    Check (!(Field greyTreats).IsHitTestVisible) 'The treat layer intercepts clicks'
+    foreach ($card in $cards) {Check (!$pouch.IntersectsWith((Invoke-Chat GreyBounds @($card)))) 'The treat pouch covers a message'}
+    $mouthful=[Windows.Point]::new($pouch.Left+$pouch.Width/2,$pouch.Top+$pouch.Height/2)
+    Check (Invoke-Chat GreyPress @($mouthful)) 'Pressing the pouch did not take a treat'
+    Check ((Field greyHandSnack) -and (Snacks).Count -eq 1) 'No treat came out of the pouch'
+    # Held overhead it makes him beg; at his nose he takes it from the hand.
+    $over=[Windows.Point]::new((Field greyX)+47*$scale,(Field greyFeet)-45*$scale-50)
+    $begged=$false
+    for ($i=0;$i -lt 40 -and !$begged;$i++) {$null=Invoke-Chat GreyDrag @($over); Tick; $begged=(Act) -ceq 'beg'}
+    Check $begged 'A treat overhead did not make Grey beg'
+    for ($i=0;$i -lt 30 -and (Act) -cne 'eat';$i++) {$null=Invoke-Chat GreyDrag @((Invoke-Chat GreyHead)); Tick}
+    Check ((Act) -ceq 'eat' -and !(Field greyHandSnack)) 'Grey did not take the treat from the hand'
+    $null=Invoke-Chat GreyRelease @((Invoke-Chat GreyHead))
+    for ($i=0;$i -lt 80 -and (Act) -ceq 'eat';$i++) {Tick}
+    Check ((Snacks).Count -eq 0 -and (Field greyFull) -gt .9) 'The meal left the treat behind'
+
+    # A treat dropped on the floor: he runs over and eats it.
+    Seat
+    $floor=Field greyFloor
+    $null=Invoke-Chat GreyPress @($mouthful)
+    $far=[Windows.Point]::new([Math]::Min($floor.Right-70,(Field greyX)+260),$floor.Y-80)
+    $null=Invoke-Chat GreyDrag @($far)
+    Check (Invoke-Chat GreyRelease @($far)) 'Dropping a treat was not handled'
+    $ate=$false
+    for ($i=0;$i -lt 500 -and !$ate;$i++) {Tick; $ate=(Act) -ceq 'eat'}
+    Check $ate 'Grey ignored a treat on the floor'
+    for ($i=0;$i -lt 80 -and (Act) -ceq 'eat';$i++) {Tick}
+    Check ((Snacks).Count -eq 0) 'The floor treat was not eaten'
+
+    # A treat dropped over a bubble lands on it; he fetches it from there too.
+    Seat
+    for ($i=0;$i -lt 20;$i++) {Tick}
+    $shelf=@(Field greyLedges) | Where-Object {$_.Source -and $cards -contains $_.Source} | Sort-Object Y | Select-Object -Last 1
+    $null=Invoke-Chat GreyPress @($mouthful)
+    $above=[Windows.Point]::new(($shelf.Left+$shelf.Right)/2,$shelf.Y-40)
+    $null=Invoke-Chat GreyDrag @($above)
+    $null=Invoke-Chat GreyRelease @($above)
+    $snack=(Snacks)[0]
+    Check ([object]::ReferenceEquals($snack.Source,$shelf.Source)) 'A treat dropped over a bubble did not aim for it'
+    for ($i=0;$i -lt 900 -and (Snacks).Count -gt 0;$i++) {Tick}
+    Check ((Snacks).Count -eq 0) "Grey never got the treat on the bubble (act=$(Act))"
+
+    # Full up, he leaves the next one alone.
+    Seat
+    Set-Field greyFull ([double]4.6)
+    $null=Invoke-Chat GreyPress @($mouthful)
+    $null=Invoke-Chat GreyDrag @($far)
+    $null=Invoke-Chat GreyRelease @($far)
+    for ($i=0;$i -lt 120;$i++) {Tick; Check ((Act) -cne 'eat') 'A full Grey kept eating'}
+    Check ((Snacks).Count -eq 1) 'A full Grey still took the treat'
+    'PASS Grey roams bubble ledges within bounds, covers every activity, swats, purrs, wakes, reacts to messages, falls when a bubble goes, can be carried and takes treats from the pouch.'
 } finally {
     if ($window) {Set-Field composerExit $true; $window.Close()}
     [IO.Directory]::Delete($app.Root,$true)

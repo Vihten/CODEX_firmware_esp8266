@@ -127,14 +127,23 @@ namespace OfficeChat {
             AutomationProperties.SetName(desk,"Грей");
 
             var picture=new DrawingGroup();
-            var outline=FrozenBrush(Color.FromRgb(56,55,56));
-            var coat=new LinearGradientBrush(Color.FromRgb(157,153,150),Color.FromRgb(75,73,73),63);
-            var cheeks=new LinearGradientBrush(Color.FromRgb(125,122,120),Color.FromRgb(83,80,78),75);
-            var ear=FrozenBrush(Color.FromRgb(83,75,74));
-            var amber=FrozenBrush(Color.FromRgb(210,162,74));
-            var glint=FrozenBrush(Color.FromRgb(252,237,204));
-            var line=new Pen(outline,1.45) {StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round,LineJoin=PenLineJoin.Round};
-            var whisker=new Pen(FrozenBrush(Color.FromArgb(155,200,195,185)),0.8);
+            var outline=FrozenBrush(Color.FromRgb(47,63,78));
+            var coat=new LinearGradientBrush(Color.FromRgb(155,168,179),Color.FromRgb(84,100,116),78);
+            var faceFill=new RadialGradientBrush {
+                Center=new Point(.48,.78),GradientOrigin=new Point(.46,.93),RadiusX=.77,RadiusY=.88
+            };
+            faceFill.GradientStops.Add(new GradientStop(Color.FromRgb(182,213,218),0));
+            faceFill.GradientStops.Add(new GradientStop(Color.FromRgb(134,150,161),.48));
+            faceFill.GradientStops.Add(new GradientStop(Color.FromRgb(87,103,119),1));
+            faceFill.Freeze();
+            var gloss=new LinearGradientBrush(Color.FromArgb(215,255,255,255),Color.FromArgb(12,255,255,255),90);
+            gloss.Freeze();
+            var cheeks=new LinearGradientBrush(Color.FromRgb(109,126,141),Color.FromRgb(159,183,192),80);
+            var ear=new LinearGradientBrush(Color.FromRgb(106,100,119),Color.FromRgb(157,146,157),75);
+            var amber=new LinearGradientBrush(Color.FromRgb(255,223,140),Color.FromRgb(198,138,47),80);
+            var glint=FrozenBrush(Colors.White);
+            var line=new Pen(outline,1.15) {StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round,LineJoin=PenLineJoin.Round};
+            var whisker=new Pen(FrozenBrush(Color.FromArgb(212,222,238,240)),0.84);
             var back=new ScaleTransform(1,1,40,65);
             var eyes=new ScaleTransform(1,1,35,41);
             var mouth=new ScaleTransform(1,0,34,54);
@@ -147,13 +156,15 @@ namespace OfficeChat {
                 dc.PushTransform(back);
                 // Broad back rising behind a low head, forepaws tucked under the chin.
                 dc.DrawGeometry(coat,line,Geometry.Parse("M5 49 C1 29 14 8 33 5 C54 0 74 11 78 33 C83 51 75 63 60 65 L23 65 Q9 65 5 55 Z"));
+                dc.DrawGeometry(gloss,null,Geometry.Parse("M15 19 C25 3 51 3 65 14 Q69 18 64 17 C48 11 33 11 19 20 Q13 24 15 19 Z"));
                 dc.Pop();
                 // Tail follows the left flank and curls inward beside the forepaw.
-                var tail=new LinearGradientBrush(Color.FromRgb(147,143,140),Color.FromRgb(82,80,80),74);
+                var tail=new LinearGradientBrush(Color.FromRgb(179,195,203),Color.FromRgb(81,98,113),74);
                 dc.DrawGeometry(tail,line,Geometry.Parse("M15 18 C6 19 -3 28 -5 40 C-7 49 -4 58 2 60 Q8 63 12 56 Q13 53 10 52 C5 53 4 49 5 43 C6 35 10 29 17 26 Z"));
                 dc.DrawGeometry(cheeks,line,Geometry.Parse("M9 50 C7 45 10 40 16 42 L41 52 Q57 52 60 58 Q63 65 53 66 L17 65 Q6 65 9 59 Z"));
-                dc.DrawGeometry(coat,line,Geometry.Parse("M11 36 L8 18 Q8 15 11 16 L25 22 Q37 18 47 23 L61 17 Q64 16 63 19 L60 34 C64 44 60 55 51 59 Q38 65 23 60 C11 56 7 49 11 36 Z"));
+                dc.DrawGeometry(faceFill,line,Geometry.Parse("M11 36 L8 18 Q8 15 11 16 L25 22 Q37 18 47 23 L61 17 Q64 16 63 19 L60 34 C64 44 60 55 51 59 Q38 65 23 60 C11 56 7 49 11 36 Z"));
                 dc.DrawGeometry(ear,null,Geometry.Parse("M11 19 L22 24 L14 30 Z M60 20 L56 30 L50 25 Z"));
+                dc.DrawGeometry(gloss,null,Geometry.Parse("M17 32 Q22 23 34 23 Q47 23 52 31 Q53 34 48 33 Q34 29 21 34 Q16 36 17 32 Z"));
                 dc.PushTransform(sleepyEyes);
                 dc.PushTransform(eyes);
                 dc.DrawGeometry(amber,line,Geometry.Parse("M16 37 Q21 36 29 41 Q25 48 19 44 Q16 42 16 37 Z M41 41 Q47 36 54 37 Q53 43 48 45 Q44 46 41 41 Z"));

@@ -1,87 +1,165 @@
 using System;
+using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Media;
 
 namespace OfficeChat {
-    public sealed class GreyCompanionSprite : FrameworkElement {
-        static T Frozen<T>(T value) where T : Freezable {
+    static class GreyArt {
+        public static T Frozen<T>(T value) where T : Freezable {
             value.Freeze();
             return value;
         }
-        static Brush Ink(string color) {
+        public static Brush Ink(string color) {
             return Frozen(new SolidColorBrush((Color)ColorConverter.ConvertFromString(color)));
         }
-        static Brush Wash(string top,string bottom) {
+        public static Brush Wash(string top,string bottom,double angle) {
             return Frozen(new LinearGradientBrush((Color)ColorConverter.ConvertFromString(top),
-                (Color)ColorConverter.ConvertFromString(bottom),78));
+                (Color)ColorConverter.ConvertFromString(bottom),angle));
         }
-        static readonly Brush Slate=Ink("#393939"), Pearl=Ink("#AEAEAE");
-        static readonly Brush Coat=Wash("#9F9F9F","#606060"), Belly=Wash("#777777","#919191");
-        static readonly Brush Shine=Wash("#68C0C0C0","#08B0B0B0"), Ear=Wash("#6B6B6B","#888888");
-        static readonly Brush Amber=Wash("#FFE697","#CB8930"), Deep=Ink("#707070");
-        static readonly Pen Edge=Frozen(new Pen(Slate,.95) { LineJoin=PenLineJoin.Round,
-            StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round });
-        static readonly Pen Whisker=Frozen(new Pen(Pearl,.75) { EndLineCap=PenLineCap.Round });
-        static void Path(DrawingContext dc,Brush fill,Pen pen,string data) {
+        public static Pen Line(Brush brush,double width) {
+            return Frozen(new Pen(brush,width) {LineJoin=PenLineJoin.Round,StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round});
+        }
+        public static void Path(DrawingContext dc,Brush fill,Pen pen,string data) {
             dc.DrawGeometry(fill,pen,Frozen(Geometry.Parse(data)));
         }
-        static DrawingGroup Art(Action<DrawingContext> paint) {
+        public static DrawingGroup Art(Action<DrawingContext> paint) {
             var drawing=new DrawingGroup();
             using (var dc=drawing.Open()) paint(dc);
             return Frozen(drawing);
         }
+    }
 
-        static readonly Drawing Body=Art(dc=>{
-            Path(dc,Coat,Edge,"M16 34 C15 26 20 20 29 20 Q39 19 45 26 Q51 34 44 38 C38 42 21 44 17 38 Z");
-            Path(dc,Belly,null,"M24 38 Q36 39 45 30 Q48 38 38 40 Q28 42 24 38 Z");
-            Path(dc,Shine,null,"M19 29 Q22 21 32 21 Q35 21 34 23 Q25 24 22 28 Q19 32 19 29 Z");
+    // Grey: a plump blue British Shorthair with copper eyes, drawn in the chat's soft glassy style.
+    public sealed class GreyCompanionSprite : FrameworkElement {
+        static readonly Brush Slate=GreyArt.Ink("#2A2E38"), Pearl=GreyArt.Ink("#DDF2F5FA");
+        static readonly Brush Coat=GreyArt.Wash("#8D929E","#565B67",84);
+        static readonly Brush Deep=GreyArt.Wash("#6B707C","#444954",84);
+        static readonly Brush Belly=GreyArt.Wash("#9EA3AF","#787D89",90);
+        static readonly Brush TailFur=GreyArt.Wash("#868B97","#565B67",70);
+        static readonly Brush Shine=GreyArt.Wash("#8CFFFFFF","#06FFFFFF",90);
+        static readonly Brush EarPink=GreyArt.Ink("#84798A"), Nose=GreyArt.Ink("#4E4656");
+        static readonly Brush Amber=GreyArt.Wash("#FFD277","#D98420",80);
+        static readonly Brush Mouth=GreyArt.Ink("#3A3340"), Tongue=GreyArt.Ink("#E58E9B");
+        static readonly Brush Blush=GreyArt.Ink("#E8789A"), Glow=GreyArt.Ink("#FFF6F8"), Crumb=GreyArt.Ink("#D9A55C");
+        static readonly Brush Face=FaceBrush();
+        static Brush FaceBrush() {
+            var face=new RadialGradientBrush {Center=new Point(.5,.42),GradientOrigin=new Point(.46,.3),RadiusX=.62,RadiusY=.68};
+            face.GradientStops.Add(new GradientStop(Color.FromRgb(152,157,169),0));
+            face.GradientStops.Add(new GradientStop(Color.FromRgb(121,126,138),.6));
+            face.GradientStops.Add(new GradientStop(Color.FromRgb(90,95,106),1));
+            return GreyArt.Frozen(face);
+        }
+        static readonly Pen Edge=GreyArt.Line(Slate,.9), Fold=GreyArt.Line(GreyArt.Ink("#8A2A2E38"),.7), Brow=GreyArt.Line(Slate,1.15);
+        static readonly Pen Toe=GreyArt.Line(Pearl,.6), Whisker=GreyArt.Line(Pearl,.55);
+        static readonly Pen TailEdge=GreyArt.Line(Slate,7.4), TailFill=GreyArt.Line(TailFur,5.7), TailShine=GreyArt.Line(GreyArt.Ink("#30FFFFFF"),1.2);
+        static readonly Pen Snore=GreyArt.Line(GreyArt.Ink("#4F7FB4"),.55);
+        static readonly Pen HeartEdge=GreyArt.Frozen(new Pen(Glow,.35));
+        static readonly Geometry Zed=GreyArt.Frozen(Geometry.Parse("M-1 -1 H1 L-1 1 H1"));
+        static readonly Geometry Heart=GreyArt.Frozen(Geometry.Parse("M0 1.7 C-1.7 .3 -3 -.8 -2.2 -2.2 C-1.5 -3.2 -.4 -2.9 0 -1.9 C.4 -2.9 1.5 -3.2 2.2 -2.2 C3 -.8 1.7 .3 0 1.7 Z"));
+
+        // Three real silhouettes: standing, sitting upright and lying as a round loaf.
+        static readonly Drawing StandBody=GreyArt.Art(dc=>{
+            GreyArt.Path(dc,Coat,Edge,"M11.4 30 C9.8 21 17 16.4 27 16.4 C33 16.4 38 16.6 42 17.2 C49.8 18.2 54.2 23.6 53.6 31 C53.2 38.6 47.6 42.4 40 42.4 L24 42.4 C16.2 42.4 12.2 37.6 11.4 30 Z");
+            GreyArt.Path(dc,Belly,null,"M21 41.2 Q32 43.2 44 41 Q50.6 38.6 52 32.6 Q47.6 39 37 39.6 Q28 40.2 21 41.2 Z");
+            GreyArt.Path(dc,null,Fold,"M27.6 24.6 Q31 34 24.6 41.4");
+            GreyArt.Path(dc,Shine,null,"M15.4 23.4 Q20 18.4 29 18.2 Q37 18.2 44.6 18.8 Q38 21 29 21 Q20.6 21.2 15.4 23.4 Z");
         });
-        static readonly Drawing Tail=Art(dc=>{
-            Path(dc,Coat,Edge,"M21 33 C16 42 5 37 5 27 C5 21 9 16 13 17 C17 18 17 24 13 25 Q10 25 11 22 C7 28 12 34 17 30 Q22 27 21 33 Z");
-            Path(dc,Shine,null,"M7 26 Q8 18 13 18 Q15 18 15 21 Q12 18 9 24 Q7 29 7 26 Z");
+        static readonly Drawing SitBody=GreyArt.Art(dc=>{
+            GreyArt.Path(dc,Coat,Edge,"M13.4 44.4 C8.2 38 10.4 27.4 20 23.8 C25 21.8 30 21.2 34 19.4 C38 17.2 46.2 16.4 50.6 20.4 C55 24.8 54.2 33 52.6 39 L51.8 43.8 Q51.4 45.2 49 45.2 L17 45.2 Q14.4 45.2 13.4 44.4 Z");
+            GreyArt.Path(dc,Belly,null,"M40.6 23 Q51.8 24.4 51.4 34 L50.6 44.2 Q44.6 44.8 42.6 40 Q39.4 31 40.6 23 Z");
+            GreyArt.Path(dc,null,Fold,"M38.4 43.6 C41.2 36 36.6 28.2 27.6 28 C20.6 28.2 16.2 33.4 17 39.8");
+            GreyArt.Path(dc,Coat,Edge,"M31 45.1 Q30.6 41.4 35.6 41.3 Q41.4 41.2 41.6 44.2 Q41.6 45.2 40.2 45.2 L32.4 45.2 Q31.1 45.2 31 45.1 Z");
+            GreyArt.Path(dc,null,Toe,"M39.2 44.9 L39.4 43.5 M37.2 45 L37.3 43.7");
+            GreyArt.Path(dc,Shine,null,"M13.6 32 Q16 26.4 24 24.6 Q30 23.4 34 20.8 Q32 25.4 25 26.8 Q18 28.4 13.6 32 Z");
         });
-        static readonly Drawing Head=Art(dc=>{
-            Path(dc,Coat,Edge,"M34 20 L33 10 Q33 8 35 9 L42 14 Q46 12 50 14 L56 9 Q58 8 57 11 L56 20 C60 26 56 33 49 34 C40 36 31 32 32 25 Q32 22 34 20 Z");
-            Path(dc,Ear,null,"M35 11 L40 15 L36 17 Z M55.5 11 L55 17 L52 15 Z");
-            Path(dc,Shine,null,"M35 20 Q39 14 46 15 Q51 15 52 18 Q45 17 38 20 Q34 23 35 20 Z");
-            Path(dc,Belly,null,"M35 27 Q40 24 46 27 Q52 24 56 26 Q56 32 48 33 Q38 34 35 27 Z");
-            Path(dc,Slate,null,"M44 26 Q47 25 49 26 L47 28.4 Z");
-            Path(dc,null,Edge,"M47 28 V29 Q45 31 43 29 M47 29 Q49 30.5 51 28.5");
-            Path(dc,null,Whisker,"M41 27 L31 25.5 M41 28.5 L31 30 M52 26.8 L60 25 M52 28 L60 29");
+        static readonly Drawing LoafBody=GreyArt.Art(dc=>{
+            GreyArt.Path(dc,Coat,Edge,"M12 45.2 C6.8 45.2 6.2 36 10 30.2 C14.8 22.8 24.6 19.2 35.6 19.4 C46.6 19.6 54.8 25.6 55.8 35 C56.4 42 53.2 45.2 48 45.2 Z");
+            GreyArt.Path(dc,Belly,null,"M20 44.6 Q33 46 47 44.6 Q52.6 43.6 53.6 39.4 Q50 42.4 40 42.8 Q29 43.2 20 44.6 Z");
+            GreyArt.Path(dc,null,Fold,"M26.6 25.6 Q32.6 36 25.4 44.4");
+            GreyArt.Path(dc,Shine,null,"M12.6 29.6 Q18.6 22 30 21 Q40 20.6 47.6 23.8 Q39 23 30 23.6 Q19.6 24.8 12.6 29.6 Z");
         });
-        static readonly Drawing Eyes=Art(dc=>{
-            Path(dc,Amber,Edge,"M36.5 21 Q40 19.8 44 22 Q43 26 39 25 Q37 24.5 36.5 21 Z M49 22 Q52 19.6 55.5 20.5 Q55 25 51.5 24.7 Q49.5 24.5 49 22 Z");
-            dc.DrawEllipse(Slate,null,new Point(41.1,22.7),1,1.9);
-            dc.DrawEllipse(Slate,null,new Point(53,22.2),.95,1.8);
-            dc.DrawEllipse(Brushes.White,null,new Point(40.6,21.8),.55,.55);
-            dc.DrawEllipse(Brushes.White,null,new Point(52.5,21.3),.55,.55);
+        static readonly Drawing Paws=GreyArt.Art(dc=>{
+            GreyArt.Path(dc,Deep,Edge,"M41 45.2 Q40.6 42.2 44.4 42.2 Q48.4 42.2 48.6 44.3 Q48.6 45.2 47.2 45.2 Z");
+            GreyArt.Path(dc,Coat,Edge,"M46.4 45.3 Q46 42.4 50 42.4 Q54.2 42.4 54.4 44.4 Q54.4 45.3 52.8 45.3 Z");
+            GreyArt.Path(dc,null,Toe,"M52.4 45 L52.6 43.6 M50.6 45.1 L50.7 43.8");
         });
-        static readonly Drawing Lids=Art(dc=>Path(dc,null,Edge,"M37 22 Q40 25 44 22 M49.5 22 Q52 24.5 55.5 21.5"));
-        static Drawing Leg(Brush fur) {
-            return Art(dc=>{
-                Path(dc,fur,Edge,"M-2.7 0 Q0 -3 2.7 0 L2 8 Q6 8 5.4 10.8 Q5 12.6 .3 12 Q-2.6 12 -2.7 9 Z");
-                Path(dc,null,Whisker,"M2.3 11.4 L2.6 10 M4 11.3 L4.2 10.4");
+        // The head is drawn around its own centre: wide cheeks, small wide-set ears, big copper eyes.
+        static readonly Drawing Head=GreyArt.Art(dc=>{
+            GreyArt.Path(dc,Face,Edge,"M-11.6 -4.6 C-12.6 -8 -12.2 -11.4 -11 -12.6 Q-10 -13.3 -8.9 -12.4 L-5 -9.7 Q0 -11.1 5 -9.7 L8.9 -12.4 Q10 -13.3 11 -12.6 C12.2 -11.4 12.6 -8 11.6 -4.6 C13.6 -2.4 14.4 1 13.6 4.2 C12.6 8 7 10.2 0 10.2 C-7 10.2 -12.6 8 -13.6 4.2 C-14.4 1 -13.6 -2.4 -11.6 -4.6 Z");
+            GreyArt.Path(dc,EarPink,null,"M-10.6 -10.9 L-7.3 -8.7 L-10.9 -6.4 Z M10.6 -10.9 L7.3 -8.7 L10.9 -6.4 Z");
+            GreyArt.Path(dc,Shine,null,"M-6.4 -8 Q0 -9.8 6.4 -8 Q0 -6.6 -6.4 -8 Z");
+            dc.DrawEllipse(Belly,null,new Point(-2.7,5.3),3.5,2.7);
+            dc.DrawEllipse(Belly,null,new Point(2.7,5.3),3.5,2.7);
+            GreyArt.Path(dc,Nose,null,"M-1.6 2.5 Q0 1.9 1.6 2.5 L0 4.2 Z");
+            GreyArt.Path(dc,null,Fold,"M0 4.2 V5.1 Q-1.6 6.8 -3.3 5.5 M0 5.1 Q1.6 6.8 3.3 5.5");
+            GreyArt.Path(dc,null,Whisker,"M-5.6 4.6 L-12.8 3.5 M-5.6 5.9 L-12.2 7.2 M5.6 4.6 L12.8 3.5 M5.6 5.9 L12.2 7.2");
+        });
+        static readonly Drawing OpenMouth=GreyArt.Art(dc=>{
+            dc.DrawEllipse(Mouth,null,new Point(0,6.9),1.9,2.2);
+            dc.DrawEllipse(Tongue,null,new Point(0,7.7),1.2,1.1);
+        });
+        static Drawing EyesArt(double pupil) {
+            return GreyArt.Art(dc=>{
+                dc.DrawEllipse(Amber,Edge,new Point(-5.7,-.7),3.4,3.5);
+                dc.DrawEllipse(Amber,Edge,new Point(5.7,-.7),3.4,3.5);
+                dc.DrawEllipse(Slate,null,new Point(-5.5,-.6),pupil,pupil*1.3);
+                dc.DrawEllipse(Slate,null,new Point(5.5,-.6),pupil,pupil*1.3);
+                dc.DrawEllipse(Brushes.White,null,new Point(-6.5,-1.9),.95,.95);
+                dc.DrawEllipse(Brushes.White,null,new Point(4.5,-1.9),.95,.95);
             });
         }
-        static readonly Drawing NearLeg=Leg(Coat), FarLeg=Leg(Deep);
-        static readonly Drawing Fly=Art(dc=>{
+        static readonly Drawing Eyes=EyesArt(1.75), WideEyes=EyesArt(2.35);
+        // His trademark unimpressed brow: heavy lids sloping towards the nose.
+        static readonly Drawing Grump=GreyArt.Art(dc=>{
+            GreyArt.Path(dc,Face,null,"M-9.8 -4.9 L-1.6 -4.9 L-1.9 -2 Q-5.6 -3.9 -9.5 -3.1 Z M9.8 -4.9 L1.6 -4.9 L1.9 -2 Q5.6 -3.9 9.5 -3.1 Z");
+            GreyArt.Path(dc,null,Brow,"M-9.4 -3.2 Q-5.6 -4 -2 -2.1 M9.4 -3.2 Q5.6 -4 2 -2.1");
+        });
+        static readonly Drawing Lids=GreyArt.Art(dc=>GreyArt.Path(dc,null,Brow,"M-8.8 -.5 Q-5.7 1.7 -2.6 -.5 M8.8 -.5 Q5.7 1.7 2.6 -.5"));
+        // Contented ^ ^ eyes for grooming and being petted.
+        static readonly Drawing Smile=GreyArt.Art(dc=>GreyArt.Path(dc,null,Brow,"M-8.8 .5 Q-5.7 -3.1 -2.6 .5 M8.8 .5 Q5.7 -3.1 2.6 .5"));
+        const double LegLength=6;
+        static Drawing Foreleg(Brush fur) {
+            return GreyArt.Art(dc=>{
+                GreyArt.Path(dc,fur,Edge,"M-3.4 -.6 Q0 -3.8 3.4 -.6 L3.2 3.3 Q6.2 3.6 6 5.2 Q5.6 6.2 .5 6 Q-3.4 6 -3.4 4.2 Z");
+                GreyArt.Path(dc,null,Toe,"M3 5.7 L3.2 4.7 M4.7 5.6 L4.9 4.8");
+            });
+        }
+        static Drawing Hindleg(Brush fur) {
+            return GreyArt.Art(dc=>{
+                GreyArt.Path(dc,fur,Edge,"M-5.2 -1 Q0 -6 5 -1 Q4.8 1.6 3.4 2.8 L3.2 3.3 Q6.2 3.6 6 5.2 Q5.6 6.2 .4 6 Q-3.4 6 -3.3 4.2 L-3.3 3 Q-5.4 1.4 -5.2 -1 Z");
+                GreyArt.Path(dc,null,Toe,"M3 5.7 L3.2 4.7 M4.7 5.6 L4.9 4.8");
+            });
+        }
+        static readonly Drawing NearFore=Foreleg(Coat), FarFore=Foreleg(Deep), NearHind=Hindleg(Coat), FarHind=Hindleg(Deep);
+        static readonly Drawing Fly=GreyArt.Art(dc=>{
             var halo=new RadialGradientBrush();
             halo.GradientStops.Add(new GradientStop(Color.FromArgb(185,255,221,91),0));
             halo.GradientStops.Add(new GradientStop(Color.FromArgb(0,255,221,91),1));
-            dc.DrawEllipse(Frozen(halo),null,new Point(),4.2,4.2);
+            dc.DrawEllipse(GreyArt.Frozen(halo),null,new Point(),4.2,4.2);
             dc.DrawEllipse(Pearl,null,new Point(-1,-1.45),1.35,.75);
             dc.DrawEllipse(Pearl,null,new Point(1,-1.45),1.35,.75);
             dc.DrawEllipse(Amber,Edge,new Point(),1.35,1.05);
         });
+        public const double Floor=45;
+        // Where a hand holds him by the scruff, in the art's own coordinates (facing right).
+        public static readonly Point Scruff=new Point(44,19.6);
+        enum Shape { Stand, Sit, Loaf }
+        // Leg order: far hind, far fore, near hind, near fore.
+        static readonly Point[] StandJoints={new Point(23.4,39),new Point(41.6,39),new Point(19.4,39.2),new Point(45.6,39.2)};
+        static readonly Point[] SitJoints={new Point(0,0),new Point(44.6,39),new Point(0,0),new Point(48.4,39.2)};
 
         readonly MatrixTransform facing=new MatrixTransform(), posture=new MatrixTransform(), head=new MatrixTransform();
-        readonly RotateTransform tail=new RotateTransform(0,19,32);
-        readonly ScaleTransform blink=new ScaleTransform(1,1,46,22.7);
+        readonly ScaleTransform blink=new ScaleTransform(1,1,0,-.6);
         readonly MatrixTransform[] legs={new MatrixTransform(),new MatrixTransform(),new MatrixTransform(),new MatrixTransform()};
+        readonly bool[] showLeg=new bool[4];
         readonly TranslateTransform insect=new TranslateTransform();
+        Geometry tailCurve;
+        Shape shape;
+        bool tailInFront;
         string current;
-        double lastPhase;
-        bool right, asleep, hunting;
+        double lastPhase, lastLook, lastHearts, lastClock, hearts, clock;
+        bool right, asleep, hunting, content, meow, wide, eating;
+        Point crown, lips;
 
         public GreyCompanionSprite() {
             IsHitTestVisible=false;
@@ -89,69 +167,287 @@ namespace OfficeChat {
         }
         protected override Size MeasureOverride(Size available) { return new Size(68,54); }
 
-        void PlaceLeg(int index,double x,double y,double angle) {
+        public string Action { get { return current; } }
+
+        void PlaceLeg(int index,Point joint,double angle,double stretch) {
             var m=Matrix.Identity;
+            m.Scale(1,stretch);
             m.Rotate(angle);
-            m.Translate(x,y);
+            m.Translate(joint.X,joint.Y);
             legs[index].Matrix=m;
         }
-        public void Pose(string action,double phase,bool faceRight) {
-            phase=Double.IsNaN(phase) ? 0 : Math.Max(0,Math.Min(1,phase));
-            if (!SystemParameters.ClientAreaAnimation) phase=.5;
-            if (current==action && lastPhase==phase && right==faceRight) return;
-            current=action; lastPhase=phase; right=faceRight;
-            bool walk=action=="walk", climb=action=="climb";
-            hunting=action=="catch"; asleep=action=="sleep";
-            double t=phase*2*Math.PI, stride=Math.Sin(t), lift=(1-Math.Cos(t))*.5;
-            double gait=walk || climb ? stride : 0;
-            double reach=hunting ? lift*lift : 0;
-            bool tucked=!walk && !climb && !hunting;
+        static double Unit(double value) { return Double.IsNaN(value) ? 0 : Math.Max(0,Math.Min(1,value)); }
+        // Length that lets a leg hanging straight down from a moved joint still reach the floor.
+        static double Reach(Matrix body,Point joint) {
+            double y=body.Transform(joint).Y;
+            return Math.Max(.7,Math.Min(2.2,(Floor-y)/LegLength));
+        }
+        // The tail is a living curve: root, two bends and a curled tip.
+        static Geometry TailCurve(params double[] p) {
+            var curve=new StreamGeometry();
+            using (var g=curve.Open()) {
+                g.BeginFigure(new Point(p[0],p[1]),false,false);
+                g.BezierTo(new Point(p[2],p[3]),new Point(p[4],p[5]),new Point(p[6],p[7]),true,true);
+                g.BezierTo(new Point(p[8],p[9]),new Point(p[10],p[11]),new Point(p[12],p[13]),true,true);
+            }
+            curve.Freeze();
+            return curve;
+        }
+
+        public void Pose(string action,double phase,bool faceRight) { Pose(action,phase,faceRight,0,0,0); }
+
+        // look: -1 up to 1 down. hearts: 0..1 strength of the purr hearts. clock: seconds for
+        // secondary motion that must not restart with every activity (blinks, tail sway, Zzz).
+        public void Pose(string action,double phase,bool faceRight,double look,double heartsLevel,double seconds) {
+            phase=Unit(phase);
+            look=Double.IsNaN(look) ? 0 : Math.Max(-1,Math.Min(1,look));
+            heartsLevel=Unit(heartsLevel);
+            if (Double.IsNaN(seconds) || Double.IsInfinity(seconds)) seconds=0;
+            if (!SystemParameters.ClientAreaAnimation) { phase=.5; seconds=0; }
+            if (current==action && lastPhase==phase && right==faceRight && lastLook==look && lastHearts==heartsLevel && lastClock==seconds) return;
+            current=action; lastPhase=phase; right=faceRight; lastLook=look; lastHearts=heartsLevel; lastClock=seconds;
+            hearts=heartsLevel; clock=seconds;
+            double t=phase*2*Math.PI, stride=Math.Sin(t), lift=(1-Math.Cos(t))*.5, bell=Math.Sin(Math.PI*phase);
+            double sway=Math.Sin(seconds*1.9), flick=Math.Sin(seconds*3.1), breath=Math.Sin(seconds*2.3);
+            hunting=action=="catch"; asleep=action=="sleep"; eating=action=="eat";
+            content=action=="groom" || action=="roll" || heartsLevel>.25 && !asleep;
+            wide=action=="held" || action=="wiggle" || action=="beg" || action=="perk" || action=="catch" || action=="jump" || action=="fall";
+            // A short meow when he perks up, a yawn at the top of a stretch, and munching.
+            meow=action=="perk" && phase>.15 && phase<.55 || action=="stretch" && bell>.7 || eating && Math.Sin(t*3)>0 ||
+                action=="held" && seconds%2.4<.5;
             facing.Matrix=new Matrix(faceRight ? 1 : -1,0,0,1,faceRight ? 0 : 68,0);
-            var m=Matrix.Identity;
-            if (tucked) m.ScaleAt(1,asleep ? .77+.025*lift : .91+.025*lift,33,42);
-            if (climb) m.ScaleAt(.89,.89,34,29);
-            m.RotateAt(climb ? -31+3*stride : -5*reach,34,29);
-            m.Translate(0,climb ? 2-gait*gait : walk ? -1.5*gait*gait : -reach);
-            posture.Matrix=m;
-            tail.Angle=(asleep ? -10 : -3)+(asleep ? 3 : 8)*stride;
-            m=Matrix.Identity;
-            m.RotateAt(asleep ? 10 : climb ? 7 : -7*reach,43,27);
-            m.Translate(asleep ? -3 : 0,asleep ? 5 : tucked ? 1.7 : 0);
-            head.Matrix=m;
-            blink.ScaleY=1-.86*Math.Pow(lift,32);
-            PlaceLeg(0,24,33,tucked ? -58 : -29*gait);
-            PlaceLeg(1,40,32,tucked ? -52 : 31*gait);
-            PlaceLeg(2,21,34,tucked ? -62 : 32*gait);
-            PlaceLeg(3,41,33,tucked ? -60 : climb ? -41-35*gait : -34*gait-109*reach);
-            insect.X=58-5*reach+1.7*stride;
-            insect.Y=17+10*reach+1.7*Math.Sin(2*t);
+            var body=Matrix.Identity;
+            double[] angle={0,0,0,0}, stretch={1,1,1,1};
+            double headX=51.6, headY=18.4, headTurn=6*look, reach=0;
+            tailInFront=false;
+            for (int i=0;i<4;i++) showLeg[i]=true;
+            switch (action) {
+                case "walk":
+                case "run": {
+                    bool run=action=="run";
+                    double gait=stride*(run ? 1.3 : 1);
+                    shape=Shape.Stand;
+                    // A plump waddle: the whole barrel rocks over short legs.
+                    body.RotateAt((run ? -2.5 : 1.7)*Math.Sin(run ? 2*t : t),33,40);
+                    body.Translate(0,-(run ? 2 : .9)*stride*stride);
+                    angle[0]=-26*gait; angle[1]=28*gait; angle[2]=28*gait; angle[3]=-30*gait;
+                    headY+=.6*Math.Sin(2*t);
+                    tailCurve=run ? TailCurve(13,26.6, 8.6,27, 4,25.6, .6,23+sway, -2.4,21.6, -3.2,18.6, -1.2,17+flick*.6)
+                                  : TailCurve(13,26.6, 7.6,28, 3.8,22.6, 5,16.6+sway, 5.8,12.2, 8.4,9.8, 10.8,11.2+flick*.5);
+                    break;
+                }
+                case "climb": {
+                    // Nose to the bubble's side wall, claws in, tail hanging below.
+                    shape=Shape.Stand;
+                    body.RotateAt(-72+3*stride,33,32);
+                    body.Translate(2,1-stride*stride);
+                    angle[0]=-28*stride-10; angle[1]=30*stride-55; angle[2]=28*stride-10; angle[3]=-30*stride-55;
+                    headTurn=60;
+                    tailCurve=TailCurve(13,27.6, 9,30, 5,32.6, 1.6,32.6+2*sway, -1,32.6, -2.8,30.6, -3.2,28.6+flick);
+                    break;
+                }
+                case "sit":
+                case "perk":
+                case "groom":
+                case "swat":
+                case "beg": {
+                    shape=Shape.Sit;
+                    showLeg[0]=showLeg[2]=false;
+                    bool beg=action=="beg";
+                    body.ScaleAt(1,1+.012*breath+(action=="perk" ? .03*bell : beg ? .04 : 0),30,Floor);
+                    stretch[1]=Reach(body,SitJoints[1]); stretch[3]=Reach(body,SitJoints[3]);
+                    angle[1]=-2; angle[3]=-1;
+                    headX=45.6; headY=12.4;
+                    headTurn=action=="perk" ? -10*bell : 9*look;
+                    tailInFront=true;
+                    double tip=42.6+1.6*sway;
+                    if (action=="groom") {
+                        double lick=Math.Sin(t*3);
+                        angle[3]=171+7*lick;
+                        stretch[3]=1.9;
+                        headTurn=15+4*lick;
+                        headX=46.4; headY=15.6;
+                    } else if (action=="swat") {
+                        double strike=Math.Pow(bell,.7);
+                        angle[3]=-1-106*strike;
+                        stretch[3]=stretch[3]+.25*strike;
+                        headTurn=-6*strike;
+                        tip=40-3*strike;
+                    } else if (beg) {
+                        // Up on his haunches, both paws paddling at the treat overhead.
+                        angle[1]=-150+12*stride; angle[3]=-138-14*stride;
+                        stretch[1]=stretch[3]=1.5;
+                        headTurn=-13+4*look;
+                        headY=11.6;
+                        tip=41+2.4*flick;
+                    }
+                    tailCurve=TailCurve(15.4,41, 9.4,42.8, 10.6,44.4, 19,44.2, 26,44, 33,44.6, 37.6,tip);
+                    break;
+                }
+                case "stretch": {
+                    // Play bow: chest down, rump up, front legs reaching forward.
+                    shape=Shape.Stand;
+                    body.RotateAt(13*bell,47,45);
+                    angle[1]=angle[3]=-13*bell-58*bell;
+                    stretch[1]=stretch[3]=1+.3*bell;
+                    angle[0]=angle[2]=-13*bell;
+                    stretch[0]=Reach(body,StandJoints[0]); stretch[2]=Reach(body,StandJoints[2]);
+                    headTurn=10*bell;
+                    headY+=3*bell;
+                    tailCurve=TailCurve(13,26.6, 8,26, 5.4,20-6*bell, 6.4,14-6*bell, 7,10-6*bell, 9.4,8-6*bell, 11.4,9.4-6*bell+flick*.5);
+                    break;
+                }
+                case "wiggle": {
+                    // The hunting crouch: chest low, rump high and wiggling before a pounce.
+                    shape=Shape.Stand;
+                    body.RotateAt(9+2.6*Math.Sin(t*4),47,45);
+                    angle[1]=angle[3]=-9-46;
+                    stretch[1]=stretch[3]=1.2;
+                    angle[0]=angle[2]=-9;
+                    stretch[0]=Reach(body,StandJoints[0]); stretch[2]=Reach(body,StandJoints[2]);
+                    headY+=2.4;
+                    headTurn=5;
+                    double lash=4*Math.Sin(seconds*9);
+                    tailCurve=TailCurve(13,26.6, 8,26, 4.6,21, 5.6,15, 6.2,11, 8.6,8.6+lash*.3, 11+lash*.4,9+lash);
+                    break;
+                }
+                case "eat": {
+                    shape=Shape.Stand;
+                    body.RotateAt(6,20,42);
+                    stretch[1]=Reach(body,StandJoints[1]); stretch[3]=Reach(body,StandJoints[3]);
+                    headX=53; headY=30+1.2*Math.Abs(Math.Sin(t*3));
+                    headTurn=16;
+                    tailCurve=TailCurve(13,26.6, 7.6,28, 3.8,22.6, 5,16.6+2*sway, 5.8,12.2, 8.4,9.8, 10.8,11.2+flick);
+                    break;
+                }
+                case "roll": {
+                    // On his back, paws in the air, wriggling.
+                    shape=Shape.Stand;
+                    body.RotateAt(180+7*stride,33,30.6);
+                    for (int i=0;i<4;i++) { angle[i]=(i%2==0 ? -14 : 14)+20*Math.Sin(t+i*1.4); stretch[i]=.95; }
+                    headX=50; headY=27.6;
+                    headTurn=197-7*stride;
+                    tailCurve=TailCurve(13,22, 8,23, 3,21.6, -2,22, -6,22.4, -9,24, -10.6,25.6+flick);
+                    break;
+                }
+                case "held": {
+                    // Dangling from a hand by the scruff: long, limp and mildly offended.
+                    shape=Shape.Stand;
+                    double swing=(phase-.5)*56;
+                    body.RotateAt(-80+swing,Scruff.X,Scruff.Y);
+                    angle[0]=74-swing*.7+4*sway; angle[2]=82-swing*.7-4*sway;
+                    angle[1]=58-swing*.7-5*sway; angle[3]=66-swing*.7+5*sway;
+                    stretch[0]=stretch[1]=stretch[2]=stretch[3]=1.18;
+                    headTurn=80-swing*.5;
+                    tailCurve=TailCurve(13,26.6, 8,28.6, 3,29.6, -1,28+2*sway, -4,27, -5.6,24.6, -4.4,22.6);
+                    break;
+                }
+                case "jump": {
+                    shape=Shape.Stand;
+                    if (phase<.18) {
+                        double crouch=phase/.18;
+                        body.ScaleAt(1+.05*crouch,1-.13*crouch,33,Floor);
+                        angle[0]=angle[2]=-25*crouch; angle[1]=angle[3]=-18*crouch;
+                    } else if (phase<.82) {
+                        double air=(phase-.18)/.64;
+                        body.RotateAt(-15+30*air,34,29);
+                        angle[0]=angle[2]=52; angle[1]=angle[3]=-62+30*air;
+                        stretch[0]=stretch[1]=stretch[2]=stretch[3]=1.15;
+                    } else {
+                        double land=1-(phase-.82)/.18;
+                        body.ScaleAt(1+.07*land,1-.14*land,33,Floor);
+                        angle[0]=angle[2]=-20*land; angle[1]=angle[3]=-14*land;
+                    }
+                    tailCurve=TailCurve(13,26.6, 8.6,27, 4,26, .6,24+2*bell, -2,23, -3.4,21, -2.4,19+flick*.5);
+                    break;
+                }
+                case "fall": {
+                    shape=Shape.Stand;
+                    body.RotateAt(3*Math.Sin(t*2),34,29);
+                    angle[0]=22; angle[1]=-20; angle[2]=28; angle[3]=-26;
+                    stretch[0]=stretch[1]=stretch[2]=stretch[3]=1.15;
+                    headTurn=-8;
+                    tailCurve=TailCurve(13,26.6, 8,25, 5.4,19, 6.4,14+stride, 6.8,10, 9,8, 11,9.6);
+                    break;
+                }
+                case "catch": {
+                    shape=Shape.Stand;
+                    reach=lift*lift;
+                    body.RotateAt(-6*reach,30,42);
+                    angle[3]=-112*reach;
+                    stretch[3]=1+.25*reach;
+                    stretch[1]=Reach(body,StandJoints[1]);
+                    headTurn=-9*reach;
+                    tailCurve=TailCurve(13,26.6, 7.6,28, 3.8,23.6, 4.6,18+2*stride, 5.2,13, 7.6,10.4, 10,11.6+flick);
+                    break;
+                }
+                default: {
+                    // rest, loaf and sleep: a round breathing loaf with paws tucked in front.
+                    shape=Shape.Loaf;
+                    for (int i=0;i<4;i++) showLeg[i]=false;
+                    double inhale=asleep ? .028*(1+breath) : .016*(1+breath);
+                    body.ScaleAt(1,(asleep ? .92 : 1)+inhale,33,Floor);
+                    headX=asleep ? 48.6 : 49.8; headY=asleep ? 33 : 27.2;
+                    headTurn=asleep ? 12 : 7*look;
+                    tailInFront=true;
+                    tailCurve=TailCurve(11.6,40, 7,41.8, 7.8,44.4, 15,44.4, 24,44.4, 31,44.6, 36.6,asleep ? 43.4+.3*sway : 42.6+1.4*sway);
+                    break;
+                }
+            }
+            posture.Matrix=body;
+            var neck=Matrix.Identity;
+            neck.Rotate(headTurn);
+            neck.Translate(headX,headY);
+            head.Matrix=neck;
+            var joints=shape==Shape.Sit ? SitJoints : StandJoints;
+            for (int i=0;i<4;i++) PlaceLeg(i,joints[i],angle[i],stretch[i]);
+            // Blinks follow the clock so long activities still blink every few seconds.
+            double wink=(seconds%4.7)/.18;
+            blink.ScaleY=wink<1 ? 1-.86*Math.Sin(Math.PI*wink) : 1;
+            insect.X=60-5*reach+1.7*stride;
+            insect.Y=10+8*reach+1.7*Math.Sin(2*t);
+            var whole=neck*body*facing.Matrix;
+            crown=whole.Transform(new Point(0,-13));
+            lips=whole.Transform(new Point(0,7));
             InvalidateVisual();
         }
+        // Mouth position in the sprite's own coordinates for the current pose.
+        public Point Lips { get { return lips; } }
+
         void DrawLeg(DrawingContext dc,int index,Drawing leg) {
+            if (!showLeg[index]) return;
             dc.PushTransform(legs[index]);
             dc.DrawDrawing(leg);
             dc.Pop();
         }
+        void DrawTail(DrawingContext dc) {
+            dc.DrawGeometry(null,TailEdge,tailCurve);
+            dc.DrawGeometry(null,TailFill,tailCurve);
+            dc.DrawGeometry(null,TailShine,tailCurve);
+        }
         protected override void OnRender(DrawingContext dc) {
             dc.PushTransform(facing);
             dc.PushTransform(posture);
-            DrawLeg(dc,0,FarLeg);
-            DrawLeg(dc,1,FarLeg);
-            dc.PushTransform(tail);
-            dc.DrawDrawing(Tail);
-            dc.Pop();
-            dc.DrawDrawing(Body);
-            DrawLeg(dc,2,NearLeg);
+            DrawLeg(dc,0,FarHind);
+            DrawLeg(dc,1,FarFore);
+            if (!tailInFront) DrawTail(dc);
+            dc.DrawDrawing(shape==Shape.Sit ? SitBody : shape==Shape.Loaf ? LoafBody : StandBody);
+            if (tailInFront) DrawTail(dc);
+            if (shape==Shape.Loaf) dc.DrawDrawing(Paws);
+            DrawLeg(dc,2,NearHind);
             dc.PushTransform(head);
             dc.DrawDrawing(Head);
+            if (meow) dc.DrawDrawing(OpenMouth);
             if (asleep) dc.DrawDrawing(Lids);
+            else if (content) dc.DrawDrawing(Smile);
             else {
                 dc.PushTransform(blink);
-                dc.DrawDrawing(Eyes);
+                dc.DrawDrawing(wide ? WideEyes : Eyes);
                 dc.Pop();
+                if (!wide) dc.DrawDrawing(Grump);
             }
             dc.Pop();
-            DrawLeg(dc,3,NearLeg);
+            DrawLeg(dc,3,NearFore);
             dc.Pop();
             if (hunting) {
                 dc.PushTransform(insect);
@@ -159,6 +455,119 @@ namespace OfficeChat {
                 dc.Pop();
             }
             dc.Pop();
+            // Floating marks are drawn unmirrored so the letters keep their shape.
+            double drift=right ? 1 : -1;
+            if (eating) {
+                for (int i=0;i<3;i++) {
+                    double k=(clock*1.6+i/3.0)%1;
+                    dc.PushOpacity(1-k);
+                    dc.DrawEllipse(Crumb,null,new Point(lips.X+drift*(2+5*k)*(i==1 ? -.6 : 1),lips.Y+1+5*k*k),.7,.7);
+                    dc.Pop();
+                }
+            }
+            if (asleep) {
+                for (int i=0;i<3;i++) {
+                    double k=(clock*.36+i/3.0)%1, size=1.5+2.3*k;
+                    dc.PushOpacity(Math.Sin(Math.PI*k));
+                    dc.PushTransform(new MatrixTransform(size,0,0,size,crown.X+drift*(2+10*k),crown.Y-2-15*k));
+                    dc.DrawGeometry(null,Snore,Zed);
+                    dc.Pop();
+                    dc.Pop();
+                }
+            }
+            if (hearts>0 && !asleep) {
+                for (int i=0;i<2;i++) {
+                    double k=(clock*.5+i*.5)%1, size=.85+.55*k;
+                    dc.PushOpacity(hearts*Math.Sin(Math.PI*k));
+                    dc.PushTransform(new MatrixTransform(size,0,0,size,crown.X+drift*(i==0 ? -3+2*k : 4+3*k),crown.Y-1-13*k));
+                    dc.DrawGeometry(Blush,HeartEdge,Heart);
+                    dc.Pop();
+                    dc.Pop();
+                }
+            }
+        }
+    }
+
+    // Grey's treat pouch and the treats pulled out of it, drawn in the companion layer's coordinates.
+    public sealed class GreyTreatLayer : FrameworkElement {
+        public sealed class Treat {
+            public Point At;
+            public int Kind;
+            public double Turn, Fade=1;
+        }
+        static readonly Pen PouchEdge=GreyArt.Line(GreyArt.Ink("#2F6C9C"),.9), Gloss=GreyArt.Line(GreyArt.Ink("#B0FFFFFF"),1.4);
+        static readonly Drawing Pouch=GreyArt.Art(dc=>{
+            dc.DrawEllipse(GreyArt.Ink("#302F6C9C"),null,new Point(0,-.6),11.5,1.7);
+            GreyArt.Path(dc,GreyArt.Wash("#F6FBFF","#A4D0EF",80),PouchEdge,"M-9.5 -1 Q-11 -1 -11 -3 L-10 -21 Q-9.6 -23.4 -8 -24.6 L8 -24.6 Q9.6 -23.4 10 -21 L11 -3 Q11 -1 9.5 -1 Z");
+            // A fish tail peeks out of the torn top.
+            GreyArt.Path(dc,GreyArt.Ink("#F6A04D"),GreyArt.Line(GreyArt.Ink("#9A5A1E"),.6),"M1 -25 L-1.6 -31 Q2 -29.6 5.6 -31.4 L4.4 -25 Z");
+            GreyArt.Path(dc,GreyArt.Wash("#9CCBEA","#6FAEDB",90),PouchEdge,"M-8.4 -24.2 L-8.8 -27.8 L-6 -26.4 L-3.4 -28.4 L-.6 -26.6 L2.2 -28.4 L5 -26.4 L8.2 -28 L8.4 -24.2 Z");
+            var paw=GreyArt.Ink("#C83E86BD");
+            dc.DrawEllipse(paw,null,new Point(0,-9.4),3.3,2.7);
+            dc.DrawEllipse(paw,null,new Point(-3.6,-13.6),1.35,1.6);
+            dc.DrawEllipse(paw,null,new Point(0,-15),1.35,1.6);
+            dc.DrawEllipse(paw,null,new Point(3.6,-13.6),1.35,1.6);
+            GreyArt.Path(dc,null,Gloss,"M-7.8 -20.4 Q-7.4 -12 -8.4 -5.4");
+        });
+        static readonly Drawing[] Snacks={
+            GreyArt.Art(dc=>{ // fish
+                var edge=GreyArt.Line(GreyArt.Ink("#9A5A1E"),.6);
+                GreyArt.Path(dc,GreyArt.Wash("#FFC27A","#F08A3C",90),edge,"M-5.4 0 Q-1.6 -4 2.4 -1 L5.6 -3.4 L4.8 0 L5.6 3.4 L2.4 1 Q-1.6 4 -5.4 0 Z");
+                dc.DrawEllipse(GreyArt.Ink("#5A3310"),null,new Point(-3,-.6),.55,.55);
+            }),
+            GreyArt.Art(dc=>{ // bone biscuit
+                GreyArt.Path(dc,GreyArt.Wash("#F6DDB0","#DDB277",90),GreyArt.Line(GreyArt.Ink("#8C6A3A"),.6),
+                    "M-4 -1.6 Q-5.6 -3.4 -3.6 -3.6 Q-2.4 -3.6 -2.4 -1.8 L2.4 -1.8 Q2.4 -3.6 3.6 -3.6 Q5.6 -3.4 4 -1.6 Q5 0 4 1.6 Q5.6 3.4 3.6 3.6 Q2.4 3.6 2.4 1.8 L-2.4 1.8 Q-2.4 3.6 -3.6 3.6 Q-5.6 3.4 -4 1.6 Q-5 0 -4 -1.6 Z");
+            }),
+            GreyArt.Art(dc=>{ // cheese
+                GreyArt.Path(dc,GreyArt.Wash("#FFE27A","#F5BE3C",90),GreyArt.Line(GreyArt.Ink("#A8801E"),.6),"M-5 3.4 L4.6 -3.6 Q5.6 -3.6 5.6 -2.4 L5.6 3.4 Z");
+                var hole=GreyArt.Ink("#D99A24");
+                dc.DrawEllipse(hole,null,new Point(2.8,.8),1.1,1.1);
+                dc.DrawEllipse(hole,null,new Point(-.4,2),.7,.7);
+            }),
+            GreyArt.Art(dc=>{ // shrimp
+                GreyArt.Path(dc,GreyArt.Wash("#FFB3A6","#EE7F74",90),GreyArt.Line(GreyArt.Ink("#9C3E3A"),.6),
+                    "M-4.4 2.4 C-5.2 -3 1 -5.6 4.8 -1.8 Q2.8 -2 1.8 -.6 C.4 1 -.2 3 -2 3.8 Q-4 3.8 -4.4 2.4 Z");
+                GreyArt.Path(dc,null,GreyArt.Line(GreyArt.Ink("#9C3E3A"),.45),"M-2.6 -2.4 L-1.4 .2 M-.2 -3.4 L.6 -.8");
+            })
+        };
+        public const int Kinds=4;
+        public static readonly Size PouchSize=new Size(24,32);
+
+        public readonly List<Treat> Treats=new List<Treat>();
+        public bool PouchShown;
+        public Point PouchAt;      // bottom centre
+        public double PouchLift;   // 0..1 while the pointer is over it
+
+        public GreyTreatLayer() {
+            IsHitTestVisible=false;
+            Focusable=false;
+        }
+        public void Refresh() { InvalidateVisual(); }
+
+        protected override void OnRender(DrawingContext dc) {
+            if (PouchShown) {
+                double grow=1+.1*PouchLift;
+                var m=Matrix.Identity;
+                m.Rotate(-5*PouchLift);
+                m.Scale(grow,grow);
+                m.Translate(PouchAt.X,PouchAt.Y);
+                dc.PushTransform(new MatrixTransform(m));
+                dc.DrawDrawing(Pouch);
+                dc.Pop();
+            }
+            foreach (var treat in Treats) {
+                if (treat.Fade<=0) continue;
+                var m=Matrix.Identity;
+                m.Rotate(treat.Turn);
+                m.Scale(1.2,1.2);
+                m.Translate(treat.At.X,treat.At.Y);
+                dc.PushOpacity(Math.Min(1,treat.Fade));
+                dc.PushTransform(new MatrixTransform(m));
+                dc.DrawDrawing(Snacks[((treat.Kind%Kinds)+Kinds)%Kinds]);
+                dc.Pop();
+                dc.Pop();
+            }
         }
     }
 }

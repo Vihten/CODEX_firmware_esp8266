@@ -299,7 +299,7 @@ namespace OfficeChat {
 
         void LayoutThread(bool switched,bool loadOlder) {
             var messages=SelectedThread();
-            if(switched) threadIntroDone=false;
+            if(switched) { threadIntroDone=false; GreyEnterThread(); }
             bool animate=threadIntroDone && !loadOlder && Motion.Enabled;
             var fresh=new List<ThreadCard>();
             bool bottom=!loadOlder && (switched || threadScroll.ScrollableHeight-threadScroll.VerticalOffset<2);
@@ -371,6 +371,7 @@ namespace OfficeChat {
             } else if(fresh.Count>0) {
                 foreach(var card in fresh) Motion.Pop(card,((ThreadMessage)card.Tag).Outgoing);
                 foreach(var card in fresh) PlayTextEffect(threadLayers,((ThreadMessage)card.Tag).Entry.Text);
+                foreach(var card in fresh) GreyNoticeMessage(card,((ThreadMessage)card.Tag).Outgoing);
                 if(bottom) {
                     threadScroll.UpdateLayout();
                     Motion.Settle(threadFeed,Math.Min(120,fresh.Sum(card=>card.ActualHeight+card.Margin.Top+card.Margin.Bottom)));

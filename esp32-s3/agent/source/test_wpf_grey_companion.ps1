@@ -89,14 +89,28 @@ try {
     try {
         (Field greyTimer).Stop()
         $poseMotion.SetValue($app,$false)
-        Invoke-Chat RenderGreyPose @([double]0)
-        Pump
-        $position=$still.TransformToAncestor($window.Content).Transform([Windows.Point]::new(0,0))
-        $art=[Windows.Markup.XamlWriter]::Save([Windows.Media.VisualTreeHelper]::GetDrawing($still))
-        Invoke-Chat RenderGreyPose @([double]37)
-        Pump
-        Check ($position -eq $still.TransformToAncestor($window.Content).Transform([Windows.Point]::new(0,0)) -and
-            $art -ceq [Windows.Markup.XamlWriter]::Save([Windows.Media.VisualTreeHelper]::GetDrawing($still))) 'Reduced motion changed the pose'
+        # The still pose is a function of the stage and the composer's rim, so compare two frames taken
+        # over the same layout; a composer hint line that appears mid-test legitimately moves that rim.
+        $same=$false
+        function Layout-Mark {
+            $layer=(Field greyActive).Layer
+            "$(Invoke-Chat GreyBounds @((Field composerShelf)))|$(Invoke-Chat GreyBounds @((Field threadLayers)))|$($layer.ActualWidth)x$($layer.ActualHeight)"
+        }
+        for ($attempt=0; $attempt -lt 6 -and -not $same; $attempt++) {
+            # The layout is read before the first frame and after the second: a change anywhere between
+            # them, including while the first frame was being drawn, voids the comparison.
+            $rim=Layout-Mark
+            Invoke-Chat RenderGreyPose @([double]0)
+            Pump
+            $position=$still.TransformToAncestor($window.Content).Transform([Windows.Point]::new(0,0))
+            $art=[Windows.Markup.XamlWriter]::Save([Windows.Media.VisualTreeHelper]::GetDrawing($still))
+            Invoke-Chat RenderGreyPose @([double]37)
+            Pump
+            $same=$position -eq $still.TransformToAncestor($window.Content).Transform([Windows.Point]::new(0,0)) -and
+                $art -ceq [Windows.Markup.XamlWriter]::Save([Windows.Media.VisualTreeHelper]::GetDrawing($still))
+            if (-not $same -and $rim -ceq (Layout-Mark)) { break }
+        }
+        Check $same 'Reduced motion changed the pose'
     } finally {Invoke-Chat SelectGreySurface}
     $sprite=Field greySprite
     $main=Field greyActive

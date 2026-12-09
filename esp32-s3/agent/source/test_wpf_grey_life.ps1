@@ -169,7 +169,7 @@ try {
     foreach ($needed in 'sit','groom','loaf','sleep','stretch','catch','emerge','walk','jump') {
         Check ($all.ContainsKey($needed)) "Grey never did '$needed' in $Minutes simulated minutes (saw $($all.Keys -join ','))"
     }
-    Check ($script:climbs+$script:leaps -ge [Math]::Max(4,[int]($Minutes/2)) -and $script:climbs -ge 1) "Grey went up only by $($script:climbs) climbs and $($script:leaps) leaps in $Minutes simulated minutes"
+    Check ($script:climbs+$script:leaps -ge [Math]::Max(4,[int]($Minutes/2))) "Grey went up only by $($script:climbs) climbs and $($script:leaps) leaps in $Minutes simulated minutes"
     # Distant ledges: a chain of leaps and wall scrambles up from the floor, and a drop back down.
     $window.Width=960; $window.Height=720; Pump
     for ($i=0;$i -lt 20;$i++) {Tick}

@@ -135,10 +135,10 @@ namespace OfficeChat {
                 RenderGreyPose(greyTime.Elapsed.TotalSeconds);
             };
             host.PreviewMouseLeftButtonUp+=(sender,e)=>{
-                // Capture is given back first: a surface that changed mid-drag must not keep the mouse.
+                // He is let go at the release point first; giving capture back afterwards finds
+                // nothing left to drop. A host that is no longer the stage still frees the mouse.
+                bool mine=greyActive==surface && GreyRelease(e.GetPosition(layer));
                 if (host.IsMouseCaptured) host.ReleaseMouseCapture();
-                if (greyActive!=surface) return;
-                bool mine=GreyRelease(e.GetPosition(layer));
                 if (mine) e.Handled=true;
             };
             host.LostMouseCapture+=(sender,e)=>{
@@ -930,7 +930,8 @@ namespace OfficeChat {
             switch (move.Kind) {
                 case "jump": {
                     double air=GreyClamp((a-.18)/.64,0,1);
-                    double arc=16+Math.Max(0,move.From.Y-move.To.Y)*.45;
+                    // The leap that grabs a wall rises straight to the hold; an arc would overshoot it.
+                    double arc=move.Face!=0 ? 0 : 16+Math.Max(0,move.From.Y-move.To.Y)*.45;
                     greyX=move.From.X+(move.To.X-move.From.X)*air;
                     greyFeet=move.From.Y+(move.To.Y-move.From.Y)*air-arc*4*air*(1-air);
                     break;

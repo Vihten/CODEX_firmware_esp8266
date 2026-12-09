@@ -19,9 +19,15 @@ namespace OfficeChat {
         static readonly Brush Coat=Wash("#9F9F9F","#606060"), Belly=Wash("#777777","#919191");
         static readonly Brush Shine=Wash("#68C0C0C0","#08B0B0B0"), Ear=Wash("#6B6B6B","#888888");
         static readonly Brush Amber=Wash("#FFE697","#CB8930"), Deep=Ink("#707070");
+        static readonly Brush Blush=Ink("#E8789A"), Glow=Ink("#FFF6F8");
         static readonly Pen Edge=Frozen(new Pen(Slate,.95) { LineJoin=PenLineJoin.Round,
             StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round });
         static readonly Pen Whisker=Frozen(new Pen(Pearl,.75) { EndLineCap=PenLineCap.Round });
+        static readonly Pen Snore=Frozen(new Pen(Ink("#4F7FB4"),.55) { LineJoin=PenLineJoin.Round,
+            StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round });
+        static readonly Pen HeartEdge=Frozen(new Pen(Glow,.35));
+        static readonly Geometry Zed=Frozen(Geometry.Parse("M-1 -1 H1 L-1 1 H1"));
+        static readonly Geometry Heart=Frozen(Geometry.Parse("M0 1.7 C-1.7 .3 -3 -.8 -2.2 -2.2 C-1.5 -3.2 -.4 -2.9 0 -1.9 C.4 -2.9 1.5 -3.2 2.2 -2.2 C3 -.8 1.7 .3 0 1.7 Z"));
         static void Path(DrawingContext dc,Brush fill,Pen pen,string data) {
             dc.DrawGeometry(fill,pen,Frozen(Geometry.Parse(data)));
         }
@@ -57,6 +63,8 @@ namespace OfficeChat {
             dc.DrawEllipse(Brushes.White,null,new Point(52.5,21.3),.55,.55);
         });
         static readonly Drawing Lids=Art(dc=>Path(dc,null,Edge,"M37 22 Q40 25 44 22 M49.5 22 Q52 24.5 55.5 21.5"));
+        // Contented ^ ^ eyes for grooming and being petted.
+        static readonly Drawing Smile=Art(dc=>Path(dc,null,Edge,"M37 23.2 Q40.5 20.4 44 23.2 M49.5 22.6 Q52.5 19.8 55.5 22.4"));
         static Drawing Leg(Brush fur) {
             return Art(dc=>{
                 Path(dc,fur,Edge,"M-2.7 0 Q0 -3 2.7 0 L2 8 Q6 8 5.4 10.8 Q5 12.6 .3 12 Q-2.6 12 -2.7 9 Z");
@@ -74,14 +82,19 @@ namespace OfficeChat {
             dc.DrawEllipse(Amber,Edge,new Point(),1.35,1.05);
         });
 
+        // Hip and shoulder joints in the art's own coordinates; paws touch the floor at y=45.
+        static readonly Point[] Joints={new Point(24,33),new Point(40,32),new Point(21,34),new Point(41,33)};
+        public const double Floor=45;
+
         readonly MatrixTransform facing=new MatrixTransform(), posture=new MatrixTransform(), head=new MatrixTransform();
         readonly RotateTransform tail=new RotateTransform(0,19,32);
         readonly ScaleTransform blink=new ScaleTransform(1,1,46,22.7);
         readonly MatrixTransform[] legs={new MatrixTransform(),new MatrixTransform(),new MatrixTransform(),new MatrixTransform()};
         readonly TranslateTransform insect=new TranslateTransform();
         string current;
-        double lastPhase;
-        bool right, asleep, hunting;
+        double lastPhase, lastLook, lastHearts, lastClock, hearts, clock;
+        bool right, asleep, hunting, content;
+        Point crown;
 
         public GreyCompanionSprite() {
             IsHitTestVisible=false;
@@ -89,42 +102,161 @@ namespace OfficeChat {
         }
         protected override Size MeasureOverride(Size available) { return new Size(68,54); }
 
-        void PlaceLeg(int index,double x,double y,double angle) {
+        public string Action { get { return current; } }
+
+        void PlaceLeg(int index,double angle,double stretch) {
             var m=Matrix.Identity;
+            m.Scale(1,stretch);
             m.Rotate(angle);
-            m.Translate(x,y);
+            m.Translate(Joints[index].X,Joints[index].Y);
             legs[index].Matrix=m;
         }
-        public void Pose(string action,double phase,bool faceRight) {
-            phase=Double.IsNaN(phase) ? 0 : Math.Max(0,Math.Min(1,phase));
-            if (!SystemParameters.ClientAreaAnimation) phase=.5;
-            if (current==action && lastPhase==phase && right==faceRight) return;
-            current=action; lastPhase=phase; right=faceRight;
-            bool walk=action=="walk", climb=action=="climb";
+        static double Unit(double value) { return Double.IsNaN(value) ? 0 : Math.Max(0,Math.Min(1,value)); }
+        // Length that lets a leg hanging straight down from a moved joint still reach the floor.
+        static double Reach(Matrix body,int index) {
+            double y=body.Transform(Joints[index]).Y;
+            return Math.Max(.75,Math.Min(1.95,(Floor-y)/12));
+        }
+
+        public void Pose(string action,double phase,bool faceRight) { Pose(action,phase,faceRight,0,0,0); }
+
+        // look: -1 up to 1 down. hearts: 0..1 strength of the purr hearts. clock: seconds for
+        // secondary motion that must not restart with every activity (blinks, tail sway, Zzz).
+        public void Pose(string action,double phase,bool faceRight,double look,double heartsLevel,double seconds) {
+            phase=Unit(phase);
+            look=Double.IsNaN(look) ? 0 : Math.Max(-1,Math.Min(1,look));
+            heartsLevel=Unit(heartsLevel);
+            if (Double.IsNaN(seconds) || Double.IsInfinity(seconds)) seconds=0;
+            if (!SystemParameters.ClientAreaAnimation) { phase=.5; seconds=0; }
+            if (current==action && lastPhase==phase && right==faceRight && lastLook==look && lastHearts==heartsLevel && lastClock==seconds) return;
+            current=action; lastPhase=phase; right=faceRight; lastLook=look; lastHearts=heartsLevel; lastClock=seconds;
+            hearts=heartsLevel; clock=seconds;
+            double t=phase*2*Math.PI, stride=Math.Sin(t), lift=(1-Math.Cos(t))*.5, bell=Math.Sin(Math.PI*phase);
+            double sway=Math.Sin(seconds*1.9);
             hunting=action=="catch"; asleep=action=="sleep";
-            double t=phase*2*Math.PI, stride=Math.Sin(t), lift=(1-Math.Cos(t))*.5;
-            double gait=walk || climb ? stride : 0;
-            double reach=hunting ? lift*lift : 0;
-            bool tucked=!walk && !climb && !hunting;
+            content=action=="groom" || heartsLevel>.25 && !asleep;
             facing.Matrix=new Matrix(faceRight ? 1 : -1,0,0,1,faceRight ? 0 : 68,0);
-            var m=Matrix.Identity;
-            if (tucked) m.ScaleAt(1,asleep ? .77+.025*lift : .91+.025*lift,33,42);
-            if (climb) m.ScaleAt(.89,.89,34,29);
-            m.RotateAt(climb ? -31+3*stride : -5*reach,34,29);
-            m.Translate(0,climb ? 2-gait*gait : walk ? -1.5*gait*gait : -reach);
-            posture.Matrix=m;
-            tail.Angle=(asleep ? -10 : -3)+(asleep ? 3 : 8)*stride;
-            m=Matrix.Identity;
-            m.RotateAt(asleep ? 10 : climb ? 7 : -7*reach,43,27);
-            m.Translate(asleep ? -3 : 0,asleep ? 5 : tucked ? 1.7 : 0);
-            head.Matrix=m;
-            blink.ScaleY=1-.86*Math.Pow(lift,32);
-            PlaceLeg(0,24,33,tucked ? -58 : -29*gait);
-            PlaceLeg(1,40,32,tucked ? -52 : 31*gait);
-            PlaceLeg(2,21,34,tucked ? -62 : 32*gait);
-            PlaceLeg(3,41,33,tucked ? -60 : climb ? -41-35*gait : -34*gait-109*reach);
+            var body=Matrix.Identity;
+            var neck=Matrix.Identity;
+            double[] angle={0,0,0,0}, stretch={1,1,1,1};
+            double tailAngle=-3+4*sway;
+            double reach=0;
+            switch (action) {
+                case "walk":
+                case "run": {
+                    bool run=action=="run";
+                    double gait=stride*(run ? 1.35 : 1);
+                    if (run) body.RotateAt(-2.5*Math.Sin(2*t),34,29);
+                    body.Translate(0,-(run ? 2.6 : 1.5)*stride*stride);
+                    angle[0]=-29*gait; angle[1]=31*gait; angle[2]=32*gait; angle[3]=-34*gait;
+                    tailAngle=(run ? -14 : -3)+8*stride;
+                    neck.RotateAt(9*look,43,27);
+                    break;
+                }
+                case "climb": {
+                    body.ScaleAt(.89,.89,34,29);
+                    body.RotateAt(-58+3*stride,34,29);
+                    body.Translate(0,2-stride*stride);
+                    angle[0]=-29*stride; angle[1]=31*stride; angle[2]=32*stride; angle[3]=-41-35*stride;
+                    tailAngle=8+8*stride;
+                    neck.RotateAt(18,43,27);
+                    break;
+                }
+                case "sit":
+                case "perk":
+                case "groom":
+                case "swat": {
+                    double lean=action=="swat" ? -9 : -22;
+                    body.RotateAt(lean,22,43);
+                    angle[0]=-58; angle[2]=-62;
+                    angle[1]=angle[3]=-lean;
+                    stretch[1]=Reach(body,1); stretch[3]=Reach(body,3);
+                    double nod=action=="perk" ? -12 : 10*look;
+                    neck.RotateAt(15+nod,43,27);
+                    tailAngle=24+5*sway;
+                    if (action=="groom") {
+                        double lick=Math.Sin(t*3);
+                        angle[3]=-78+12*lick;
+                        stretch[3]=.95;
+                        neck=Matrix.Identity;
+                        neck.RotateAt(31+5*lick,43,27);
+                    } else if (action=="swat") {
+                        double strike=Math.Pow(bell,.7);
+                        angle[3]=-lean-104*strike;
+                        stretch[3]=stretch[3]+.3*strike;
+                        neck.RotateAt(-8*strike,43,27);
+                        tailAngle=10+14*strike;
+                    }
+                    break;
+                }
+                case "stretch": {
+                    body.RotateAt(11*bell,47,45);
+                    angle[1]=angle[3]=-11*bell-58*bell;
+                    stretch[1]=stretch[3]=1+.22*bell;
+                    angle[0]=angle[2]=-11*bell;
+                    stretch[0]=stretch[2]=Reach(body,0);
+                    stretch[2]=Reach(body,2);
+                    neck.RotateAt(13*bell,43,27);
+                    tailAngle=-3-28*bell;
+                    break;
+                }
+                case "jump": {
+                    if (phase<.18) {
+                        double crouch=phase/.18;
+                        body.ScaleAt(1+.05*crouch,1-.13*crouch,33,Floor);
+                        angle[0]=angle[2]=-25*crouch; angle[1]=angle[3]=-18*crouch;
+                        tailAngle=-3-10*crouch;
+                    } else if (phase<.82) {
+                        double air=(phase-.18)/.64;
+                        body.RotateAt(-15+30*air,34,29);
+                        angle[0]=angle[2]=52; angle[1]=angle[3]=-62+30*air;
+                        stretch[0]=stretch[1]=stretch[2]=stretch[3]=1.12;
+                        tailAngle=-22+18*air;
+                    } else {
+                        double land=1-(phase-.82)/.18;
+                        body.ScaleAt(1+.06*land,1-.12*land,33,Floor);
+                        angle[0]=angle[2]=-20*land; angle[1]=angle[3]=-14*land;
+                        tailAngle=-10*land;
+                    }
+                    break;
+                }
+                case "fall": {
+                    body.RotateAt(3*Math.Sin(t*2),34,29);
+                    angle[0]=22; angle[1]=-20; angle[2]=28; angle[3]=-26;
+                    stretch[0]=stretch[1]=stretch[2]=stretch[3]=1.12;
+                    tailAngle=-34+6*stride;
+                    neck.RotateAt(-8,43,27);
+                    break;
+                }
+                case "catch": {
+                    reach=lift*lift;
+                    body.RotateAt(-5*reach,34,29);
+                    body.Translate(0,-reach);
+                    angle[3]=-109*reach;
+                    tailAngle=-3+8*stride;
+                    neck.RotateAt(-7*reach,43,27);
+                    break;
+                }
+                default: {
+                    // rest, loaf and sleep: paws tucked under a breathing body.
+                    body.ScaleAt(1,asleep ? .77+.025*lift : .91+.025*lift,33,42);
+                    angle[0]=-58; angle[1]=-52; angle[2]=-62; angle[3]=-60;
+                    tailAngle=(asleep ? -10 : -3)+(asleep ? 3*stride : 5*sway);
+                    neck.RotateAt(asleep ? 10 : 8*look,43,27);
+                    neck.Translate(asleep ? -3 : 0,asleep ? 5 : 1.7);
+                    break;
+                }
+            }
+            posture.Matrix=body;
+            head.Matrix=neck;
+            tail.Angle=tailAngle;
+            for (int i=0;i<4;i++) PlaceLeg(i,angle[i],stretch[i]);
+            // Blinks follow the clock so long activities still blink every few seconds.
+            double wink=(seconds%4.7)/.18;
+            blink.ScaleY=wink<1 ? 1-.86*Math.Sin(Math.PI*wink) : 1;
             insect.X=58-5*reach+1.7*stride;
             insect.Y=17+10*reach+1.7*Math.Sin(2*t);
+            crown=facing.Matrix.Transform(body.Transform(neck.Transform(new Point(47,9))));
             InvalidateVisual();
         }
         void DrawLeg(DrawingContext dc,int index,Drawing leg) {
@@ -145,6 +277,7 @@ namespace OfficeChat {
             dc.PushTransform(head);
             dc.DrawDrawing(Head);
             if (asleep) dc.DrawDrawing(Lids);
+            else if (content) dc.DrawDrawing(Smile);
             else {
                 dc.PushTransform(blink);
                 dc.DrawDrawing(Eyes);
@@ -159,6 +292,28 @@ namespace OfficeChat {
                 dc.Pop();
             }
             dc.Pop();
+            // Floating marks are drawn unmirrored so the letters keep their shape.
+            double drift=right ? 1 : -1;
+            if (asleep) {
+                for (int i=0;i<3;i++) {
+                    double k=(clock*.36+i/3.0)%1, size=1.5+2.3*k;
+                    dc.PushOpacity(Math.Sin(Math.PI*k));
+                    dc.PushTransform(new MatrixTransform(size,0,0,size,crown.X+drift*(2+10*k),crown.Y-2-15*k));
+                    dc.DrawGeometry(null,Snore,Zed);
+                    dc.Pop();
+                    dc.Pop();
+                }
+            }
+            if (hearts>0 && !asleep) {
+                for (int i=0;i<2;i++) {
+                    double k=(clock*.5+i*.5)%1, size=.85+.55*k;
+                    dc.PushOpacity(hearts*Math.Sin(Math.PI*k));
+                    dc.PushTransform(new MatrixTransform(size,0,0,size,crown.X+drift*(i==0 ? -3+2*k : 4+3*k),crown.Y-1-13*k));
+                    dc.DrawGeometry(Blush,HeartEdge,Heart);
+                    dc.Pop();
+                    dc.Pop();
+                }
+            }
         }
     }
 }

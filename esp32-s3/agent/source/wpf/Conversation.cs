@@ -371,6 +371,7 @@ namespace OfficeChat {
             } else if(fresh.Count>0) {
                 foreach(var card in fresh) Motion.Pop(card,((ThreadMessage)card.Tag).Outgoing);
                 foreach(var card in fresh) PlayTextEffect(threadLayers,((ThreadMessage)card.Tag).Entry.Text);
+                foreach(var card in fresh) GreyNoticeMessage(card,((ThreadMessage)card.Tag).Outgoing);
                 if(bottom) {
                     threadScroll.UpdateLayout();
                     Motion.Settle(threadFeed,Math.Min(120,fresh.Sum(card=>card.ActualHeight+card.Margin.Top+card.Margin.Bottom)));

@@ -1,0 +1,210 @@
+﻿#requires -Version 5.1
+[CmdletBinding(DefaultParameterSetName='Package')]
+param([Parameter(Mandatory,ParameterSetName='Package')][string]$PackageDirectory,
+      [Parameter(Mandatory,ParameterSetName='Executable')][string]$TestExe,
+      [double]$Minutes=8)
+$ErrorActionPreference='Stop'
+if ($PackageDirectory) {
+    $wrapper=[IO.File]::ReadAllText((Join-Path $PackageDirectory 'agent_chat_ui.ps1'))
+    $packed=[regex]::Match($wrapper,'\$packedExe = ''([A-Za-z0-9+/=]+)''')
+    if (!$packed.Success) {throw 'Missing packed WPF executable'}
+    $stage=[IO.Directory]::CreateDirectory((Join-Path $env:TEMP ('grey-life-'+[guid]::NewGuid()))).FullName
+    try {
+        $exe=Join-Path $stage 'OfficeChat.exe'
+        [IO.File]::WriteAllBytes($exe,[Convert]::FromBase64String($packed.Groups[1].Value))
+        & powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File $PSCommandPath -TestExe $exe -Minutes $Minutes
+        if ($LASTEXITCODE) {throw "Grey life fixture failed ($LASTEXITCODE)"}
+    } finally {[IO.Directory]::Delete($stage,$true)}
+    return
+}
+Add-Type -AssemblyName PresentationFramework,System.Web.Extensions
+$type=[Reflection.Assembly]::LoadFrom($TestExe).GetType('OfficeChat.ChatApp',$true)
+$app=[Activator]::CreateInstance($type)
+$app.Root=[IO.Directory]::CreateDirectory((Join-Path $env:TEMP ('grey-life-chat-'+[guid]::NewGuid()))).FullName
+$flags=[Reflection.BindingFlags]'NonPublic,Public,Instance'
+function Field($name) {$type.GetField($name,$flags).GetValue($app)}
+function Set-Field($name,$value) {$type.GetField($name,$flags).SetValue($app,$value)}
+function Invoke-Chat($name,[object[]]$arguments=@()) {$plain=[object[]]@($arguments | ForEach-Object {if ($_ -is [Management.Automation.PSObject]) {$_.psobject.BaseObject} else {$_}}); $type.GetMethod($name,$flags).Invoke($app,$plain)}
+function Check($ok,$why) {if (!$ok) {throw $why}}
+function Pump {
+    $window.Dispatcher.Invoke([Action]{},[Windows.Threading.DispatcherPriority]::ApplicationIdle)
+    $window.UpdateLayout()
+}
+$script:clock=0
+function Tick([double]$seconds=.05) {
+    # The window's own timer would interleave real time with the simulated clock.
+    (Field greyTimer).Stop()
+    $script:clock+=$seconds
+    Invoke-Chat RenderGreyPose @([double]$script:clock)
+}
+function Pointer($point) {
+    $value=if ($null -eq $point) {$null} else {[Nullable[Windows.Point]]$point}
+    Set-Field greyPointerTest $value
+}
+function Act {Field greyAct}
+function Path {,$type.GetField('greyPath',$flags).GetValue($app)}
+function Moving {$null -ne (Field greyMove) -or (Path).Count -gt 0}
+function Simulate([double]$seconds,[string]$label) {
+    $seen=@{}
+    $stage=Field greyStage
+    $lastX=Field greyX; $lastFeet=Field greyFeet
+    $steps=[int]($seconds/.05)
+    for ($i=0;$i -lt $steps;$i++) {
+        Tick
+        $x=Field greyX; $feet=Field greyFeet
+        $stage=Field greyStage
+        $scale=(Field greyScale).ScaleX
+        Check (![double]::IsNaN($x) -and ![double]::IsNaN($feet) -and ![double]::IsInfinity($x) -and ![double]::IsInfinity($feet)) "$label produced NaN"
+        $top=$feet-45*$scale
+        Check ($x -ge $stage.Left-.5 -and $x+68*$scale -le $stage.Right+.5 -and $top -ge $stage.Top-.5 -and $top+54*$scale -le $stage.Bottom+.5) "$label left the stage at $x,$feet in $stage"
+        $jump=[Math]::Sqrt(($x-$lastX)*($x-$lastX)+($feet-$lastFeet)*($feet-$lastFeet))
+        Check ($jump -lt 60) "$label teleported $jump px during $(Act): ($lastX,$lastFeet)->($x,$feet) on=$((Field greyOn).Y) src=$((Field greyOn).Source) floor=$((Field greyFloor).Y) step=$i move=$((Field greyMove).Kind)"
+        $lastX=$x; $lastFeet=$feet
+        $seen[(Act)]=1
+        $move=Field greyMove
+        if ($move) {$seen[$move.Kind]=1}
+    }
+    return $seen
+}
+try {
+    Invoke-Chat BuildComposer
+    $window=Field composerWindow
+    Set-Field threadLoading $true
+    Set-Field composerLoaded $true
+    $roster=[Web.Script.Serialization.JavaScriptSerializer]::new().DeserializeObject(
+        '{"ready":true,"self_id":"00000002","seats":[{"id":"board","name":"Local fixture board","enabled":true}]}')
+    Invoke-Chat ApplyComposerRoster @($roster)
+    Invoke-Chat SetOfficeView @($false)
+    Invoke-Chat SelectConversation @('board')
+    $window.WindowStartupLocation='Manual'
+    $window.Left=-24000
+    $window.ShowInTaskbar=$false
+    $window.Width=960
+    $window.Height=720
+    $window.Show()
+    Pump
+    $motion=$type.Assembly.GetType('OfficeChat.Motion').GetProperty('Enabled').GetValue($null)
+    if (!$motion) {'SKIP Grey life needs system animations enabled.'; return}
+    # Stand-in message bubbles: the thread feed is where Grey looks for ledges in a chat.
+    $feed=Field threadFeed
+    $cards=@()
+    for ($i=0;$i -lt 7;$i++) {
+        $bubble=[Windows.Controls.Border]::new()
+        $bubble.Width=@(260,320,200,380,240,300,280)[$i]; $bubble.Height=@(54,70,46,90,54,62,48)[$i]
+        $bubble.Margin=[Windows.Thickness]::new(0,8,0,8)
+        $bubble.HorizontalAlignment=if ($i%2) {'Right'} else {'Left'}
+        $bubble.CornerRadius=[Windows.CornerRadius]::new(16)
+        $bubble.Background=[Windows.Media.SolidColorBrush]::new([Windows.Media.Color]::FromRgb(220,236,252))
+        [void]$feed.Children.Add($bubble); $cards+=$bubble
+    }
+    Pump
+    (Field greyTimer).Stop()
+    Set-Field greyRandom ([Random]::new(20261209))
+    Pointer $null
+    for ($i=0;$i -lt 20;$i++) {Tick}
+    $ledges=@(Field greyLedges)
+    Check (@($ledges | Where-Object {$_.Source -and $cards -contains $_.Source}).Count -ge 2) 'Ledges are not tied to message bubbles'
+
+    $all=@{}
+    foreach ($size in @(@(960,720),@(620,520),@(1280,900))) {
+        $window.Width=$size[0]; $window.Height=$size[1]
+        Pump
+        Tick 0
+        $seen=Simulate ($Minutes*60/3) "$($size[0])x$($size[1])"
+        foreach ($k in $seen.Keys) {$all[$k]=1}
+    }
+    foreach ($needed in 'sit','groom','loaf','sleep','stretch','catch','land','walk','jump') {
+        Check ($all.ContainsKey($needed)) "Grey never did '$needed' in $Minutes simulated minutes (saw $($all.Keys -join ','))"
+    }
+    # Distant ledges: up the side wall from the floor, and a drop back down.
+    $window.Width=960; $window.Height=720; Pump
+    for ($i=0;$i -lt 20;$i++) {Tick}
+    $floor=Field greyFloor
+    $high=@(Field greyLedges) | Where-Object {$_ -ne $floor} | Sort-Object Y | Where-Object {$floor.Y-$_.Y -gt 140} | Select-Object -First 1
+    Check ($high) 'Fixture has no ledge far above the floor'
+    (Path).Clear(); Set-Field greyMove $null
+    Set-Field greyOn $floor; Set-Field greyFeet ([double]$floor.Y)
+    Check (Invoke-Chat GoGrey @($high,[double]$high.Left,'walk')) 'Grey could not plan a climb to a high bubble'
+    Check (@((Path).ToArray() | Where-Object Kind -ceq 'climb').Count -eq 1) 'Route to a high bubble has no wall climb'
+    for ($i=0;$i -lt 900 -and (Moving);$i++) {Tick}
+    Check ((Field greyOn) -and [object]::ReferenceEquals((Field greyOn).Source,$high.Source) -and [Math]::Abs((Field greyFeet)-$high.Y) -lt .5) 'Grey did not arrive on the high bubble'
+    Check (Invoke-Chat GoGrey @($floor,[double]$floor.Left,'walk')) 'Grey could not plan the way down'
+    Check (@((Path).ToArray() | Where-Object Kind -ceq 'fall').Count -eq 1) 'Way down has no drop'
+    for ($i=0;$i -lt 900 -and (Moving);$i++) {Tick}
+    Check ([object]::ReferenceEquals((Field greyOn),$floor)) 'Grey did not get back to the floor'
+
+    # Pointer play: a wiggling pointer in front of a sitting Grey earns a swat.
+    $window.Width=960; $window.Height=720; Pump; Tick 0
+    (Path).Clear(); Set-Field greyMove $null
+    Set-Field greyOn (Field greyFloor); Set-Field greyFeet (Field greyFloor).Y
+    Set-Field greyRight $true
+    Invoke-Chat StartGreyAct @('sit',[double]30)
+    Set-Field greySwatReady ([double]0)
+    Tick
+    $head=Invoke-Chat GreyHead
+    $swatted=$false
+    for ($i=0;$i -lt 30 -and !$swatted;$i++) {
+        Pointer ([Windows.Point]::new($head.X+22+12*($i%2),$head.Y-14))
+        Tick
+        $swatted=(Act) -ceq 'swat'
+    }
+    Check $swatted 'A wiggling pointer by the head did not get a swat'
+    for ($i=0;$i -lt 20;$i++) {Pointer $null; Tick}
+
+    # Petting: a resting pointer over Grey brings hearts; lingering makes him move aside.
+    (Path).Clear(); Set-Field greyMove $null
+    Invoke-Chat StartGreyAct @('sit',[double]30)
+    $x=Field greyX; $feet=Field greyFeet; $scale=(Field greyScale).ScaleX
+    $body=[Windows.Point]::new($x+34*$scale,$feet-22*$scale)
+    for ($i=0;$i -lt 30;$i++) {Pointer $body; Tick}
+    Check ((Field greyHearts) -gt .5) 'Petting did not make Grey purr'
+    $moved=$false
+    for ($i=0;$i -lt 70 -and !$moved;$i++) {Pointer $body; Tick; $moved=Moving}
+    Check $moved 'Grey stayed under a lingering pointer'
+    Pointer $null
+    for ($i=0;$i -lt 200 -and (Moving);$i++) {Tick}
+
+    # A sleeping Grey wakes with a stretch when stroked.
+    (Path).Clear(); Set-Field greyMove $null
+    Invoke-Chat StartGreyAct @('sleep',[double]60)
+    $x=Field greyX; $feet=Field greyFeet
+    $body=[Windows.Point]::new($x+34*$scale,$feet-15*$scale)
+    for ($i=0;$i -lt 40 -and (Act) -ceq 'sleep';$i++) {Pointer $body; Tick}
+    Check ((Act) -ceq 'stretch') 'Stroking did not wake Grey'
+    Pointer $null
+    for ($i=0;$i -lt 60;$i++) {Tick}
+
+    # A new incoming message sends Grey to it, or at least makes him look up.
+    (Path).Clear(); Set-Field greyMove $null
+    Set-Field greyOn (Field greyFloor); Set-Field greyFeet (Field greyFloor).Y
+    Invoke-Chat StartGreyAct @('sit',[double]30)
+    $reacted=$false
+    for ($round=0;$round -lt 6 -and !$reacted;$round++) {
+        Invoke-Chat GreyNoticeMessage @($cards[-1],$false)
+        Tick
+        $move=@((Path).ToArray())+@(Field greyMove) | Where-Object {$_}
+        $reacted=((Act) -ceq 'perk') -or ($move | Where-Object {$_.Onto -and $_.Onto.Source -eq $cards[-1]})
+    }
+    Check $reacted 'A new message did not catch Grey''s attention'
+
+    # Scrolling the bubble away from under him makes him drop, not hover in mid-air.
+    for ($i=0;$i -lt 400 -and (Moving);$i++) {Tick}
+    for ($i=0;$i -lt 20;$i++) {Tick}
+    $on=@(Field greyLedges) | Where-Object {$_.Source -eq $cards[2]} | Select-Object -First 1
+    Check ($on) 'Expected a ledge on the third bubble'
+    (Path).Clear(); Set-Field greyMove $null
+    Set-Field greyOn $on; Set-Field greyX ([double]$on.Left); Set-Field greyFeet ([double]$on.Y)
+    Invoke-Chat StartGreyAct @('sit',[double]30)
+    Tick
+    Check ((Field greyOn) -and [object]::ReferenceEquals((Field greyOn).Source,$cards[2]) -and !(Moving)) 'Grey would not sit on a bubble'
+    $cards[2].Visibility='Collapsed'; Pump
+    Tick
+    Check ((Moving) -and (Field greyMove).Kind -ceq 'fall') 'Grey did not fall when his bubble vanished'
+    for ($i=0;$i -lt 100 -and (Moving);$i++) {Tick}
+    Check (!(Moving) -and [Math]::Abs((Field greyFeet)-(Field greyOn).Y) -lt .5) 'Grey did not land on something after falling'
+    $cards[2].Visibility='Visible'; Pump
+    'PASS Grey roams bubble ledges within bounds, covers every activity, swats, purrs, wakes, reacts to messages and falls when a bubble goes.'
+} finally {
+    if ($window) {Set-Field composerExit $true; $window.Close()}
+    [IO.Directory]::Delete($app.Root,$true)
+}

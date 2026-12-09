@@ -651,7 +651,7 @@ namespace OfficeChat {
             composerHint.VerticalAlignment=VerticalAlignment.Center;
             composerHint.IsHitTestVisible=false;
             input.Children.Add(composerHint);
-            composerText.TextChanged += delegate { if (!composerApplying) {ComposerEdited(); PublishTypingPulse();} };
+            composerText.TextChanged += delegate { if (!composerApplying) {ComposerEdited(); PublishTypingPulse(); GreyNoticeTyping();} };
             composerText.PreviewKeyDown += delegate(object sender,KeyEventArgs e) {
                 // Enter sends; Shift+Enter breaks the line. Ctrl+Enter still sends for old habits.
                 if (e.Key==Key.Enter && (Keyboard.Modifiers==ModifierKeys.None || Keyboard.Modifiers==ModifierKeys.Control)) {

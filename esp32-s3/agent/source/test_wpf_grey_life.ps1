@@ -62,7 +62,10 @@ function Simulate([double]$seconds,[string]$label) {
         $lastX=$x; $lastFeet=$feet
         $seen[(Act)]=1
         $move=Field greyMove
-        if ($move) {$seen[$move.Kind]=1}
+        if ($move) {
+            $seen[$move.Kind]=1
+            if ($move.Kind -ceq 'climb' -and ![object]::ReferenceEquals($move,$script:lastClimb)) {$script:climbs++; $script:lastClimb=$move}
+        }
     }
     return $seen
 }
@@ -92,7 +95,8 @@ try {
         $bubble=[Windows.Controls.Border]::new()
         $bubble.Width=@(260,320,200,380,240,300,280)[$i]; $bubble.Height=@(54,70,46,90,54,62,48)[$i]
         $bubble.Margin=[Windows.Thickness]::new(0,8,0,8)
-        $bubble.HorizontalAlignment=if ($i%2) {'Right'} else {'Left'}
+        # Runs on one side, like a real thread: Grey must not perch on top of the message above.
+        $bubble.HorizontalAlignment=@('Left','Left','Left','Right','Right','Left','Right')[$i]
         $bubble.CornerRadius=[Windows.CornerRadius]::new(16)
         $bubble.Background=[Windows.Media.SolidColorBrush]::new([Windows.Media.Color]::FromRgb(220,236,252))
         [void]$feed.Children.Add($bubble); $cards+=$bubble
@@ -104,8 +108,17 @@ try {
     for ($i=0;$i -lt 20;$i++) {Tick}
     $ledges=@(Field greyLedges)
     Check (@($ledges | Where-Object {$_.Source -and $cards -contains $_.Source}).Count -ge 2) 'Ledges are not tied to message bubbles'
+    $feetHeight=45*(Field greyScale).ScaleX
+    foreach ($ledge in $ledges | Where-Object Source) {
+        $headroom=[Windows.Rect]::new($ledge.Left,$ledge.Y-$feetHeight,$ledge.Right-$ledge.Left,$feetHeight-1)
+        foreach ($card in $cards) {
+            if ([object]::ReferenceEquals($card,$ledge.Source)) {continue}
+            Check (!$headroom.IntersectsWith((Invoke-Chat GreyBounds @($card)))) "A ledge at $($ledge.Y) puts Grey over another bubble"
+        }
+    }
 
     $all=@{}
+    $script:climbs=0; $script:lastClimb=$null
     foreach ($size in @(@(960,720),@(620,520),@(1280,900))) {
         $window.Width=$size[0]; $window.Height=$size[1]
         Pump
@@ -116,22 +129,28 @@ try {
     foreach ($needed in 'sit','groom','loaf','sleep','stretch','catch','land','walk','jump') {
         Check ($all.ContainsKey($needed)) "Grey never did '$needed' in $Minutes simulated minutes (saw $($all.Keys -join ','))"
     }
+    Check ($script:climbs -ge [Math]::Max(2,[int]($Minutes/4))) "Grey climbed only $($script:climbs) times in $Minutes simulated minutes"
     # Distant ledges: up the side wall from the floor, and a drop back down.
     $window.Width=960; $window.Height=720; Pump
     for ($i=0;$i -lt 20;$i++) {Tick}
     $floor=Field greyFloor
-    $high=@(Field greyLedges) | Where-Object {$_ -ne $floor} | Sort-Object Y | Where-Object {$floor.Y-$_.Y -gt 140} | Select-Object -First 1
-    Check ($high) 'Fixture has no ledge far above the floor'
     (Path).Clear(); Set-Field greyMove $null
     Set-Field greyOn $floor; Set-Field greyFeet ([double]$floor.Y)
-    Check (Invoke-Chat GoGrey @($high,[double]$high.Left,'walk')) 'Grey could not plan a climb to a high bubble'
+    $far=@(Field greyLedges) | Where-Object {$_ -ne $floor -and $floor.Y-$_.Y -gt 140} | Sort-Object Y
+    Check ($far) 'Fixture has no ledge far above the floor'
+    $high=$far | Where-Object {Invoke-Chat GoGrey @($_,[double]$_.Left,'walk')} | Select-Object -First 1
+    Check ($high) 'Grey could not plan a climb to any high bubble'
+    $null=Invoke-Chat GoGrey @($high,[double]$high.Left,'walk')
+    Set-Field greyNext 'sit'
     Check (@((Path).ToArray() | Where-Object Kind -ceq 'climb').Count -eq 1) 'Route to a high bubble has no wall climb'
     for ($i=0;$i -lt 900 -and (Moving);$i++) {Tick}
     Check ((Field greyOn) -and [object]::ReferenceEquals((Field greyOn).Source,$high.Source) -and [Math]::Abs((Field greyFeet)-$high.Y) -lt .5) 'Grey did not arrive on the high bubble'
     Check (Invoke-Chat GoGrey @($floor,[double]$floor.Left,'walk')) 'Grey could not plan the way down'
+    Set-Field greyNext 'sit'
+    $kinds=((Path).ToArray() | ForEach-Object {"$($_.Kind):$([int]$_.From.Y)->$([int]$_.To.Y)"}) -join ' '
     Check (@((Path).ToArray() | Where-Object Kind -ceq 'fall').Count -eq 1) 'Way down has no drop'
     for ($i=0;$i -lt 900 -and (Moving);$i++) {Tick}
-    Check ([object]::ReferenceEquals((Field greyOn),$floor)) 'Grey did not get back to the floor'
+    Check ([object]::ReferenceEquals((Field greyOn),$floor)) "Grey did not get back to the floor: on=$((Field greyOn).Y) feet=$(Field greyFeet) x=$(Field greyX) moving=$(Moving) act=$(Act) floor=$($floor.Left)..$($floor.Right)@$($floor.Y) planned=$kinds"
 
     # Pointer play: a wiggling pointer in front of a sitting Grey earns a swat.
     $window.Width=960; $window.Height=720; Pump; Tick 0
@@ -190,19 +209,20 @@ try {
     # Scrolling the bubble away from under him makes him drop, not hover in mid-air.
     for ($i=0;$i -lt 400 -and (Moving);$i++) {Tick}
     for ($i=0;$i -lt 20;$i++) {Tick}
-    $on=@(Field greyLedges) | Where-Object {$_.Source -eq $cards[2]} | Select-Object -First 1
-    Check ($on) 'Expected a ledge on the third bubble'
+    $on=@(Field greyLedges) | Where-Object {$_.Source -and $cards -contains $_.Source} | Select-Object -First 1
+    Check ($on) 'Expected a ledge on a bubble'
+    $perch=$on.Source
     (Path).Clear(); Set-Field greyMove $null
     Set-Field greyOn $on; Set-Field greyX ([double]$on.Left); Set-Field greyFeet ([double]$on.Y)
     Invoke-Chat StartGreyAct @('sit',[double]30)
     Tick
-    Check ((Field greyOn) -and [object]::ReferenceEquals((Field greyOn).Source,$cards[2]) -and !(Moving)) 'Grey would not sit on a bubble'
-    $cards[2].Visibility='Collapsed'; Pump
+    Check ((Field greyOn) -and [object]::ReferenceEquals((Field greyOn).Source,$perch) -and !(Moving)) 'Grey would not sit on a bubble'
+    $perch.Visibility='Collapsed'; Pump
     Tick
     Check ((Moving) -and (Field greyMove).Kind -ceq 'fall') 'Grey did not fall when his bubble vanished'
     for ($i=0;$i -lt 100 -and (Moving);$i++) {Tick}
     Check (!(Moving) -and [Math]::Abs((Field greyFeet)-(Field greyOn).Y) -lt .5) 'Grey did not land on something after falling'
-    $cards[2].Visibility='Visible'; Pump
+    $perch.Visibility='Visible'; Pump
     'PASS Grey roams bubble ledges within bounds, covers every activity, swats, purrs, wakes, reacts to messages and falls when a bubble goes.'
 } finally {
     if ($window) {Set-Field composerExit $true; $window.Close()}

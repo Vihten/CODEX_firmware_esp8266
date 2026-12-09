@@ -124,6 +124,7 @@ namespace OfficeChat {
             if(!hc) frame.Children.Add(new Border {Height=34,VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(-4,-6,-4,0),CornerRadius=new CornerRadius(18,18,12,12),
                 IsHitTestVisible=false,Background=new LinearGradientBrush(Color.FromArgb(150,255,255,255),Color.FromArgb(0,255,255,255),90)});
             var panel=new DockPanel(); frame.Children.Add(panel);
+            AddGreySurface(frame,composerWindow,3);
 
             // Search capsule with a lens glyph; the glyph, hint and caret share one centre line.
             var search=new TextBox {Padding=new Thickness(0),Background=Brushes.Transparent,BorderThickness=new Thickness(0),Foreground=Ink,

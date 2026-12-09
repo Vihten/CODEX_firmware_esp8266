@@ -349,6 +349,7 @@ namespace OfficeChat {
             layers.Children.Add(new Border {Height=34,VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(-4,-6,-4,0),CornerRadius=new CornerRadius(18,18,12,12),
                 IsHitTestVisible=false,Background=new LinearGradientBrush(Color.FromArgb(150,255,255,255),Color.FromArgb(0,255,255,255),90)});
             layers.Children.Add(stack);
+            AddGreySurface(layers,composerWindow,3);
             var frame=new Border {Child=layers,Width=420,Padding=new Thickness(10),CornerRadius=new CornerRadius(22),BorderThickness=new Thickness(1.2),
                 Background=EmojiGlass(),
                 BorderBrush=new LinearGradientBrush(Color.FromArgb(245,255,255,255),Color.FromArgb(210,24,104,186),90),

@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 
@@ -20,6 +21,8 @@ namespace OfficeChat {
         sealed class GreyLedge {
             public FrameworkElement Source;
             public double Left, Right, Y;
+            // How far the usable span sits inside the element's own edges.
+            public double InsetLeft=2, InsetRight=2;
         }
         sealed class GreyMove {
             public string Kind;
@@ -210,6 +213,8 @@ namespace OfficeChat {
             ApplyGreyFrame(pose,phase,greyRight,greyLook,greyHearts,greyClock);
             bool busy=greyMove!=null || greyAct=="swat" || greyAct=="stretch" || greyAct=="catch" || greyAct=="land" || greyHearts>0 || greyPointerIn;
             double ms=greyAtDesk ? 250 : busy ? 40 : greyAct=="sleep" || greyAct=="loaf" ? 110 : 66;
+            // A chat left in the background still lives, just at a calmer frame rate.
+            if (!greyActive.Owner.IsActive && !greyPointerIn) ms=Math.Max(ms,greyMove!=null ? 66 : 125);
             var interval=TimeSpan.FromMilliseconds(ms);
             if (greyTimer.Interval!=interval) greyTimer.Interval=interval;
         }
@@ -299,20 +304,8 @@ namespace OfficeChat {
             // The floor runs only where no bubble reaches down to it, so Grey never sits on the newest message.
             greyFloor.Left=stage.Left+2;
             greyFloor.Right=stage.Right-2;
-            var blocked=new List<KeyValuePair<double,double>>();
-            double low=greyFloor.Y-feet, high=greyFloor.Y+GreyHeight()-feet;
-            foreach (var pair in boxes)
-                if (pair.Value.Bottom>low && pair.Value.Top<high) blocked.Add(new KeyValuePair<double,double>(pair.Value.Left-4,pair.Value.Right+4));
-            if (blocked.Count>0) {
-                blocked.Sort((a,b)=>a.Key.CompareTo(b.Key));
-                double from=greyFloor.Left, bestLeft=0, bestRight=0;
-                foreach (var span in blocked) {
-                    if (span.Key-from>bestRight-bestLeft) { bestLeft=from; bestRight=span.Key; }
-                    from=Math.Max(from,span.Value);
-                }
-                if (greyFloor.Right-from>bestRight-bestLeft) { bestLeft=from; bestRight=greyFloor.Right; }
-                if (bestRight-bestLeft>=width*1.2) { greyFloor.Left=bestLeft; greyFloor.Right=bestRight; }
-            }
+            var clear=GreyClearSpan(boxes,null,greyFloor.Left,greyFloor.Right,greyFloor.Y-feet,greyFloor.Y+GreyHeight()-feet);
+            if (clear.Value-clear.Key>=width*1.2) { greyFloor.Left=clear.Key; greyFloor.Right=clear.Value; }
             greyLedges.Clear();
             greyLedges.Add(greyFloor);
             foreach (var pair in boxes) {
@@ -321,24 +314,41 @@ namespace OfficeChat {
                 if (y-feet<stage.Top+2 || y>greyFloor.Y-10) continue;
                 double left=Math.Max(box.Left+2,stage.Left+2), right=Math.Min(box.Right-2,stage.Right-2);
                 if (right-left<width*.8) continue;
-                var above=new Point((left+right)/2,box.Top-3);
-                bool inside=false;
-                foreach (var other in boxes) if (other.Key!=pair.Key && other.Value.Contains(above)) { inside=true; break; }
-                if (inside) continue;
+                // Grey's headroom must be clear: a bubble right above on the same side would be covered.
+                var span=GreyClearSpan(boxes,pair.Key,left,right,y-feet,y-1);
+                if (span.Value-span.Key<width*.95) continue;
+                left=span.Key; right=span.Value;
                 GreyLedge twin=null;
                 foreach (var known in greyLedges)
                     if (known!=greyFloor && Math.Abs(known.Y-y)<6 && known.Left<right && left<known.Right) { twin=known; break; }
                 if (twin!=null) {
-                    if (right-left>twin.Right-twin.Left) { twin.Source=pair.Key; twin.Left=left; twin.Right=right; twin.Y=y; }
+                    if (right-left>twin.Right-twin.Left) { twin.Source=pair.Key; twin.Left=left; twin.Right=right; twin.Y=y; twin.InsetLeft=left-box.Left; twin.InsetRight=box.Right-right; }
                     continue;
                 }
-                greyLedges.Add(new GreyLedge {Source=pair.Key,Left=left,Right=right,Y=y});
+                greyLedges.Add(new GreyLedge {Source=pair.Key,Left=left,Right=right,Y=y,InsetLeft=left-box.Left,InsetRight=box.Right-right});
                 if (greyLedges.Count>40) break;
             }
             // Keep the ledge Grey stands on (and any he is heading for) tied to their elements.
             if (greyOn!=null && greyOn!=greyFloor && greyOn.Source!=null) {
                 foreach (var ledge in greyLedges) if (ledge.Source==greyOn.Source) { greyOn=ledge; break; }
             }
+        }
+
+        // The widest part of [left,right] whose band [top,bottom] no other box overlaps.
+        static KeyValuePair<double,double> GreyClearSpan(List<KeyValuePair<FrameworkElement,Rect>> boxes,FrameworkElement self,double left,double right,double top,double bottom) {
+            var blocked=new List<KeyValuePair<double,double>>();
+            foreach (var other in boxes)
+                if (other.Key!=self && other.Value.Bottom>top && other.Value.Top<bottom && other.Value.Right>left && other.Value.Left<right)
+                    blocked.Add(new KeyValuePair<double,double>(other.Value.Left-4,other.Value.Right+4));
+            if (blocked.Count==0) return new KeyValuePair<double,double>(left,right);
+            blocked.Sort((a,b)=>a.Key.CompareTo(b.Key));
+            double from=left, bestLeft=left, bestRight=left;
+            foreach (var span in blocked) {
+                if (Math.Min(span.Key,right)-from>bestRight-bestLeft) { bestLeft=from; bestRight=Math.Min(span.Key,right); }
+                from=Math.Max(from,span.Value);
+            }
+            if (right-from>bestRight-bestLeft) { bestLeft=from; bestRight=right; }
+            return new KeyValuePair<double,double>(bestLeft,bestRight);
         }
 
         // Re-measure a ledge whose element may have scrolled; false when it is gone.
@@ -348,8 +358,8 @@ namespace OfficeChat {
             var box=GreyBounds(ledge.Source);
             if (box.IsEmpty) return false;
             ledge.Y=box.Top+1;
-            ledge.Left=Math.Max(box.Left+2,greyStage.Left+2);
-            ledge.Right=Math.Min(box.Right-2,greyStage.Right-2);
+            ledge.Left=Math.Max(box.Left+ledge.InsetLeft,greyStage.Left+2);
+            ledge.Right=Math.Min(box.Right-ledge.InsetRight,greyStage.Right-2);
             return ledge.Y-GreyFeetOffset()>=greyStage.Top && ledge.Y<=greyFloor.Y && ledge.Right-ledge.Left>=GreyWidth()*.6;
         }
 
@@ -357,13 +367,10 @@ namespace OfficeChat {
             bool was=greyPointerIn;
             greyPointerIn=false;
             try {
-                if (greyPointerTest.HasValue || PresentationSource.FromVisual(greyActive.Layer)!=null) {
-                    Point point;
-                    if (greyPointerTest.HasValue) point=greyPointerTest.Value;
-                    else {
-                        var screen=System.Windows.Forms.Cursor.Position;
-                        point=greyActive.Layer.PointFromScreen(new Point(screen.X,screen.Y));
-                    }
+                // Only while the mouse is really over this surface; WPF gives DPI-correct coordinates.
+                var host=VisualTreeHelper.GetParent(greyActive.Layer) as UIElement;
+                if (greyPointerTest.HasValue || host!=null && host.IsMouseOver) {
+                    Point point=greyPointerTest.HasValue ? greyPointerTest.Value : Mouse.GetPosition(greyActive.Layer);
                     greyPointerIn=greyStage.Contains(point);
                     if (dt>0 && was) {
                         double speed=(point-greyPointer).Length/dt;
@@ -503,9 +510,12 @@ namespace OfficeChat {
             options.Add(new KeyValuePair<string,double>("sit",12));
             options.Add(new KeyValuePair<string,double>("groom",9));
             options.Add(new KeyValuePair<string,double>("loaf",7+12*(1-greyEnergy)));
-            options.Add(new KeyValuePair<string,double>("sleep",greyEnergy<.3 ? 40 : 3));
+            options.Add(new KeyValuePair<string,double>("sleep",greyEnergy<.35 ? 40 : 5));
             options.Add(new KeyValuePair<string,double>("wander",5+16*greyEnergy));
-            if (greyLedges.Count>1) options.Add(new KeyValuePair<string,double>("explore",4+22*greyEnergy));
+            if (greyLedges.Count>1) {
+                options.Add(new KeyValuePair<string,double>("explore",4+22*greyEnergy));
+                options.Add(new KeyValuePair<string,double>("climb",3+12*greyEnergy));
+            }
             if (greyFeet-GreyFeetOffset()-greyStage.Top>40) options.Add(new KeyValuePair<string,double>("catch",3+8*greyEnergy));
             if (greyOnMap && greyDeskInView) options.Add(new KeyValuePair<string,double>("home",7));
             for (int attempt=0;attempt<4;attempt++) {
@@ -523,6 +533,7 @@ namespace OfficeChat {
                     case "catch": StartGreyAct("catch",3.6); return;
                     case "wander": if (WanderGrey(false)) return; break;
                     case "explore": if (ExploreGrey()) return; break;
+                    case "climb": if (ClimbGrey()) return; break;
                     case "home": if (HomeGrey()) return; break;
                 }
             }
@@ -616,19 +627,7 @@ namespace OfficeChat {
                     QueueGrey(gait,here,new Point(edge,current.Y),current);
                     QueueGrey("fall",new Point(edge,current.Y),new Point(land,target.Y),target);
                     QueueGrey(gait,new Point(land,target.Y),new Point(x,target.Y),target);
-                } else {
-                    // Far above: only from the floor, up the nearer side wall and onto the ledge.
-                    if (current!=greyFloor) return false;
-                    bool leftWall=(target.Left+target.Right)/2<(greyStage.Left+greyStage.Right)/2;
-                    double wall=leftWall ? greyStage.Left : greyStage.Right-width;
-                    double land=GreyClamp(wall,target.Left,target.Right-width);
-                    if (Math.Abs(land-wall)>150) return false;
-                    double top=target.Y-Math.Min(18,rise*.2);
-                    QueueGrey(gait,here,new Point(wall,current.Y),current);
-                    QueueGrey("climb",new Point(wall,current.Y),new Point(wall,top),null);
-                    QueueGrey("jump",new Point(wall,top),new Point(land,target.Y),target);
-                    QueueGrey(gait,new Point(land,target.Y),new Point(x,target.Y),target);
-                }
+                } else if (!PlanGreyClimb(current,target,x,gait)) return false;
             }
             if (greyPath.Count==0) return false;
             greyMove=null;
@@ -641,6 +640,42 @@ namespace OfficeChat {
             greyX=greyHome.X;
             greyFeet=greyHome.Y;
             greyOn=new GreyLedge {Left=greyHome.X,Right=greyHome.X+GreyWidth(),Y=greyHome.Y};
+        }
+
+        // Up the nearer side wall, or the side of whatever bubble ends Grey's ledge, then a hop onto the target.
+        bool PlanGreyClimb(GreyLedge current,GreyLedge target,double x,string gait) {
+            double width=GreyWidth(), rise=current.Y-target.Y;
+            if (rise<40) return false;
+            bool leftWall=(target.Left+target.Right)/2<(greyStage.Left+greyStage.Right)/2;
+            double wall=leftWall ? greyStage.Left : greyStage.Right-width;
+            double foot=GreyClamp(wall,current.Left,current.Right-width);
+            double land=GreyClamp(foot,target.Left,target.Right-width);
+            if (Math.Abs(land-foot)>150) return false;
+            double top=target.Y-Math.Min(18,rise*.2);
+            greyPath.Clear();
+            QueueGrey(gait,new Point(greyX,greyFeet),new Point(foot,current.Y),current);
+            QueueGrey("climb",new Point(foot,current.Y),new Point(foot,top),null);
+            QueueGrey("jump",new Point(foot,top),new Point(land,target.Y),target);
+            QueueGrey(gait,new Point(land,target.Y),new Point(x,target.Y),target);
+            return greyPath.Count>0;
+        }
+
+        bool ClimbGrey() {
+            var current=greyOn ?? greyFloor;
+            var options=new List<GreyLedge>();
+            foreach (var ledge in greyLedges) if (ledge!=current && current.Y-ledge.Y>60) options.Add(ledge);
+            double width=GreyWidth();
+            while (options.Count>0) {
+                var target=options[greyRandom.Next(options.Count)];
+                options.Remove(target);
+                if (PlanGreyClimb(current,target,GreyRandom(target.Left,Math.Max(target.Left,target.Right-width)),"walk")) {
+                    greyMove=null;
+                    double roll=greyRandom.NextDouble();
+                    greyNext=roll<.4 ? "sit" : roll<.6 ? "groom" : roll<.8 ? "loaf" : null;
+                    return true;
+                }
+            }
+            return false;
         }
 
         void FallGrey() {

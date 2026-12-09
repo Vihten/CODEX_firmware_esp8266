@@ -116,6 +116,20 @@ try {
             Check (!$headroom.IntersectsWith((Invoke-Chat GreyBounds @($card)))) "A ledge at $($ledge.Y) puts Grey over another bubble"
         }
     }
+    # In a chat the floor is the composer's top rim, not the bottom edge of the window.
+    $rim=Invoke-Chat GreyBounds @((Field composerShelf))
+    Check (!$rim.IsEmpty -and [Math]::Abs((Field greyFloor).Y-($rim.Top+2)) -lt .5) "Grey's floor is not the composer rim: floor=$((Field greyFloor).Y) rim=$($rim.Top)"
+
+    # Switching conversations: Grey climbs out from behind one of the messages on screen.
+    for ($attempt=0;$attempt -lt 3;$attempt++) {
+        Invoke-Chat GreyEnterThread
+        Tick
+        Check ((Act) -ceq 'emerge' -and (Field greyOn).Source -and $cards -contains (Field greyOn).Source) "A conversation switch did not bring Grey out of a message (act=$(Act))"
+        $sprite=Field greySprite
+        Check ($null -ne $sprite.Clip -and $sprite.Clip.Bounds.Bottom -lt 45) 'Emerging Grey is not hidden behind the message edge'
+        for ($i=0;$i -lt 30;$i++) {Tick}
+        Check ((Act) -cne 'emerge' -and $null -eq $sprite.Clip) 'Grey stayed half hidden after emerging'
+    }
 
     $all=@{}
     $script:climbs=0; $script:lastClimb=$null
@@ -126,7 +140,7 @@ try {
         $seen=Simulate ($Minutes*60/3) "$($size[0])x$($size[1])"
         foreach ($k in $seen.Keys) {$all[$k]=1}
     }
-    foreach ($needed in 'sit','groom','loaf','sleep','stretch','catch','land','walk','jump') {
+    foreach ($needed in 'sit','groom','loaf','sleep','stretch','catch','emerge','walk','jump') {
         Check ($all.ContainsKey($needed)) "Grey never did '$needed' in $Minutes simulated minutes (saw $($all.Keys -join ','))"
     }
     Check ($script:climbs -ge [Math]::Max(2,[int]($Minutes/4))) "Grey climbed only $($script:climbs) times in $Minutes simulated minutes"
@@ -142,7 +156,13 @@ try {
     Check ($high) 'Grey could not plan a climb to any high bubble'
     $null=Invoke-Chat GoGrey @($high,[double]$high.Left,'walk')
     Set-Field greyNext 'sit'
-    Check (@((Path).ToArray() | Where-Object Kind -ceq 'climb').Count -eq 1) 'Route to a high bubble has no wall climb'
+    $climb=@((Path).ToArray() | Where-Object Kind -ceq 'climb')
+    Check ($climb.Count -eq 1) 'Route to a high bubble has no climb'
+    # The climb runs up the bubble's own side, never up empty air or the window frame.
+    $box=Invoke-Chat GreyBounds @($high.Source)
+    $width=68*(Field greyScale).ScaleX
+    Check ($climb[0].From.X+$width -ge $box.Left-.5 -and $climb[0].From.X -le $box.Right+.5 -and
+        ($climb[0].From.X -lt $box.Left -or $climb[0].From.X+$width -gt $box.Right)) "Climb at x=$($climb[0].From.X) is not beside the bubble $box"
     for ($i=0;$i -lt 900 -and (Moving);$i++) {Tick}
     Check ((Field greyOn) -and [object]::ReferenceEquals((Field greyOn).Source,$high.Source) -and [Math]::Abs((Field greyFeet)-$high.Y) -lt .5) 'Grey did not arrive on the high bubble'
     Check (Invoke-Chat GoGrey @($floor,[double]$floor.Left,'walk')) 'Grey could not plan the way down'
@@ -185,6 +205,8 @@ try {
 
     # A sleeping Grey wakes with a stretch when stroked.
     (Path).Clear(); Set-Field greyMove $null
+    $floor=Field greyFloor
+    Set-Field greyOn $floor; Set-Field greyFeet ([double]$floor.Y); Set-Field greyX ([double]$floor.Left+10)
     Invoke-Chat StartGreyAct @('sleep',[double]60)
     $x=Field greyX; $feet=Field greyFeet
     $body=[Windows.Point]::new($x+34*$scale,$feet-15*$scale)

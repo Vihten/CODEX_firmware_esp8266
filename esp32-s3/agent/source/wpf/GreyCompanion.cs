@@ -29,6 +29,7 @@ namespace OfficeChat {
             public Point From, To;
             public double Length, Time;
             public GreyLedge Onto;
+            public int Face; // climbing: +1 faces right, -1 faces left
         }
 
         readonly List<GreySurface> greySurfaces=new List<GreySurface>();
@@ -54,6 +55,7 @@ namespace OfficeChat {
         double greyActTime, greyActLength=2, greyLook, greyLookGoal, greyGlanceAt, greyHover, greyHearts;
         double greySwatReady, greyChaseReady, greyTurnReady, greyRelX=.78, greyTypingUntil=-1, greyFade=1;
         bool greyRight, greyPlaced, greyAtDesk, greyOnMap, greyDeskInView;
+        Rect greyShelf=Rect.Empty;
         Point greyPointer, greyHome;
         double greyPointerSpeed;
         bool greyPointerIn;
@@ -173,13 +175,22 @@ namespace OfficeChat {
                 } catch (InvalidOperationException) {}
                 if (stage.IsEmpty) stage=new Rect(layer.RenderSize);
             }
+            // In a conversation the floor is the composer's top rim, not the bottom of the window.
+            var shelf=Rect.Empty;
+            if (greyActive.Priority==1 && !greyOnMap && composerShelf!=null && composerShelf.IsVisible && threadLayers!=null && threadLayers.IsVisible) {
+                shelf=GreyBounds(composerShelf);
+                if (!shelf.IsEmpty && shelf.Top>=stage.Top+feet && shelf.Width>width*2)
+                    stage=new Rect(stage.Left,stage.Top,stage.Width,Math.Max(stage.Height,shelf.Top+2+(height-feet)-stage.Top));
+                else shelf=Rect.Empty;
+            }
+            greyShelf=shelf;
             if (greyStage!=stage) {
                 greyScanAt=-1;
                 // A resize reflows every bubble; a half-finished route would stretch across the jump.
                 if (greyMove!=null || greyPath.Count>0) greyPlaced=false;
             }
             greyStage=stage;
-            greyFloor.Y=Math.Max(stage.Top+feet,stage.Bottom-(height-feet)-2);
+            greyFloor.Y=shelf.IsEmpty ? Math.Max(stage.Top+feet,stage.Bottom-(height-feet)-2) : shelf.Top+2;
             greyDeskInView=false;
             if (greyOnMap && greyHomePortrait.ActualWidth>0) {
                 try {
@@ -229,6 +240,13 @@ namespace OfficeChat {
             if (greyAtDesk) return;
             greySprite.Pose(pose,phase,right,look,hearts,clock);
             greySprite.Opacity=greyFade;
+            if (greyMotion && greyMove==null && greyAct=="emerge") {
+                // Rising from behind the element: everything below its top edge stays hidden.
+                double a=Math.Min(1,greyActTime/greyActLength), eased=1-(1-a)*(1-a)*(1-a);
+                double sink=(1-eased)*GreyHeight();
+                greyPosition.Y+=sink;
+                greySprite.Clip=new RectangleGeometry(new Rect(-40,-60,150,60+GreyCompanionSprite.Floor-sink/greyScale.ScaleX+1));
+            } else if (greySprite.Clip!=null) greySprite.Clip=null;
         }
 
         void PlaceGrey() {
@@ -244,11 +262,32 @@ namespace OfficeChat {
                 StartGreyAct("desk",GreyRandom(6,14));
                 return;
             }
+            // Grey climbs out from behind one of the messages (or cards) on screen,
+            // preferring the newest ones near the bottom.
+            var perches=new List<GreyLedge>();
+            foreach (var ledge in greyLedges) if (ledge.Source!=null) perches.Add(ledge);
+            perches.Sort((a,b)=>b.Y.CompareTo(a.Y));
+            if (perches.Count>0) {
+                var perch=perches[Math.Min(perches.Count-1,(int)Math.Floor(Math.Pow(greyRandom.NextDouble(),2)*Math.Min(4,perches.Count)))];
+                greyOn=perch;
+                greyFeet=perch.Y;
+                greyX=GreyRandom(perch.Left,Math.Max(perch.Left,perch.Right-width));
+                greyRight=greyX+width/2<(greyStage.Left+greyStage.Right)/2;
+                StartGreyAct("emerge",.9);
+                greyNext="perk";
+                return;
+            }
             greyOn=greyFloor;
             greyFeet=greyFloor.Y;
             greyX=GreyClamp(greyStage.Left+GreyClamp(greyRelX,0,1)*Math.Max(0,greyStage.Width-width),greyFloor.Left,greyFloor.Right-width);
-            // A sleeping cat keeps sleeping in the next window; anyone else lands with a small hop.
-            if (greyAct!="sleep" && greyAct!="loaf") StartGreyAct("land",.32);
+            StartGreyAct("emerge",.9);
+            greyNext="perk";
+        }
+
+        // A conversation switch: Grey reappears from one of the new conversation's messages.
+        void GreyEnterThread() {
+            if (greyActive==null || greyActive.Priority!=1) return;
+            greyPlaced=false;
         }
 
         IEnumerable<FrameworkElement> GreyCandidates() {
@@ -302,8 +341,8 @@ namespace OfficeChat {
                 if (boxes.Count>160) break;
             }
             // The floor runs only where no bubble reaches down to it, so Grey never sits on the newest message.
-            greyFloor.Left=stage.Left+2;
-            greyFloor.Right=stage.Right-2;
+            greyFloor.Left=greyShelf.IsEmpty ? stage.Left+2 : Math.Max(stage.Left+2,greyShelf.Left+12);
+            greyFloor.Right=greyShelf.IsEmpty ? stage.Right-2 : Math.Min(stage.Right-2,greyShelf.Right-12);
             var clear=GreyClearSpan(boxes,null,greyFloor.Left,greyFloor.Right,greyFloor.Y-feet,greyFloor.Y+GreyHeight()-feet);
             if (clear.Value-clear.Key>=width*1.2) { greyFloor.Left=clear.Key; greyFloor.Right=clear.Value; }
             greyLedges.Clear();
@@ -514,7 +553,7 @@ namespace OfficeChat {
             options.Add(new KeyValuePair<string,double>("wander",5+16*greyEnergy));
             if (greyLedges.Count>1) {
                 options.Add(new KeyValuePair<string,double>("explore",4+22*greyEnergy));
-                options.Add(new KeyValuePair<string,double>("climb",3+12*greyEnergy));
+                options.Add(new KeyValuePair<string,double>("climb",6+14*greyEnergy));
             }
             if (greyFeet-GreyFeetOffset()-greyStage.Top>40) options.Add(new KeyValuePair<string,double>("catch",3+8*greyEnergy));
             if (greyOnMap && greyDeskInView) options.Add(new KeyValuePair<string,double>("home",7));
@@ -609,7 +648,9 @@ namespace OfficeChat {
                 QueueGrey(gait,here,new Point(x,target.Y),target);
             } else {
                 double rise=greyFeet-target.Y;
-                if (Math.Abs(rise)<=135) {
+                // A tall bubble right beside him is often climbed up its side instead of leapt onto.
+                if (rise>70 && rise<=135 && greyRandom.NextDouble()<.45 && PlanGreyClimb(current,target,x,gait)) {
+                } else if (Math.Abs(rise)<=135) {
                     double take=GreyClamp(x,current.Left,current.Right-width);
                     double land=GreyClamp(take,target.Left,target.Right-width);
                     if (Math.Abs(land-take)>150) take=GreyClamp(land,current.Left,current.Right-width);
@@ -642,19 +683,30 @@ namespace OfficeChat {
             greyOn=new GreyLedge {Left=greyHome.X,Right=greyHome.X+GreyWidth(),Y=greyHome.Y};
         }
 
-        // Up the nearer side wall, or the side of whatever bubble ends Grey's ledge, then a hop onto the target.
+        // Up the side of the target bubble itself, from a spot on Grey's ledge right beside it,
+        // then over the rim onto its top. There is no climbing on thin air or the window frame.
         bool PlanGreyClimb(GreyLedge current,GreyLedge target,double x,string gait) {
             double width=GreyWidth(), rise=current.Y-target.Y;
-            if (rise<40) return false;
-            bool leftWall=(target.Left+target.Right)/2<(greyStage.Left+greyStage.Right)/2;
-            double wall=leftWall ? greyStage.Left : greyStage.Right-width;
-            double foot=GreyClamp(wall,current.Left,current.Right-width);
-            double land=GreyClamp(foot,target.Left,target.Right-width);
-            if (Math.Abs(land-foot)>150) return false;
-            double top=target.Y-Math.Min(18,rise*.2);
+            if (rise<40 || target.Source==null) return false;
+            var box=GreyBounds(target.Source);
+            if (box.IsEmpty) return false;
+            // Upright, Grey's body is a narrow column (art x 24..44) that should hug the bubble's side;
+            // his middle must still stand on the current ledge, which stops short of the bubble above.
+            double scale=greyScale.ScaleX;
+            double low=Math.Max(current.Left-width/2,greyStage.Left), high=Math.Min(current.Right-width/2,greyStage.Right-width);
+            double fromLeft=box.Left-44*scale, fromRight=box.Right-24*scale;
+            bool leftOk=fromLeft>=low-2 && fromLeft<=high+2, rightOk=fromRight>=low-2 && fromRight<=high+2;
+            if (!leftOk && !rightOk) return false;
+            bool useLeft=leftOk && (!rightOk || Math.Abs(fromLeft-greyX)<=Math.Abs(fromRight-greyX));
+            double foot=GreyClamp(useLeft ? fromLeft : fromRight,low,high);
+            double land=GreyClamp(useLeft ? box.Left+4 : box.Right-width-4,target.Left,target.Right-width);
+            double top=target.Y-Math.Min(14,rise*.2);
             greyPath.Clear();
             QueueGrey(gait,new Point(greyX,greyFeet),new Point(foot,current.Y),current);
             QueueGrey("climb",new Point(foot,current.Y),new Point(foot,top),null);
+            if (greyPath.Count>0) {
+                foreach (var leg in greyPath) if (leg.Kind=="climb") leg.Face=useLeft ? 1 : -1;
+            }
             QueueGrey("jump",new Point(foot,top),new Point(land,target.Y),target);
             QueueGrey(gait,new Point(land,target.Y),new Point(x,target.Y),target);
             return greyPath.Count>0;
@@ -731,7 +783,7 @@ namespace OfficeChat {
                 }
             }
             if (Math.Abs(move.To.X-move.From.X)>2) greyRight=move.To.X>move.From.X;
-            if (move.Kind=="climb") greyRight=greyX+GreyWidth()/2>(greyStage.Left+greyStage.Right)/2;
+            if (move.Kind=="climb") greyRight=move.Face!=0 ? move.Face>0 : greyX+GreyWidth()/2>(greyStage.Left+greyStage.Right)/2;
             if (a<1) return;
             greyX=move.To.X;
             greyFeet=move.To.Y;
@@ -772,7 +824,8 @@ namespace OfficeChat {
                 case "groom": pose="groom"; phase=(t/1.7)%1; return;
                 case "sleep": pose="sleep"; phase=(t/4.2)%1; return;
                 case "loaf": pose="rest"; phase=(t/3.4)%1; return;
-                case "perk": pose="perk"; phase=.5; return;
+                case "perk": pose="perk"; phase=Math.Min(1,t/length); return;
+                case "emerge": pose="sit"; phase=0; return;
                 case "desk": pose="rest"; phase=.5; return;
                 default: pose="sit"; phase=(t/3)%1; return;
             }

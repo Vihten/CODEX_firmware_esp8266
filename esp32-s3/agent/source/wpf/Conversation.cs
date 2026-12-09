@@ -299,7 +299,7 @@ namespace OfficeChat {
 
         void LayoutThread(bool switched,bool loadOlder) {
             var messages=SelectedThread();
-            if(switched) threadIntroDone=false;
+            if(switched) { threadIntroDone=false; GreyEnterThread(); }
             bool animate=threadIntroDone && !loadOlder && Motion.Enabled;
             var fresh=new List<ThreadCard>();
             bool bottom=!loadOlder && (switched || threadScroll.ScrollableHeight-threadScroll.VerticalOffset<2);

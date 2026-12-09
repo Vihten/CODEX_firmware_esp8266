@@ -168,6 +168,7 @@ namespace OfficeChat {
                 e.Handled=true;
             };
             threadScroll.ScrollChanged+=delegate(object sender,ScrollChangedEventArgs e) {
+                if(e.OriginalSource==threadScroll) GreyFeedScrolled(e.VerticalChange);
                 if(e.OriginalSource!=threadScroll || threadPainting) return;
                 if(threadHasOlder && threadScroll.VerticalOffset<=1 && e.VerticalChange<0) PaintThread(false,true);
                 ScheduleThreadReads();

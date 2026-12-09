@@ -325,8 +325,9 @@ namespace OfficeChat {
                     shape=Shape.Stand;
                     body.RotateAt(180+7*stride,33,30.6);
                     for (int i=0;i<4;i++) { angle[i]=(i%2==0 ? -14 : 14)+20*Math.Sin(t+i*1.4); stretch[i]=.95; }
-                    headX=50; headY=27.6;
-                    headTurn=197-7*stride;
+                    headX=50; headY=30.4;
+                    // The head turns over with the body: crown towards the floor, chin up.
+                    headTurn=62-7*stride;
                     tailCurve=TailCurve(13,22, 8,23, 3,21.6, -2,22, -6,22.4, -9,24, -10.6,25.6+flick);
                     break;
                 }

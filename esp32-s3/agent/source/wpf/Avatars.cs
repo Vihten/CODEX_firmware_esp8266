@@ -746,13 +746,13 @@ namespace OfficeChat {
             ring=halo;
             var cell=new Button {Content=halo,Width=44,Height=46,Template=BareTemplate(),Cursor=Cursors.Hand,Focusable=false};
             Action pulse=delegate {Motion.Appear(halo,0.86,0,0,new Point(0.5,0.5),Motion.Bubble,false,false);};
-            cell.MouseEnter+=delegate {pulse();};
             if (animatePress) {
                 cell.PreviewMouseLeftButtonDown+=delegate {pulse();};
                 cell.PreviewKeyDown+=delegate(object sender,KeyEventArgs e) {
                     if (!e.IsRepeat && (e.Key==Key.Space || e.Key==Key.Enter)) pulse();
                 };
             }
+            else cell.MouseEnter+=delegate {pulse();};
             return cell;
         }
 

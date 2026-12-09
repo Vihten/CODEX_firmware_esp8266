@@ -819,7 +819,10 @@ public sealed class PeerWireV1 : IDisposable {
             if (!preSend) return Int64.MaxValue;
             long deadline=Convert.ToInt64(board["chime_deadline_ms"]), started=Convert.ToInt64(board["started"]);
             long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            Require(started>0 && started<=now/1000 && deadline>now && deadline-now<=5000,
+            object selected;
+            string sound = board.TryGetValue("board_sound",out selected) ? selected as string : null;
+            int windowMs = sound=="clap" || sound=="gay" || sound=="blyat" ? 15000 : 5000;
+            Require(started>0 && started<=now/1000 && deadline>now && deadline-now<=windowMs,
                 "Expired pre-send chime");
             return deadline;
         }
@@ -867,7 +870,11 @@ public sealed class PeerWireV1 : IDisposable {
         return SendPreBoardChime(device,uuid,volume,"fart");
     }
     static void CheckSound(string sound) {
-        Require(sound=="fart" || sound=="bell" || sound=="pulse" || sound=="rise" || sound=="mute","Invalid chime sound");
+        switch (sound) {
+            case "fart": case "mute": case "bell": case "pulse": case "rise":
+            case "bark": case "pipe": case "gay": case "pig": case "clap": case "ahh": case "blyat": return;
+            default: throw new IOException("Invalid chime sound");
+        }
     }
     public string SendPreBoardChime(string device,string uuid,int volume,string sound) {
         CheckSound(sound);

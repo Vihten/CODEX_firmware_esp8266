@@ -988,7 +988,7 @@ function New-ChatAttachmentDraft([string]$Root,[string[]]$RecipientIds,[string]$
 
 function Get-ChatBoardSound($Sound) {
     if ($null -eq $Sound) { return 'fart' }
-    if ($Sound -isnot [string] -or $Sound -cnotin 'fart','bell','pulse','rise','mute') { throw 'Invalid board sound' }
+    if ($Sound -isnot [string] -or $Sound -cnotin 'fart','bell','pulse','rise','mute','bark','pipe','gay','pig','clap','ahh','blyat') { throw 'Invalid board sound' }
     return $Sound
 }
 
@@ -1109,7 +1109,9 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now,$
             if ($Target.state -ceq 'pending') {
                 $requestChime = $board -and $Target.board_sound -cne 'mute' -and $Target.chime_volume -gt 0 -and !$Target.started -and !$Target.chime_deadline_ms -and $null -ne $Context.ChimeQueue
                 if ($requestChime) {
-                    $deadline = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 5000
+                    # Allow longer recordings to finish before posting; keep the usual short fallback.
+                    $waitMs = if ($Target.board_sound -cin 'clap','gay','blyat') { 15000L } else { 5000L }
+                    $deadline = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + $waitMs
                     $Target | Add-Member NoteProperty chime_deadline_ms $deadline -Force
                 }
                 if ($board) { $Target | Add-Member NoteProperty board_to $boardTo -Force }
@@ -1124,7 +1126,7 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now,$
                             $done = [Threading.Tasks.TaskCompletionSource[bool]]::new()
                             $Context.ChimeQueue.Enqueue(@{Device=$Target.device; Id=$Message.id; Volume=$Target.chime_volume; SoundId=(Get-ChatBoardSound $Target.board_sound); Done=$done; Deadline=$deadline})
                             # Only the dedicated board runspace waits. Election and status I/O run on the audio worker.
-                            $left = [Math]::Max(0L, [Math]::Min(5000L, $deadline - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))
+                            $left = [Math]::Max(0L, [Math]::Min($waitMs, $deadline - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))
                             if (-not $done.Task.Wait([int]$left)) {
                                 Write-ChatDiagnosticLog $Context 'board chime sender: timeout'
                             }
@@ -1306,7 +1308,7 @@ function Update-ChatPeerChime($Peer,$WorkerContext) {
                 continue
             }
             $Context.ChimeClaim = $claim
-            $Context.ChimeTask = Start-SpeakerPlayback -EndpointId $Context.ChimeEndpoint -GainPercent $volume -TimeoutSeconds 5 -SoundId $soundId
+            $Context.ChimeTask = Start-SpeakerPlayback -EndpointId $Context.ChimeEndpoint -GainPercent $volume -TimeoutSeconds 15 -SoundId $soundId
         } catch {
             $null = $Peer.CompleteChime($claim[0],$claim[1],$claim[2],$false)
             throw

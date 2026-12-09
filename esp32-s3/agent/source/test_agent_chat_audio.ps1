@@ -51,6 +51,36 @@ foreach ($id in 'bell','pulse','rise','mute') {
     }
     if ($nonzero -ne ($id -ne 'mute') -or $wave.Length -gt 88244) { throw "Unexpected sound preset $id" }
 }
+# Frame counts and hashes come from the seven canonical source WAVs at half gain.
+# Skip the Bluetooth lead-in and tail when comparing the original recording.
+$recordings = @{
+    bark = @(26901,'6294742CC3DFFB2B55951640D8C36E663777FB2FD9018C370C884F432D4B0F21')
+    pipe = @(61440,'01EA408EB684413401FA2BB1C4E3BA8CBE040D2B43AC5E836B389B6D0A74178F')
+    gay = @(121364,'76FF6A2AFB519DC8D0695CE2A5F9412D81644B24F8E274FD813231D34C1FC083')
+    pig = @(50136,'BAB5EAF6194E2B321E4D4F73322E733E93D8E9D80644936C38903F3792F99B2C')
+    clap = @(190656,'13EB2DAAA7639A1ED167E09DF61736B0333847AE2B86BB924F077216C695FE42')
+    ahh = @(28387,'A22DE3BE4F4E04415850B91E50DA43E7E267216814817CB516DA542F8DBB48CA')
+    blyat = @(94080,'2575149400FF1FFD6DC7914146E189BBA7CA9F6C67363E0C9E40E2D8FBE7532F')
+}
+$sha = [Security.Cryptography.SHA256]::Create()
+try {
+    foreach ($id in $recordings.Keys) {
+        $frames,$expected = $recordings[$id]
+        $wave = [OfficeChat.BoardSounds]::Wave($id,50)
+        $size = 2*$frames
+        if ($wave.Length -ne 44+$lead+$size+$tail -or
+            [BitConverter]::ToInt32($wave,4) -ne $wave.Length-8 -or
+            [BitConverter]::ToInt32($wave,40) -ne $wave.Length-44 -or
+            [BitConverter]::ToInt32($wave,24) -ne 22050) { throw "Invalid recording layout: $id" }
+        $digest = [BitConverter]::ToString($sha.ComputeHash($wave,44+$lead,$size)).Replace('-','')
+        if ($digest -cne $expected) { throw "Recording or gain changed: $id" }
+        $silent = [OfficeChat.BoardSounds]::Wave($id,0)
+        $zeroHash = [Convert]::ToBase64String($sha.ComputeHash([byte[]]::new($wave.Length-44)))
+        if ([Convert]::ToBase64String($sha.ComputeHash($silent,44,$silent.Length-44)) -cne $zeroHash) {
+            throw "Nonzero muted sample: $id"
+        }
+    }
+} finally { $sha.Dispose() }
 Assert-Throws { [OfficeChat.BoardSounds]::Wave('unsupported',200) } 'Unknown board sound'
 $devices = [CodexLan.SpeakerAudio]::Devices()
 $missingId = [guid]::NewGuid().ToString()

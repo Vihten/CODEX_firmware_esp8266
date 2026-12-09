@@ -89,13 +89,15 @@ function Pump-PickerInput {
     [Windows.Threading.Dispatcher]::PushFrame($frame)
 }
 function Click-PickerControl($id) {
-    Check ($id -cin 'BoardSelect_pulse','BoardCurrentPreview','BoardPreview_rise','BoardAttention') "Unexpected native input target $id"
+    Check ($id -cin 'BoardSelect_pipe','BoardCurrentPreview','BoardPreview_clap','BoardAttention') "Unexpected native input target $id"
     $popup=Field boardSettingsPopup
     $button=Control $popup.Child $id
     Check ($popup.IsOpen -and $button.IsVisible -and $button.IsEnabled) "Cannot click $id"
     $center=[Windows.Point]::new($button.ActualWidth/2,$button.ActualHeight/2)
     $screen=$button.PointToScreen($center)
     $position=[Drawing.Point]::new([int]$screen.X,[int]$screen.Y)
+    $previewPad=$id -cin 'BoardCurrentPreview','BoardPreview_clap'
+    if ($previewPad) { $beforeHover=$button.Content.RenderTransform }
     [Windows.Forms.Cursor]::Position=$position
     [Windows.Input.Mouse]::Synchronize()
     $hover=[Diagnostics.Stopwatch]::StartNew()
@@ -107,8 +109,10 @@ function Click-PickerControl($id) {
     $hit=$popup.Child.InputHitTest($popup.Child.PointFromScreen([Windows.Point]::new($position.X,$position.Y)))
     Check ($hit -eq $button -or ($hit -and $button.IsAncestorOf($hit))) "Fixture hit test missed $id at $position"
     $source=[Windows.PresentationSource]::FromVisual($popup.Child)
-    $previewPad=$id -cin 'BoardCurrentPreview','BoardPreview_rise'
-    if ($previewPad) { $beforePress=$button.Content.RenderTransform }
+    if ($previewPad) {
+        $beforePress=$button.Content.RenderTransform
+        Check ($beforePress -eq $beforeHover) "Hover animated $id before the press"
+    }
     $receipt=@{clicked=$false}
     $handler=[Windows.RoutedEventHandler]{$receipt.clicked=$true}
     $button.Add_Click($handler)
@@ -120,15 +124,15 @@ function Click-PickerControl($id) {
             if (!$receipt.clicked) {Start-Sleep -Milliseconds 10}
         } while (!$receipt.clicked -and $clock.ElapsedMilliseconds -lt 1500)
         Check $receipt.clicked "Native click did not reach $id (board=$withBoard, open=$($popup.IsOpen), hover=$($button.IsMouseOver), target=$([Windows.Input.Mouse]::DirectlyOver))"
-        if ($previewPad) { Assert-PressMotion $button $beforePress 'mouse' }
+        if ($previewPad) { Assert-HaloMotion $button $beforePress 'mouse' }
     } finally { $button.Remove_Click($handler) }
 }
-function Assert-PressMotion($button,$previous,$inputName) {
+function Assert-HaloMotion($button,$previous,$inputName) {
     $motionEnabled=$type.Assembly.GetType('OfficeChat.Motion').GetProperty('Enabled').GetValue($null)
     $current=$button.Content.RenderTransform
     if ($motionEnabled) {
         Check ($current -ne $previous -and $current -is [Windows.Media.TransformGroup] -and
-            $current.Children[0] -is [Windows.Media.ScaleTransform] -and $current.Children[0].HasAnimatedProperties) "Missing halo scale animation on $inputName press"
+            $current.Children[0] -is [Windows.Media.ScaleTransform] -and $current.Children[0].HasAnimatedProperties) "Missing halo scale animation on $inputName"
     } else {
         Check ($current -eq $previous) "Unexpected halo motion on $inputName with animations disabled"
     }
@@ -138,26 +142,26 @@ function Test-PickerMouse($withBoard) {
     $popup=Field boardSettingsPopup
     $settle=[Diagnostics.Stopwatch]::StartNew()
     do { Pump-PickerInput; Start-Sleep -Milliseconds 10 } while ($settle.ElapsedMilliseconds -lt 450)
-    Check (!$select.pulse.IsChecked -and !(Field boardPreview)) 'Expected an unselected pulse and silent preview'
-    Click-PickerControl BoardSelect_pulse
-    Check ($select.pulse.IsChecked -and !(Field boardPreview)) 'Native selection failed or started playback'
-    foreach ($sample in 'pulse','rise') {
-        if ($sample -eq 'pulse') {Click-PickerControl BoardCurrentPreview} else {Click-PickerControl BoardPreview_rise}
+    Check (!$select.pipe.IsChecked -and !(Field boardPreview)) 'Expected an unselected pipe and silent preview'
+    Click-PickerControl BoardSelect_pipe
+    Check ($select.pipe.IsChecked -and !(Field boardPreview)) 'Native selection failed or started playback'
+    foreach ($sample in 'pipe','clap') {
+        if ($sample -eq 'pipe') {Click-PickerControl BoardCurrentPreview} else {Click-PickerControl BoardPreview_clap}
         $stream=Field boardPreviewStream
         $expected=$type.Assembly.GetType('OfficeChat.BoardSounds')::Wave($sample,200)
         Check ((Field boardPreview) -and $stream -and [Convert]::ToBase64String($stream.ToArray()) -ceq
             [Convert]::ToBase64String($expected)) "Native preview did not play $sample"
-        Check ($popup.IsOpen -and $select.pulse.IsChecked) "Native preview changed selection or dismissed the picker"
+        Check ($popup.IsOpen -and $select.pipe.IsChecked) "Native preview changed selection or dismissed the picker"
     }
-    $pad=$preview.rise
+    $pad=$preview.clap
     $beforeSpace=$pad.Content.RenderTransform
     $space=[Windows.Input.KeyEventArgs]::new([Windows.Input.Keyboard]::PrimaryDevice,
         [Windows.PresentationSource]::FromVisual($pad),0,[Windows.Input.Key]::Space)
     $space.RoutedEvent=[Windows.Input.Keyboard]::PreviewKeyDownEvent
     $pad.RaiseEvent($space)
-    Assert-PressMotion $pad $beforeSpace 'Space'
+    Assert-HaloMotion $pad $beforeSpace 'Space'
     $snap=Snapshot
-    if ($withBoard) {Check ($snap.board_sound -ceq 'pulse') 'Board snapshot lost native selection'}
+    if ($withBoard) {Check ($snap.board_sound -ceq 'pipe') 'Board snapshot lost native selection'}
     else {Check (!$snap.PSObject.Properties['board_sound']) 'Peer snapshot included a board sound'}
 }
 function Get-SettingsPopup($opener) {
@@ -266,6 +270,13 @@ try {
     $avatar=Field selfPicker
     Check ($avatar.IsOpen) 'Avatar picker frame reference unavailable'
     $reference=$avatar.Child
+    $reference.UpdateLayout()
+    $accessory=Control $reference 'AccessoryNone0'
+    $beforeEnter=$accessory.Content.RenderTransform
+    $enter=[Windows.Input.MouseEventArgs]::new([Windows.Input.Mouse]::PrimaryDevice,0)
+    $enter.RoutedEvent=[Windows.Input.Mouse]::MouseEnterEvent
+    $accessory.RaiseEvent($enter)
+    Assert-HaloMotion $accessory $beforeEnter 'avatar hover'
     $avatar.IsOpen=$false
     $window.Dispatcher.Invoke([Action]{},[Windows.Threading.DispatcherPriority]::Background)
     $before=@(Get-ComposerSamples $window.Content)
@@ -283,7 +294,8 @@ try {
     Assert-PickerFrame $popup.Child $reference
     $select=@{}
     $preview=@{}
-    foreach ($id in 'fart','bell','pulse','rise','mute') {
+    $sounds=@('fart','bark','pipe','gay','pig','clap','ahh','blyat')
+    foreach ($id in ($sounds + 'mute')) {
         $select[$id]=Control $popup.Child "BoardSelect_$id"
         Check ($select[$id] -is [Windows.Controls.RadioButton] -and $select[$id].Focusable) "Missing sound radio $id"
         if ($id -ne 'mute') {
@@ -293,7 +305,7 @@ try {
     }
     Check (!(Control $popup.Child 'BoardPreview_mute')) 'Mute has a preview'
     Check ($select.fart.IsChecked -and (Snapshot).board_sound -ceq 'fart') 'Wrong default sound'
-    foreach ($id in 'pulse','rise','mute','fart','bell') {
+    foreach ($id in 'pipe','clap','mute','gay','pig','ahh','blyat','fart','bark') {
         Activate-Control $select[$id]
         $checked=@($select.Keys | Where-Object { $select[$_].IsChecked })
         Check ($checked.Count -eq 1 -and $checked[0] -ceq $id -and (Snapshot).board_sound -ceq $id) "Wrong selection for $id"
@@ -312,13 +324,13 @@ try {
     Test-PickerMouse $false
     Close-SettingsPopup $popup
     Invoke-Composer SelectConversation @('board')
-    Check ($select.bell.IsChecked -and (Snapshot).board_sound -ceq 'bell') 'Parked sound-only draft lost'
+    Check ($select.bark.IsChecked -and (Snapshot).board_sound -ceq 'bark') 'Parked sound-only draft lost'
     Activate-Control $gain
     $popup=Get-SettingsPopup $gain
     Test-PickerMouse $true
     Invoke-Composer ApplyComposerDraft @((Data $savedSound))
     Invoke-Composer UpdateComposerControls
-    Check ($select.bell.IsChecked -and (Snapshot).board_sound -ceq 'bell') 'Saved sound failed to restore'
+    Check ($select.bark.IsChecked -and (Snapshot).board_sound -ceq 'bark') 'Saved sound failed to restore'
     foreach ($view in 'map','chat') {
         if ($popup.IsOpen) { Close-SettingsPopup $popup }
         Invoke-Composer SetOfficeView @(($view -eq 'map'))
@@ -327,7 +339,7 @@ try {
         Check ($gain.IsVisible -and $gain.IsEnabled) "Missing settings speaker in $view"
         Activate-Control $gain
         $popup=Get-SettingsPopup $gain
-        Check ($window.ActualWidth -eq $ComposerWidth -and $select.bell.IsChecked) "Wrong viewport or selection in $view"
+        Check ($window.ActualWidth -eq $ComposerWidth -and $select.bark.IsChecked) "Wrong viewport or selection in $view"
         $panel=Control $popup.Child 'BoardSettingsPanel'
         $levels=Control $panel 'BoardSettingsLevels'
         $attention=Control $levels 'BoardAttention'
@@ -352,10 +364,13 @@ try {
                     $nameBox.Right -gt $pads[$id].Left) "Name detached from $id pad"
             }
         }
-        Check ($pads.fart.Right -le $pads.bell.Left -and $pads.pulse.Right -le $pads.rise.Left -and
-            $pads.fart.Bottom -le $pads.pulse.Top -and [Math]::Abs($pads.fart.Top-$pads.bell.Top) -le 1 -and
-            [Math]::Abs($pads.pulse.Top-$pads.rise.Top) -le 1 -and [Math]::Abs($pads.fart.Left-$pads.pulse.Left) -le 1 -and
-            [Math]::Abs($pads.bell.Left-$pads.rise.Left) -le 1) "Expected two columns of sound pads in $view at $ComposerWidth"
+        for ($i=0;$i -lt $sounds.Count;$i+=2) {
+            $first=$pads[$sounds[$i]]
+            $second=$pads[$sounds[$i+1]]
+            Check ($first.Right -le $second.Left -and [Math]::Abs($first.Top-$second.Top) -le 1 -and
+                [Math]::Abs($first.Left-$pads.fart.Left) -le 1 -and [Math]::Abs($second.Left-$pads.bark.Left) -le 1 -and
+                ($i -eq 0 -or $pads[$sounds[$i-2]].Bottom -le $first.Top)) "Unexpected pad layout in $view at $ComposerWidth"
+        }
         Capture $popup.Child "board-settings-$view-$ComposerWidth.png"
     }
     $slider=Control $popup.Child 'BoardVolumeSlider'
@@ -402,11 +417,15 @@ try {
     Check ($slider.ActualWidth -gt 75 -and $gain.ActualWidth -ge 32) 'Compact gain control clipped'
     Check ($speed.ActualWidth -eq $slider.ActualWidth -and $speedPercent.ActualWidth -gt 20) 'Compact speed control clipped'
     Activate-Control $select.mute
-    foreach ($id in 'fart','bell','pulse','rise') {
+    $waveforms=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    foreach ($id in $sounds) {
         Click $preview[$id]
         $stream=Field boardPreviewStream
         $expected=$type.Assembly.GetType('OfficeChat.BoardSounds')::Wave($id,73)
-        Check ((Field boardPreview) -and $stream -and [Convert]::ToBase64String($stream.ToArray()) -ceq [Convert]::ToBase64String($expected)) "Wrong preview waveform or gain for $id"
+        $actual=[Convert]::ToBase64String($stream.ToArray())
+        Check ((Field boardPreview) -and $actual -ceq [Convert]::ToBase64String($expected)) "Wrong preview waveform or gain for $id"
+        Check (!$waveforms.ContainsKey($actual)) "$id played the same sample as $($waveforms[$actual])"
+        $waveforms[$actual]=$id
         Check ($select.mute.IsChecked -and (Snapshot).board_sound -ceq 'mute') "Previewing $id changed selection"
     }
     Close-SettingsPopup $popup
@@ -455,7 +474,13 @@ try {
     Check (!(Snapshot).attention_recipients) 'Board toggle retained attention'
     Invoke-Composer ApplyComposerDraft @((Data $draft))
     Invoke-Composer ResetComposerDraft
-    Check (!(Snapshot).attention_recipients -and (Snapshot).board_sound -ceq 'pulse') 'Reset did not restore the selected default or clear attention'
+    Check (!(Snapshot).attention_recipients -and (Snapshot).board_sound -ceq 'pipe') 'Reset did not restore the selected default or clear attention'
+    foreach ($retired in 'bell','pulse','rise') {
+        Check (!(Control $popup.Child "BoardSelect_$retired") -and !(Control $popup.Child "BoardPreview_$retired")) "Retired pad $retired still visible"
+        $draft.board_sound=$retired
+        Invoke-Composer ApplyComposerDraft @((Data $draft))
+        Check ((Snapshot).board_sound -ceq 'fart' -and $select.fart.IsChecked) "Retired draft sound $retired did not normalize to fart"
+    }
     $draft.PSObject.Properties.Remove('board_sound')
     Invoke-Composer ApplyComposerDraft @((Data $draft))
     Check ((Snapshot).board_sound -ceq 'fart') 'Legacy draft default'

@@ -88,9 +88,13 @@ namespace OfficeChat {
                 tiles.Children.Add(tile);
             };
             addPad("fart","Пук","#217C99","M2 12 H5 L7 7 L10 17 L13 5 L15 15 L18 10 L20 12 H22");
-            addPad("bell","Дзвінок","#247E6F","M5 16 Q7 14 7 10 Q7 5 12 5 Q17 5 17 10 Q17 14 19 16 Z M10 19 Q12 22 14 19");
-            addPad("pulse","Пульс","#5264A1","M2 15 H5 V8 H9 V15 H13 V8 H17 V15 H22");
-            addPad("rise","Підйом","#A46832","M3 18 H8 V14 H13 V10 H18 V6 H22");
+            addPad("bark","Гавкіт","#7E593D","M3 14 L5 6 L9 10 L13 8 L16 11 L21 12 L20 16 L14 17 L12 20 M9 12 L10 12");
+            addPad("pipe","Труба","#526481","M4 4 H10 V12 H20 V18 H9 Q4 18 4 13 Z M18 10 V20 M3 6 H11");
+            addPad("gay","Гей","#805398","M3 17 Q3 7 12 7 Q21 7 21 17 M6 17 Q6 10 12 10 Q18 10 18 17 M9 17 Q9 13 12 13 Q15 13 15 17");
+            addPad("pig","Хрюк","#974D6E","M4 13 L3 6 L9 8 Q12 6 15 8 L21 6 L20 13 Q20 20 12 20 Q4 20 4 13 Z M9 14 Q12 11 15 14 Q16 17 12 17 Q8 17 9 14 Z");
+            addPad("clap","Оплески","#946129","M4 11 L8 14 L9 7 L11 7 L11 13 L14 6 L16 7 L14 14 L18 10 L20 12 L16 18 Q11 24 6 17 Z M4 4 L6 6 M13 2 V4 M20 4 L18 6");
+            addPad("ahh","А-а-а!","#247E6F","M5 4 H19 Q21 4 21 7 V15 Q21 18 18 18 H11 L6 22 V18 H5 Q3 18 3 15 V7 Q3 4 5 4 Z M9 14 L12 7 L15 14 M10 12 H14");
+            addPad("blyat","Блять!","#984A38","M3 10 L8 9 L7 3 L12 7 L17 3 L17 9 L22 10 L18 14 L20 20 L13 18 L8 22 L8 17 L2 16 Z M12 9 V13 M12 15 V16");
             addName("mute","Без звуку",panel);
             refresh = id => {
                 restoring = true;

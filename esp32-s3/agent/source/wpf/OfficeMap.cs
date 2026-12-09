@@ -111,6 +111,15 @@ namespace OfficeChat {
             return block;
         }
 
+        static DoubleAnimationUsingKeyFrames GreyIdleMotion(params double[] keys) {
+            var motion=new DoubleAnimationUsingKeyFrames {Duration=TimeSpan.FromSeconds(keys[keys.Length-2]),RepeatBehavior=RepeatBehavior.Forever};
+            for (int i=0;i<keys.Length;i+=2)
+                motion.KeyFrames.Add(new SplineDoubleKeyFrame(keys[i+1],KeyTime.FromTimeSpan(TimeSpan.FromSeconds(keys[i])),new KeySpline(.42,0,.58,1)));
+            Timeline.SetDesiredFrameRate(motion,24);
+            motion.Freeze();
+            return motion;
+        }
+
         void AddGreyCatDesk(Grid grid,int col,int row) {
             var desk=AddEmptyDesk(grid,col,row);
             desk.IsEnabled=false;
@@ -126,27 +135,80 @@ namespace OfficeChat {
             var glint=FrozenBrush(Color.FromRgb(252,237,204));
             var line=new Pen(outline,1.45) {StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round,LineJoin=PenLineJoin.Round};
             var whisker=new Pen(FrozenBrush(Color.FromArgb(155,200,195,185)),0.8);
+            var back=new ScaleTransform(1,1,40,65);
+            var eyes=new ScaleTransform(1,1,35,41);
+            var mouth=new ScaleTransform(1,0,34,54);
+            var sleepyEyes=new ScaleTransform(1,1,35,41);
+            var leftWhiskers=new RotateTransform(0,25,51);
+            var rightWhiskers=new RotateTransform(0,43,51);
             using (var dc=picture.Open()) {
+                dc.DrawRectangle(Brushes.Transparent,null,new Rect(-7,-2,89,71));
                 dc.DrawEllipse(FrozenBrush(Color.FromArgb(54,59,67,72)),null,new Point(40,65),35,3);
+                dc.PushTransform(back);
                 // Broad back rising behind a low head, forepaws tucked under the chin.
                 dc.DrawGeometry(coat,line,Geometry.Parse("M5 49 C1 29 14 8 33 5 C54 0 74 11 78 33 C83 51 75 63 60 65 L23 65 Q9 65 5 55 Z"));
+                dc.Pop();
                 // Tail follows the left flank and curls inward beside the forepaw.
                 var tail=new LinearGradientBrush(Color.FromRgb(147,143,140),Color.FromRgb(82,80,80),74);
                 dc.DrawGeometry(tail,line,Geometry.Parse("M15 18 C6 19 -3 28 -5 40 C-7 49 -4 58 2 60 Q8 63 12 56 Q13 53 10 52 C5 53 4 49 5 43 C6 35 10 29 17 26 Z"));
                 dc.DrawGeometry(cheeks,line,Geometry.Parse("M9 50 C7 45 10 40 16 42 L41 52 Q57 52 60 58 Q63 65 53 66 L17 65 Q6 65 9 59 Z"));
                 dc.DrawGeometry(coat,line,Geometry.Parse("M11 36 L8 18 Q8 15 11 16 L25 22 Q37 18 47 23 L61 17 Q64 16 63 19 L60 34 C64 44 60 55 51 59 Q38 65 23 60 C11 56 7 49 11 36 Z"));
                 dc.DrawGeometry(ear,null,Geometry.Parse("M11 19 L22 24 L14 30 Z M60 20 L56 30 L50 25 Z"));
+                dc.PushTransform(sleepyEyes);
+                dc.PushTransform(eyes);
                 dc.DrawGeometry(amber,line,Geometry.Parse("M16 37 Q21 36 29 41 Q25 48 19 44 Q16 42 16 37 Z M41 41 Q47 36 54 37 Q53 43 48 45 Q44 46 41 41 Z"));
                 dc.DrawEllipse(outline,null,new Point(23,40.6),2.1,3.1);
                 dc.DrawEllipse(outline,null,new Point(47.2,40.6),2.1,3.1);
                 dc.DrawEllipse(glint,null,new Point(22.3,39.5),0.85,0.85);
                 dc.DrawEllipse(glint,null,new Point(46.6,39.5),0.85,0.85);
+                dc.Pop();
+                dc.Pop();
+                dc.PushTransform(mouth);
+                dc.DrawGeometry(FrozenBrush(Color.FromRgb(68,42,47)),null,Geometry.Parse("M28 54 Q34 52 40 54 C40 60 38 64 34 64 C30 64 28 60 28 54 Z"));
+                dc.DrawGeometry(FrozenBrush(Color.FromRgb(182,118,120)),null,Geometry.Parse("M30 60 Q34 57 38 60 Q37 63 34 63 Q31 63 30 60 Z"));
+                dc.Pop();
                 dc.DrawGeometry(outline,null,Geometry.Parse("M30 48 Q34 46 38 48 L34 52 Z"));
                 dc.DrawGeometry(null,line,Geometry.Parse("M34 51 V54 Q31 56 28 54 M34 54 Q37 56 40 54 M21 64 Q21 60 24 60 M46 65 Q48 61 51 61"));
-                dc.DrawGeometry(null,whisker,Geometry.Parse("M25 50 Q16 47 6 47 M25 52 Q15 52 7 55 M43 50 Q52 46 63 46 M43 52 Q55 51 64 54"));
+                dc.PushTransform(leftWhiskers);
+                dc.DrawGeometry(null,whisker,Geometry.Parse("M25 50 Q16 47 6 47 M25 52 Q15 52 7 55"));
+                dc.Pop();
+                dc.PushTransform(rightWhiskers);
+                dc.DrawGeometry(null,whisker,Geometry.Parse("M43 50 Q52 46 63 46 M43 52 Q55 51 64 54"));
+                dc.Pop();
             }
-            picture.Freeze();
             var portrait=new Image {Source=new DrawingImage(picture),Width=77,Height=68,Stretch=Stretch.Uniform};
+            var breath=GreyIdleMotion(0,1,1.4,1.035,3,1,4.9,1.07,7.2,1,8,1);
+            var blink=GreyIdleMotion(0,1,2.1,1,2.27,.12,2.38,.12,2.65,1,6.5,1,6.65,.12,6.87,1,8,1);
+            // A quick meow, a pause, then a longer yawn. The rest of the cycle is quiet.
+            var jaw=GreyIdleMotion(0,0,1.2,0,1.38,.48,1.53,.40,1.76,0,
+                5,0,5.42,.28,6.08,1,6.42,1,6.93,.24,7.18,0,24,0);
+            var squint=GreyIdleMotion(0,1,5,1,5.72,.32,6.05,.09,6.5,.09,7.24,1,24,1);
+            var leftTwitch=GreyIdleMotion(0,0,3.3,0,3.5,10,3.73,-4,4,0,5,0,5.4,6,6,0,8,0);
+            var rightTwitch=GreyIdleMotion(0,0,3.35,0,3.55,-10,3.78,4,4.05,0,5,0,5.4,-6,6,0,8,0);
+            bool running=false;
+            Action<bool> setMotion=enabled=>{
+                if (running==enabled) return;
+                running=enabled;
+                back.BeginAnimation(ScaleTransform.ScaleYProperty,enabled ? breath : null);
+                mouth.BeginAnimation(ScaleTransform.ScaleYProperty,enabled ? jaw : null);
+                sleepyEyes.BeginAnimation(ScaleTransform.ScaleYProperty,enabled ? squint : null);
+                eyes.BeginAnimation(ScaleTransform.ScaleYProperty,enabled ? blink : null);
+                leftWhiskers.BeginAnimation(RotateTransform.AngleProperty,enabled ? leftTwitch : null);
+                rightWhiskers.BeginAnimation(RotateTransform.AngleProperty,enabled ? rightTwitch : null);
+            };
+            EventHandler sync=delegate {setMotion(portrait.IsLoaded && portrait.IsVisible && composerWindow.WindowState!=WindowState.Minimized && Motion.Enabled);};
+            System.ComponentModel.PropertyChangedEventHandler preferences=delegate {sync(null,EventArgs.Empty);};
+            portrait.Loaded+=delegate {
+                composerWindow.StateChanged+=sync;
+                SystemParameters.StaticPropertyChanged+=preferences;
+                sync(null,EventArgs.Empty);
+            };
+            portrait.Unloaded+=delegate {
+                composerWindow.StateChanged-=sync;
+                SystemParameters.StaticPropertyChanged-=preferences;
+                setMotion(false);
+            };
+            portrait.IsVisibleChanged+=delegate {sync(null,EventArgs.Empty);};
             var name=ComposerLabel("Грей",Ink);
             name.FontSize=17; name.FontWeight=FontWeights.SemiBold;
             name.TextAlignment=TextAlignment.Center; name.Margin=new Thickness(0,6,0,0);

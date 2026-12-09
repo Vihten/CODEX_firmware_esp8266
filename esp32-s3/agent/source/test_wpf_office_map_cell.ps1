@@ -25,6 +25,15 @@ $app.Root=[IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) 
 $flags=[Reflection.BindingFlags]'Instance,NonPublic'
 
 function Check($ok,$message) {if (!$ok) {throw $message}}
+function DrawingTransforms($drawing) {
+    if ($drawing -is [Windows.Media.DrawingGroup]) {
+        if ($drawing.Transform -and !$drawing.Transform.IsFrozen) {$drawing.Transform}
+        foreach ($part in $drawing.Children) {DrawingTransforms $part}
+    }
+}
+function Pump-Map {
+    $window.Dispatcher.Invoke([Action]{},[Windows.Threading.DispatcherPriority]::Background)
+}
 function Descendants($parent) {
     for ($i=0;$i -lt [Windows.Media.VisualTreeHelper]::GetChildrenCount($parent);$i++) {
         $child=[Windows.Media.VisualTreeHelper]::GetChild($parent,$i)
@@ -51,12 +60,28 @@ try {
     $cat=$cats[0]
     Check ([Windows.Controls.Grid]::GetColumn($cat) -eq 1 -and [Windows.Controls.Grid]::GetRow($cat) -eq 1 -and
         [Windows.Controls.Grid]::GetColumn($alex) -eq 1 -and [Windows.Controls.Grid]::GetRow($alex) -eq 2) 'Грей must sit directly above Олексій'
-    Check ($cat.IsVisible -and !$cat.IsHitTestVisible -and !$cat.Focusable -and $desks.Name -cnotcontains 'Грей') 'Грей must be scenery, outside recipient selection'
+    Check ($cat.IsVisible -and !$cat.IsEnabled -and !$cat.IsHitTestVisible -and !$cat.Focusable -and $desks.Name -cnotcontains 'Грей') 'Грей must be scenery, outside recipient selection'
     Check ([Windows.Automation.AutomationProperties]::GetName($cat) -ceq 'Грей') 'Missing accessible cat name'
     $children=@(Descendants $cat)
     Check (@($children | Where-Object { $_ -is [Windows.Controls.TextBlock] -and $_.IsVisible -and $_.Text -ceq 'Грей' }).Count -eq 1) 'Missing visible cat name'
     Check (@($children | Where-Object { $_ -is [Windows.Controls.Image] -and $_.IsVisible -and $_.Source -and $_.ActualWidth -gt 0 }).Count -eq 1) 'Missing cat portrait'
-    Check (!($children | Where-Object { $_.Focusable -or $_.HasAnimatedProperties })) 'Cat contains a focusable or animated visual'
+    Check (!($children | Where-Object Focusable)) 'Cat contains a focusable visual'
+    $portrait=$children | Where-Object {$_ -is [Windows.Controls.Image]}
+    $transforms=@(DrawingTransforms $portrait.Source.Drawing)
+    $motion=$assembly.GetType('OfficeChat.Motion').GetProperty('Enabled').GetValue($null)
+    Pump-Map
+    $clocks=@($transforms | Where-Object HasAnimatedProperties)
+    if ($motion) {
+        Check ($clocks.Count -gt 0) 'Visible portrait has no animated transforms'
+        $initial=($clocks | ForEach-Object {$_.Value.ToString()}) -join '|'
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        do {
+            Start-Sleep -Milliseconds 40
+            Pump-Map
+            $pose=($clocks | ForEach-Object {$_.Value.ToString()}) -join '|'
+        } while ($initial -eq $pose -and $timer.Elapsed.TotalSeconds -lt 2)
+        Check ($initial -ne $pose) 'Visible portrait stayed in one pose'
+    } else {Check (!$clocks.Count) 'Portrait animated with system motion disabled'}
     $empty=@($grid.Children | Where-Object { [Windows.Automation.AutomationProperties]::GetName($_) -ceq 'Вільний стіл' })
     Check ($empty.Count -eq 1 -and [Windows.Controls.Grid]::GetColumn($empty[0]) -eq 0 -and
         [Windows.Controls.Grid]::GetRow($empty[0]) -eq 1 -and !$empty[0].Child) 'The adjacent empty desk changed'
@@ -80,7 +105,10 @@ try {
         $file=[IO.File]::Create($CellScreenshot)
         try {$encoder.Save($file)} finally {$file.Dispose()}
     }
-    'PASS static Грей cell above Олексій, separate from recipients, adjacent empty desk retained'
+    $type.GetMethod('SetOfficeView',$flags).Invoke($app,@($false))
+    Pump-Map
+    Check (!$cat.IsVisible -and !($transforms | Where-Object HasAnimatedProperties)) 'Hidden cat retained animation clocks'
+    'PASS Грей idle animation and hidden clock cleanup, cell above Олексій, separate from recipients, adjacent empty desk retained'
 } finally {
     if ($window) {$type.GetField('composerExit',$flags).SetValue($app,$true);$window.Close()}
     [IO.Directory]::Delete($app.Root,$true)

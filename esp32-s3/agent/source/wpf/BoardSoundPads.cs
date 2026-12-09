@@ -23,7 +23,7 @@ namespace OfficeChat {
             var selectedFace=new Grid();
             var selectedName=ComposerLabel("",Ink);
             selectedName.HorizontalAlignment=HorizontalAlignment.Center;
-            var selectedPad=PickerCell(selectedFace);
+            var selectedPad=PickerCell(selectedFace,true);
             selectedPad.LayoutTransform=new ScaleTransform(1.3,1.3);
             selectedPad.Focusable=true;
             selectedPad.HorizontalAlignment=HorizontalAlignment.Center;
@@ -71,7 +71,7 @@ namespace OfficeChat {
                 var face=new Grid();
                 face.Children.Add(glyph());
                 Border ring;
-                var button=PickerCell(face,out ring);
+                var button=PickerCell(face,out ring,true);
                 button.HorizontalAlignment=HorizontalAlignment.Center;
                 button.Focusable=true;
                 button.ToolTip="Прослухати: "+title;

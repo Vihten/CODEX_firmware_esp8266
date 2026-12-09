@@ -18,13 +18,6 @@ namespace OfficeChat {
         Action<string> refreshBoardSound;
         FrameworkElement boardSoundPads;
         Popup boardSettingsPopup;
-        Control dismissedBoardAnchor;
-        int boardDismissedAt;
-        bool SuppressBoardClick(Control anchor) {
-            return dismissedBoardAnchor==anchor && unchecked(Environment.TickCount-boardDismissedAt)<400;
-        }
-        Control boardSettingsOpener;
-        Button boardSoundLink;
         SoundPlayer boardPreview;
         MemoryStream boardPreviewStream;
 
@@ -135,6 +128,10 @@ namespace OfficeChat {
             levels.Children.Add(new Border {Height=1,Background=ChromeEdge,Margin=new Thickness(0,16,0,16)});
             AddBoardSlider(levels,trigger,"BoardTextSpeed","Швидкість тексту на табло","Швидкість тексту",
                 "board-text-speed.txt",50,400,100,"50%");
+            composerAttention=ComposerLink("Сповістити…",OpenAttentionMenu);
+            ComposerId(composerAttention,"BoardAttention");
+            composerAttention.HorizontalAlignment=HorizontalAlignment.Left;
+            levels.Children.Add(composerAttention);
             FrameworkElement selectedPreview;
             boardSoundPads=BuildBoardSoundPads(id=>PreviewBoardSound(id,(int)volume.Value),id=>{
                 bool boardDraft=composerSelection.ContainsKey("board");
@@ -151,36 +148,28 @@ namespace OfficeChat {
 
             Border popupFrame;
             boardSettingsPopup=CreatePickerPopup(panel,trigger,out popupFrame);
+            int dismissedAt=unchecked(Environment.TickCount-400);
             boardSettingsPopup.Closed+=delegate {
-                Control opener=boardSettingsOpener;
-                if (opener!=null && Mouse.LeftButton==MouseButtonState.Pressed &&
-                    new Rect(opener.RenderSize).Contains(Mouse.GetPosition(opener))) {
-                    dismissedBoardAnchor=opener;
-                    boardDismissedAt=Environment.TickCount;
-                }
+                if (Mouse.LeftButton==MouseButtonState.Pressed &&
+                    new Rect(trigger.RenderSize).Contains(Mouse.GetPosition(trigger))) dismissedAt=Environment.TickCount;
                 trigger.IsChecked=false;
-                boardSettingsOpener=null;
                 StopBoardPreview();
             };
             panel.PreviewKeyDown+=delegate(object sender,KeyEventArgs e) {
                 if (e.Key==Key.Escape) {
-                    Control opener=boardSettingsOpener;
                     trigger.IsChecked=false;
-                    if (opener!=null) opener.Focus();
+                    trigger.Focus();
                     e.Handled=true;
                 }
             };
             trigger.Checked+=delegate {
-                if (boardSettingsOpener==null) boardSettingsOpener=trigger;
-                if (SuppressBoardClick(boardSettingsOpener)) {
-                    boardSettingsOpener=null;
+                if (unchecked((uint)(Environment.TickCount-dismissedAt))<400) {
                     trigger.IsChecked=false;
                     return;
                 }
                 double scale=Math.Max(1,AeroCaption.UiScale);
                 panel.Width=Math.Min(464,Math.Max(260,Math.Min(composerWindow.ActualWidth-28,SystemParameters.WorkArea.Width/scale-28)));
                 panel.MaxHeight=Math.Max(120,SystemParameters.WorkArea.Height/scale-36);
-                boardSettingsPopup.PlacementTarget=boardSettingsOpener;
                 boardSettingsPopup.IsOpen=true;
                 Motion.Appear(popupFrame,0.84,0,-10,new Point(0.1,0),Motion.Bubble,true,true);
                 volume.Focus();

@@ -735,8 +735,8 @@ namespace OfficeChat {
             ring.Effect=on ? new System.Windows.Media.Effects.DropShadowEffect {BlurRadius=10,ShadowDepth=0,Opacity=0.7,Color=Color.FromRgb(0x4C,0xB4,0xF4)} : null;
         }
 
-        Button PickerCell(FrameworkElement face) { Border ring; return PickerCell(face,out ring); }
-        Button PickerCell(FrameworkElement face,out Border ring) {
+        Button PickerCell(FrameworkElement face,bool animatePress) { Border ring; return PickerCell(face,out ring,animatePress); }
+        Button PickerCell(FrameworkElement face,out Border ring,bool animatePress=false) {
             face.Width=28; face.Height=31.5; face.Margin=new Thickness(0,0,0,-1);
             face.HorizontalAlignment=HorizontalAlignment.Center;
             face.VerticalAlignment=VerticalAlignment.Bottom;
@@ -745,7 +745,14 @@ namespace OfficeChat {
             var halo=new Border {Child=bubble,Width=42,Height=42,CornerRadius=new CornerRadius(21),BorderThickness=new Thickness(2),Padding=new Thickness(1)};
             ring=halo;
             var cell=new Button {Content=halo,Width=44,Height=46,Template=BareTemplate(),Cursor=Cursors.Hand,Focusable=false};
-            cell.MouseEnter+=delegate {Motion.Appear(halo,0.86,0,0,new Point(0.5,0.5),Motion.Bubble,false,false);};
+            Action pulse=delegate {Motion.Appear(halo,0.86,0,0,new Point(0.5,0.5),Motion.Bubble,false,false);};
+            cell.MouseEnter+=delegate {pulse();};
+            if (animatePress) {
+                cell.PreviewMouseLeftButtonDown+=delegate {pulse();};
+                cell.PreviewKeyDown+=delegate(object sender,KeyEventArgs e) {
+                    if (!e.IsRepeat && (e.Key==Key.Space || e.Key==Key.Enter)) pulse();
+                };
+            }
             return cell;
         }
 

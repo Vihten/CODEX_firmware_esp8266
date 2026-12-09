@@ -813,15 +813,6 @@ namespace OfficeChat {
             composerBoard.Checked+=changeBoard;
             composerBoard.Unchecked+=changeBoard;
             footer.Children.Add(composerBoard);
-            boardSoundLink=ComposerLink("Звук табло",delegate { if (soundButton.IsChecked==true) { soundButton.IsChecked=false; return; }
-                if (SuppressBoardClick(boardSoundLink)) return;
-                boardSettingsOpener=boardSoundLink; soundButton.IsChecked=true; });
-            ComposerId(boardSoundLink,"BoardSoundSettings");
-            footer.Children.Add(boardSoundLink);
-            composerAttention=ComposerLink("Сповістити…",OpenAttentionMenu);
-            ComposerId(composerAttention,"BoardAttention");
-            composerAttention.HorizontalAlignment=HorizontalAlignment.Left;
-            footer.Children.Add(composerAttention);
             composerSend=ActionButton("Надіслати",SendComposer);
             ComposerId(composerSend,"SendMessage");
             AutomationProperties.SetAcceleratorKey(composerSend,"Enter");
@@ -1176,8 +1167,6 @@ namespace OfficeChat {
             composerReload.Visibility=!composerLoaded && !composerBusy ? Visibility.Visible : Visibility.Collapsed;
             UpdateMapControls();
             bool hasBoard=composerSelection.ContainsKey("board");
-            boardSoundLink.Visibility=hasBoard ? Visibility.Visible : Visibility.Collapsed;
-            boardSoundLink.IsEnabled=editable;
             boardSoundPads.IsEnabled=!hasBoard || editable;
             if (!hasBoard) SetBoardSound(defaultBoardSound);
             UpdateAttentionControls(editable);
@@ -1198,7 +1187,7 @@ namespace OfficeChat {
             composerAttention.Visibility=board ? Visibility.Visible : Visibility.Collapsed;
             composerAttention.IsEnabled=editable && (attentionRecipients.Count>0 || composerSeats.Any(EligibleForAttention));
             if ((!board || !editable) && attentionMenu!=null) attentionMenu.IsOpen=false;
-            composerAttention.Content="Сповістити… ("+attentionRecipients.Count+")";
+            composerAttention.Content=attentionRecipients.Count==0 ? "Сповістити…" : "Сповістити… ("+attentionRecipients.Count+")";
             AutomationProperties.SetName(composerAttention,(string)composerAttention.Content);
             if (attentionRecipients.Any(p=>!MatchesAttentionPin(p.Key,p.Value))) {
                 composerSend.IsEnabled=false;

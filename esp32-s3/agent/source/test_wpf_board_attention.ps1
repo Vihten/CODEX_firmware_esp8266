@@ -66,7 +66,7 @@ public static class BoardPickerMouse {
     public static void Click(IntPtr popup,int x,int y) {
         Point p;
         if (!GetCursorPos(out p) || p.X!=x || p.Y!=y)
-            throw new InvalidOperationException("Pointer moved before fixture click");
+            throw new InvalidOperationException(String.Format("Pointer moved before fixture click: expected {0},{1}; got {2},{3}",x,y,p.X,p.Y));
         IntPtr hit=WindowFromPoint(p);
         if (hit!=popup) {
             uint pid; GetWindowThreadProcessId(hit,out pid);
@@ -89,7 +89,7 @@ function Pump-PickerInput {
     [Windows.Threading.Dispatcher]::PushFrame($frame)
 }
 function Click-PickerControl($id) {
-    Check ($id -cin 'BoardSelect_pulse','BoardCurrentPreview','BoardPreview_rise') "Unexpected native input target $id"
+    Check ($id -cin 'BoardSelect_pulse','BoardCurrentPreview','BoardPreview_rise','BoardAttention') "Unexpected native input target $id"
     $popup=Field boardSettingsPopup
     $button=Control $popup.Child $id
     Check ($popup.IsOpen -and $button.IsVisible -and $button.IsEnabled) "Cannot click $id"
@@ -107,6 +107,8 @@ function Click-PickerControl($id) {
     $hit=$popup.Child.InputHitTest($popup.Child.PointFromScreen([Windows.Point]::new($position.X,$position.Y)))
     Check ($hit -eq $button -or ($hit -and $button.IsAncestorOf($hit))) "Fixture hit test missed $id at $position"
     $source=[Windows.PresentationSource]::FromVisual($popup.Child)
+    $previewPad=$id -cin 'BoardCurrentPreview','BoardPreview_rise'
+    if ($previewPad) { $beforePress=$button.Content.RenderTransform }
     $receipt=@{clicked=$false}
     $handler=[Windows.RoutedEventHandler]{$receipt.clicked=$true}
     $button.Add_Click($handler)
@@ -118,7 +120,18 @@ function Click-PickerControl($id) {
             if (!$receipt.clicked) {Start-Sleep -Milliseconds 10}
         } while (!$receipt.clicked -and $clock.ElapsedMilliseconds -lt 1500)
         Check $receipt.clicked "Native click did not reach $id (board=$withBoard, open=$($popup.IsOpen), hover=$($button.IsMouseOver), target=$([Windows.Input.Mouse]::DirectlyOver))"
+        if ($previewPad) { Assert-PressMotion $button $beforePress 'mouse' }
     } finally { $button.Remove_Click($handler) }
+}
+function Assert-PressMotion($button,$previous,$inputName) {
+    $motionEnabled=$type.Assembly.GetType('OfficeChat.Motion').GetProperty('Enabled').GetValue($null)
+    $current=$button.Content.RenderTransform
+    if ($motionEnabled) {
+        Check ($current -ne $previous -and $current -is [Windows.Media.TransformGroup] -and
+            $current.Children[0] -is [Windows.Media.ScaleTransform] -and $current.Children[0].HasAnimatedProperties) "Missing halo scale animation on $inputName press"
+    } else {
+        Check ($current -eq $previous) "Unexpected halo motion on $inputName with animations disabled"
+    }
 }
 function Test-PickerMouse($withBoard) {
     # Allow the opening animation to settle before translating to screen coordinates.
@@ -136,6 +149,13 @@ function Test-PickerMouse($withBoard) {
             [Convert]::ToBase64String($expected)) "Native preview did not play $sample"
         Check ($popup.IsOpen -and $select.pulse.IsChecked) "Native preview changed selection or dismissed the picker"
     }
+    $pad=$preview.rise
+    $beforeSpace=$pad.Content.RenderTransform
+    $space=[Windows.Input.KeyEventArgs]::new([Windows.Input.Keyboard]::PrimaryDevice,
+        [Windows.PresentationSource]::FromVisual($pad),0,[Windows.Input.Key]::Space)
+    $space.RoutedEvent=[Windows.Input.Keyboard]::PreviewKeyDownEvent
+    $pad.RaiseEvent($space)
+    Assert-PressMotion $pad $beforeSpace 'Space'
     $snap=Snapshot
     if ($withBoard) {Check ($snap.board_sound -ceq 'pulse') 'Board snapshot lost native selection'}
     else {Check (!$snap.PSObject.Properties['board_sound']) 'Peer snapshot included a board sound'}
@@ -239,19 +259,18 @@ try {
     $window.Show()
     $window.UpdateLayout()
     $gain=Control $window 'BoardSettingsButton'
-    $link=Control $window 'BoardSoundSettings'
-    Check ($link.IsVisible -and $link.IsEnabled) 'Missing board conversation sound action'
+    Check ($gain.IsVisible -and $gain.IsEnabled) 'Missing board settings speaker'
     $initial=Field boardSettingsPopup
     Check ($initial -is [Windows.Controls.Primitives.Popup] -and !$initial.IsOpen) 'Expected a closed settings popup at startup'
-    Invoke-Composer ToggleSelfPicker @($link)
+    Invoke-Composer ToggleSelfPicker @($gain)
     $avatar=Field selfPicker
     Check ($avatar.IsOpen) 'Avatar picker frame reference unavailable'
     $reference=$avatar.Child
     $avatar.IsOpen=$false
     $window.Dispatcher.Invoke([Action]{},[Windows.Threading.DispatcherPriority]::Background)
     $before=@(Get-ComposerSamples $window.Content)
-    Click $link
-    $popup=Get-SettingsPopup $link
+    Activate-Control $gain
+    $popup=Get-SettingsPopup $gain
     $after=@(Get-ComposerSamples $window.Content)
     $darker=0
     $opaque=0
@@ -287,15 +306,15 @@ try {
     Close-SettingsPopup $popup
     Check (!$popup.IsOpen -and $window.IsVisible) 'Close button did not dismiss only settings'
     Invoke-Composer SelectConversation @($peer.id)
-    Check (!$link.IsVisible -and !(Snapshot).PSObject.Properties['board_sound']) 'Peer draft contains board sound'
+    Check (!(Snapshot).PSObject.Properties['board_sound']) 'Peer draft contains board sound'
     Activate-Control $gain
     $popup=Get-SettingsPopup $gain
     Test-PickerMouse $false
     Close-SettingsPopup $popup
     Invoke-Composer SelectConversation @('board')
     Check ($select.bell.IsChecked -and (Snapshot).board_sound -ceq 'bell') 'Parked sound-only draft lost'
-    Click $link
-    $popup=Get-SettingsPopup $link
+    Activate-Control $gain
+    $popup=Get-SettingsPopup $gain
     Test-PickerMouse $true
     Invoke-Composer ApplyComposerDraft @((Data $savedSound))
     Invoke-Composer UpdateComposerControls
@@ -304,13 +323,19 @@ try {
         if ($popup.IsOpen) { Close-SettingsPopup $popup }
         Invoke-Composer SetOfficeView @(($view -eq 'map'))
         $window.UpdateLayout()
-        Check ($link.IsVisible -and $link.IsEnabled) "Missing sound action in $view"
-        $opener=if ($view -eq 'map') { $gain } else { $link }
-        Activate-Control $opener
-        $popup=Get-SettingsPopup $opener
+        Check (!(Control $window 'BoardSoundSettings') -and !(Control $window 'BoardAttention')) "Unexpected footer action in $view"
+        Check ($gain.IsVisible -and $gain.IsEnabled) "Missing settings speaker in $view"
+        Activate-Control $gain
+        $popup=Get-SettingsPopup $gain
         Check ($window.ActualWidth -eq $ComposerWidth -and $select.bell.IsChecked) "Wrong viewport or selection in $view"
         $panel=Control $popup.Child 'BoardSettingsPanel'
         $levels=Control $panel 'BoardSettingsLevels'
+        $attention=Control $levels 'BoardAttention'
+        $attentionBox=Assert-ControlBounds $popup.Child $attention 'BoardAttention'
+        foreach ($id in 'BoardVolumeSlider','BoardTextSpeedSlider') {
+            $sliderBox=Assert-ControlBounds $popup.Child (Control $levels $id) $id
+            Check ($attentionBox.Top -ge $sliderBox.Bottom) "Attention overlaps $id in $view"
+        }
         $soundPads=Control $panel 'BoardSoundPads'
         $left=$levels.TransformToAncestor($panel).TransformBounds([Windows.Rect]::new($levels.RenderSize))
         $right=$soundPads.TransformToAncestor($panel).TransformBounds([Windows.Rect]::new($soundPads.RenderSize))
@@ -331,9 +356,6 @@ try {
             $pads.fart.Bottom -le $pads.pulse.Top -and [Math]::Abs($pads.fart.Top-$pads.bell.Top) -le 1 -and
             [Math]::Abs($pads.pulse.Top-$pads.rise.Top) -le 1 -and [Math]::Abs($pads.fart.Left-$pads.pulse.Left) -le 1 -and
             [Math]::Abs($pads.bell.Left-$pads.rise.Left) -le 1) "Expected two columns of sound pads in $view at $ComposerWidth"
-        foreach ($id in 'BoardVolumeSlider','BoardTextSpeedSlider') {
-            $null=Assert-ControlBounds $popup.Child (Control $popup.Child $id) $id
-        }
         Capture $popup.Child "board-settings-$view-$ComposerWidth.png"
     }
     $slider=Control $popup.Child 'BoardVolumeSlider'
@@ -370,7 +392,7 @@ try {
     [void]$speed.Focus()
     $speed.RaiseEvent($escape)
     $window.Dispatcher.Invoke([Action]{},[Windows.Threading.DispatcherPriority]::Background)
-    Check ($escape.Handled -and !$popup.IsOpen -and $link.IsKeyboardFocused) 'Escape did not return focus to conversation sound link'
+    Check ($escape.Handled -and !$popup.IsOpen -and $gain.IsKeyboardFocused) 'Escape did not return focus to the settings speaker'
     [IO.File]::WriteAllText($path,'73')
     Activate-Control $gain
     $popup=Get-SettingsPopup $gain
@@ -394,18 +416,18 @@ try {
     Activate-Control $gain
     $popup=Get-SettingsPopup $gain
     Check ($slider.Value -eq 200 -and $speed.Value -eq 100 -and [IO.File]::ReadAllText($speedPath) -ceq '49' -and [IO.File]::ReadAllText($path) -ceq '401') 'Invalid gain fallback mutated storage'
-    Close-SettingsPopup $popup
-    $window.Width=900
-    $button=Field composerAttention
-    Check ($button.Visibility -eq 'Visible' -and $button.IsEnabled) 'Board picker unavailable'
-    Click $button
+    $button=Control $popup.Child 'BoardAttention'
+    Check ($popup.IsOpen -and $button.IsVisible -and $button.IsEnabled) 'Attention action unavailable inside settings'
+    Click-PickerControl 'BoardAttention'
     $menu=Field attentionMenu
+    Check ($popup.IsOpen -and $menu.IsOpen -and $menu.PlacementTarget -eq $button) 'Opening the attention menu dismissed settings or lost its anchor'
     Check ($menu.Items.Count -eq 1 -and $menu.Items[0].Header -ceq $peer.name) 'Incorrect eligible peers'
     $item=$menu.Items[0]
     Check ($item.IsCheckable -and !$item.IsChecked) 'Expected unchecked peer'
-    $item.IsChecked=$true
-    $item.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
-    $menu.IsOpen=$false
+    Activate-Control $item
+    Pump-PickerInput
+    Check ($popup.IsOpen) 'Selecting an attention recipient dismissed settings'
+    Close-SettingsPopup $popup
     $draft=Snapshot
     Check ($draft.attention_recipients.Count -eq 1 -and $draft.attention_recipients[0].fingerprint -ceq $peer.fingerprint -and $draft.attention_recipients[0].id -ceq $peer.id) 'Missing pinned recipient'
     Check ($draft.recipients.Count -eq 1 -and $draft.recipients[0].id -eq 'board' -and $button.Content -match '1') 'Attention changed delivery targets or count'
@@ -418,11 +440,14 @@ try {
     $peer.fingerprint='FE'*32
     Publish
     Check (!(Field composerSend).IsEnabled -and (Snapshot).attention_recipients[0].fingerprint -ceq ('AB'*32)) 'Changed pin accepted'
-    Click $button
+    Activate-Control $gain
+    $popup=Get-SettingsPopup $gain
+    Activate-Control (Control $popup.Child 'BoardAttention')
     $menu=Field attentionMenu
-    $menu.Items[$menu.Items.Count-1].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
-    $menu.IsOpen=$false
+    Activate-Control $menu.Items[$menu.Items.Count-1]
+    Pump-PickerInput
     Check (!(Snapshot).attention_recipients -and (Field composerSend).IsEnabled) 'Cannot remove stale selection'
+    Close-SettingsPopup $popup
     Invoke-Composer ApplyComposerDraft @((Data $draft))
     Invoke-Composer UpdateComposerControls
     (Field composerBoard).IsChecked=$false
@@ -434,19 +459,19 @@ try {
     $draft.PSObject.Properties.Remove('board_sound')
     Invoke-Composer ApplyComposerDraft @((Data $draft))
     Check ((Snapshot).board_sound -ceq 'fart') 'Legacy draft default'
-    Click $link
-    $popup=Get-SettingsPopup $link
+    Activate-Control $gain
+    $popup=Get-SettingsPopup $gain
     $window.Hide()
     $window.Dispatcher.Invoke([Action]{},[Windows.Threading.DispatcherPriority]::Background)
     Check (!$popup.IsOpen) 'Settings remained visible with the composer hidden'
     $window.Show()
     Check (!$popup.IsOpen) 'Showing the composer reopened settings without a request'
-    Click $link
-    $popup=Get-SettingsPopup $link
+    Activate-Control $gain
+    $popup=Get-SettingsPopup $gain
     $type.GetField('composerExit',$flags).SetValue($app,$true)
     $window.Close()
     Check (!$popup.IsOpen -and !$window.IsVisible) 'Closing the composer left settings open'
-    'PASS native selection and preview with and without a board recipient; avatar picker frame, anchored popup lifecycle, both entrypoints, popup bounds and captures; board sound presets, local preview, draft isolation, map and conversation actions, narrow and normal layouts; board volume and text speed ranges, keyboard, persistence, failed save and compact layout; board picker eligibility, count, snapshot, parked restore, pin rotation, board toggle and reset'
+    'PASS native selection and preview with and without a board recipient; avatar picker frame, anchored popup lifecycle, speaker in both views, popup bounds and captures; board sound presets, local preview, draft isolation, map and conversation actions, narrow and normal layouts; board volume and text speed ranges, keyboard, persistence, failed save and compact layout; popup attention menu eligibility, count, snapshot, parked restore, pin rotation, board toggle and reset'
 } finally {
     if ($window -and $window.IsLoaded) {$type.GetField('composerExit',$flags).SetValue($app,$true);$window.Close()}
     if ($savedPointer) { [Windows.Forms.Cursor]::Position=$savedPointer }

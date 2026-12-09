@@ -21,13 +21,17 @@ namespace OfficeChat {
         SoundPlayer boardPreview;
         MemoryStream boardPreviewStream;
 
-        void SetBoardSound(string id) {
+        static string NormalizeBoardSound(string id) {
             switch (id) {
-                case "bark": id="siren"; break;
+                case "bark": return "siren";
                 case "siren": case "pipe": case "gay": case "pig":
-                case "clap": case "ahh": case "blyat": case "mute": break;
-                default: id="fart"; break;
+                case "clap": case "ahh": case "blyat": case "mute": return id;
+                default: return "fart";
             }
+        }
+
+        void SetBoardSound(string id) {
+            id=NormalizeBoardSound(id);
             if (id==BoardSound) return;
             BoardSound=id;
             refreshBoardSound(id);
@@ -59,24 +63,27 @@ namespace OfficeChat {
             }
         }
 
-        static int ReadBoardPercent(string path,int minimum,int maximum,int fallback) {
+        static string ReadBoardSetting(string path) {
             try {
                 var file=new FileInfo(path);
                 if (file.Exists && file.Length<=32 && (file.Attributes & FileAttributes.ReparsePoint)==0) {
-                    var text=File.ReadAllText(path).Trim();
-                    if (Regex.IsMatch(text,@"\A[0-9]{1,3}\z")) {
-                        int value=int.Parse(text,CultureInfo.InvariantCulture);
-                        if (value>=minimum && value<=maximum) return value;
-                    }
+                    return File.ReadAllText(path).Trim();
                 }
             } catch (IOException) {} catch (UnauthorizedAccessException) {}
-            return fallback;
+            return "";
         }
 
-        static void WriteBoardPercent(string path,int value) {
+        static int ReadBoardPercent(string path,int minimum,int maximum,int fallback) {
+            string text=ReadBoardSetting(path);
+            int value;
+            return Regex.IsMatch(text,@"\A[0-9]{1,3}\z") && int.TryParse(text,out value) &&
+                value>=minimum && value<=maximum ? value : fallback;
+        }
+
+        static void WriteBoardSetting(string path,string value) {
             var temp=path+"."+Guid.NewGuid().ToString("N");
             try {
-                File.WriteAllText(temp,value.ToString(CultureInfo.InvariantCulture));
+                File.WriteAllText(temp,value);
                 if (!File.Exists(path)) {
                     try { File.Move(temp,path); return; }
                     catch (IOException) { if (!File.Exists(path)) throw; }
@@ -134,11 +141,22 @@ namespace OfficeChat {
             ComposerId(composerAttention,"BoardAttention");
             composerAttention.HorizontalAlignment=HorizontalAlignment.Left;
             levels.Children.Add(composerAttention);
+            string soundPath=Path.Combine(Root,"board-sound.txt");
+            defaultBoardSound=NormalizeBoardSound(ReadBoardSetting(soundPath));
+            BoardSound=defaultBoardSound;
             FrameworkElement selectedPreview;
             boardSoundPads=BuildBoardSoundPads(id=>PreviewBoardSound(id,(int)volume.Value),id=>{
                 bool boardDraft=composerSelection.ContainsKey("board");
                 if (boardDraft && !CanEditConversation()) return;
-                if (!boardDraft) defaultBoardSound=id;
+                try {
+                    if (id!=defaultBoardSound) WriteBoardSetting(soundPath,id);
+                } catch (Exception ex) {
+                    if (!(ex is IOException || ex is UnauthorizedAccessException)) throw;
+                    refreshBoardSound(BoardSound);
+                    composerStatus.Text="Не вдалося зберегти обраний звук.";
+                    return;
+                }
+                defaultBoardSound=id;
                 SetBoardSound(id);
                 if (boardDraft) ComposerEdited();
             },out refreshBoardSound,out selectedPreview);
@@ -223,7 +241,7 @@ namespace OfficeChat {
                 int value=(int)slider.Value;
                 if (value==saved) return;
                 try {
-                    WriteBoardPercent(path,value);
+                    WriteBoardSetting(path,value.ToString(CultureInfo.InvariantCulture));
                     saved=value;
                     error.Visibility=Visibility.Collapsed;
                     return;

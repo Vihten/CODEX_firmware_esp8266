@@ -1011,7 +1011,7 @@ namespace OfficeChat {
         }
 
         bool HasComposerDraft() {
-            return (composerSelection.ContainsKey("board") && BoardSound!="fart") || attentionRecipients.Count>0 || composerText.Text.Length>0 || composerSources.Count>0 || !String.IsNullOrEmpty(composerOrigin);
+            return (composerSelection.ContainsKey("board") && BoardSound!=defaultBoardSound) || attentionRecipients.Count>0 || composerText.Text.Length>0 || composerSources.Count>0 || !String.IsNullOrEmpty(composerOrigin);
         }
 
         bool CanEditConversation() {

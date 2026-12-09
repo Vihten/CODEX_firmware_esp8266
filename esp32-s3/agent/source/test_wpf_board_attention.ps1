@@ -65,7 +65,7 @@ public static class BoardPickerMouse {
     [DllImport("user32.dll")] static extern uint SendInput(uint count, Input[] inputs, int size);
     public static void Click(IntPtr popup,int x,int y) {
         Point p;
-        if (!GetCursorPos(out p) || p.X!=x || p.Y!=y)
+        if (!GetCursorPos(out p) || Math.Abs(p.X-x)>1 || Math.Abs(p.Y-y)>1)
             throw new InvalidOperationException(String.Format("Pointer moved before fixture click: expected {0},{1}; got {2},{3}",x,y,p.X,p.Y));
         IntPtr hit=WindowFromPoint(p);
         if (hit!=popup) {
@@ -314,6 +314,8 @@ try {
         Check ($current.IsEnabled -eq ($id -ne 'mute') -and
             [Windows.Automation.AutomationProperties]::GetName($current) -ceq [Windows.Automation.AutomationProperties]::GetName($select[$id]).Replace('Обрати: ','Прослухати: ')) "Selected sound preview out of sync: $id"
     }
+    Check (!(Invoke-Composer HasComposerDraft)) 'A sound preference alone created a draft'
+    (Field composerText).Text='Board draft'
     $savedSound=Snapshot
     Close-SettingsPopup $popup
     Check (!$popup.IsOpen -and $window.IsVisible) 'Close button did not dismiss only settings'
@@ -324,7 +326,7 @@ try {
     Test-PickerMouse $false
     Close-SettingsPopup $popup
     Invoke-Composer SelectConversation @('board')
-    Check ($select.siren.IsChecked -and (Snapshot).board_sound -ceq 'siren') 'Parked sound-only draft lost'
+    Check ($select.siren.IsChecked -and (Snapshot).board_sound -ceq 'siren') 'Parked draft lost its original sound'
     Activate-Control $gain
     $popup=Get-SettingsPopup $gain
     Test-PickerMouse $true
@@ -474,7 +476,11 @@ try {
     Check (!(Snapshot).attention_recipients) 'Board toggle retained attention'
     Invoke-Composer ApplyComposerDraft @((Data $draft))
     Invoke-Composer ResetComposerDraft
-    Check (!(Snapshot).attention_recipients -and (Snapshot).board_sound -ceq 'pipe') 'Reset did not restore the selected default or clear attention'
+    Check (!(Snapshot).attention_recipients -and (Snapshot).board_sound -ceq 'mute') 'Reset did not restore the selected default or clear attention'
+    $restart=[Activator]::CreateInstance($type)
+    $restart.Root=$app.Root
+    $null=$type.GetMethod('BuildComposer',$flags).Invoke($restart,@())
+    Check ($type.GetField('BoardSound',$flags).GetValue($restart) -ceq 'mute') 'Fresh composer lost last selected sound'
     foreach ($retired in 'bell','pulse','rise') {
         Check (!(Control $popup.Child "BoardSelect_$retired") -and !(Control $popup.Child "BoardPreview_$retired")) "Retired pad $retired still visible"
         $draft.board_sound=$retired

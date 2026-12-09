@@ -3,9 +3,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'agent_update.ps1')
 . (Join-Path $PSScriptRoot 'agent_chat_ipc.ps1')
 function Check($condition,$message) { if (!$condition) { throw $message } }
-$root = Join-Path ([IO.Path]::GetTempPath()) ('pre-board-chime-' + [guid]::NewGuid())
+$root = Join-Path ([IO.Path]::GetTempPath()) ('display-chime-' + [guid]::NewGuid())
 $queue = [Collections.Concurrent.ConcurrentQueue[object]]::new()
-$posts = [Collections.Concurrent.ConcurrentQueue[string]]::new()
 $ctx = @{ChimeQueue=$queue; LogPath="$root/chime.log"}
 $runtime = [pscustomobject]@{MailboxRoot=$root; Status='PENDING'}
 $ctx.Peer = $runtime
@@ -35,17 +34,25 @@ function Start-SpeakerPlayback($EndpointId,$GainPercent,$SoundId) {
     $script:observedGain = $GainPercent
     return ,$script:play.Task
 }
-function Send-ChatPreBoardChime($Peer,$Device,$MessageId,$Volume,$SoundId) {
-    Check ($SoundId -ceq $expectedSound) 'Wrong sender sound'
+function Send-ChatDisplayedBoardChime($Peer,$Device,$MessageId,$Volume,$SoundId,$Deadline) {
+    Check ($SoundId -ceq $expectedSound -and $Deadline -eq $confirmed.Deadline) 'Wrong confirmed sound or deadline'
     Check ($Peer -eq $runtime -and $Device -ceq 'ABC123' -and $MessageId -ceq $script:id) 'Wrong election identity'
     $target = (Read-ChatObject "$root/board-attempts/$MessageId.json").targets[0]
-    Check ($target.state -ceq 'pending' -and $target.boot -and $target.started -and $target.chime_deadline_ms) 'Missing pre-send journal'
+    Check ($target.state -ceq 'delivered' -and $target.boot -and $target.started) 'Election preceded delivery'
     Check ($Volume -eq $expectedVolume -and $target.chime_volume -eq $Volume) 'Wrong sender volume in election or journal'
     $script:electedVolume = $Volume
     $script:elections++
     if ($script:scenario -ne 'no-owner') { 'BD1A6B88' }
 }
-$board = [PowerShell]::Create()
+function Get-ChatBoardBoot($Root,$Context,$Target) { $Context.Device='ABC123'; $Context.Boot='0123456789abcdef' }
+function Invoke-ChatRest($Context,$op,$uuid) {
+    if ($op -ceq 'roster') {return @{displayed_ids=$script:displayed}}
+    if ($op -cne 'send' -or $uuid -cne $script:id) {throw 'Unexpected board request'}
+    Check (!$queue.Count -and !$elections) 'Chime started before POST'
+    $script:postCount++
+    if ($scenario -in 'played','late-retry','late-fresh-display','legacy-retry' -and $postCount -eq 1) {throw 'Lost board receipt'}
+    return @{ok=$true;displayed_ids=@($uuid)}
+}
 try {
     Initialize-ChatMailbox $root
     foreach ($dir in 'chime-pending','chime-claimed') { [void][IO.Directory]::CreateDirectory("$root/$dir") }
@@ -54,7 +61,7 @@ try {
         [IO.File]::WriteAllText($setting,$invalid)
         Check ((Get-ChatBoardChimeVolume $root) -eq 200) "Wrong default for invalid volume '$invalid'"
     }
-    foreach ($script:scenario in 'played','failed','expired','no-owner','stalled','inline','muted','silent-sound') {
+    foreach ($script:scenario in 'played','failed','expired','no-owner','stalled','inline','muted','silent-sound','late-retry','late-fresh-display','legacy-retry') {
         $expectedSound = switch ($scenario) {
             'played' { 'siren' }; 'no-owner' { 'bark' }; 'expired' { 'pipe' }; 'silent-sound' { 'mute' }; default { 'fart' }
         }
@@ -72,42 +79,55 @@ try {
         $script:probe = 'connected'
         $script:chatChimeState = $null
         [IO.File]::WriteAllText($ctx.LogPath,'')
-        $runtime.Status = 'UNKNOWN'
+        $runtime.Status = if ($scenario -eq 'late-fresh-display') { 'PLAYED' } else { 'UNKNOWN' }
         $script:play = [Threading.Tasks.TaskCompletionSource[bool]]::new()
-        $board.Commands.Clear()
-        [void]$board.AddScript({
-            param($directory,$root,$queue,$posts,$id,$scenario,$sound)
-            $ErrorActionPreference = 'Stop'
-            . "$directory/agent_update.ps1"
-            . "$directory/agent_chat_ipc.ps1"
-            function Get-ChatBoardBoot($root,$context,$target) { $context.Device='ABC123'; $context.Boot='0123456789abcdef' }
-            function Invoke-ChatRest($context,$op,$uuid) {
-                if ($op -cne 'send') { throw 'Unexpected board request' }
-                $posts.Enqueue($uuid)
-                if ($scenario -eq 'played' -and !$context.Retried) { throw 'Lost board receipt' }
-                @{ok=$true;displayed_ids=@($uuid)}
+        $context = @{Endpoint=@{Device='ABC123'}; LogPath=$ctx.LogPath}
+        if ($scenario -ne 'inline') { $context.ChimeQueue=$queue }
+        $msg = @{id=$id;text='fixture';recipient_ids=@('board')}
+        if ($expectedSound -cne 'fart') { $msg.board_sound=$expectedSound }
+        $record = New-ChatDelivery $context $msg
+        $script:postCount=0
+        Send-ChatBoardDraft $root $context $msg $record
+        $path="$root/board-attempts/$id.json"
+        $progress=Read-ChatObject $path
+        Check ($postCount -eq 1 -and !$queue.Count -and !$elections) 'Expected POST before chime confirmation'
+        $retry=$scenario -in 'played','late-retry','late-fresh-display','legacy-retry'
+        if ($retry) {
+            Check ($progress.targets[0].state -ceq 'pending' -and !$context.PendingDisplayChimes.Count) 'Failed POST armed a chime'
+            [IO.File]::WriteAllText($setting,'25')
+            $progress.targets[0].retry=0
+            if ($scenario -in 'late-retry','late-fresh-display') { $progress.targets[0].started-=120 }
+            if ($scenario -eq 'legacy-retry') {
+                $progress.targets[0] | Add-Member NoteProperty chime_deadline_ms 1L -Force
             }
-            $context = @{Endpoint=@{Device='ABC123'}; LogPath="$root/chime.log"}
-            if ($scenario -ne 'inline') { $context.ChimeQueue=$queue }
-            $msg = @{id=$id;text='fixture';recipient_ids=@('board')}
-            if ($sound -cne 'fart') { $msg.board_sound = $sound }
-            $record = New-ChatDelivery $context $msg
+            Write-ChatObject $path $progress
             Send-ChatBoardDraft $root $context $msg $record
-            if ($scenario -eq 'played') {
-                $path = "$root/board-attempts/$id.json"
-                $progress = Read-ChatObject $path
-                [IO.File]::WriteAllText((Join-Path $root 'board-chime-volume.txt'),'25')
-                $progress.targets[0].retry = 0
-                Write-ChatObject $path $progress
-                Send-ChatBoardDraft $root @{ChimeQueue=$queue;Retried=$true} $msg $record
-            }
-        }).AddArgument($PSScriptRoot).AddArgument($root).AddArgument($queue).AddArgument($posts).AddArgument($id).AddArgument($scenario).AddArgument($expectedSound)
-        $task = $board.BeginInvoke()
-        $clock = [Diagnostics.Stopwatch]::StartNew()
-        if ($scenario -notin 'inline','muted','silent-sound') {
-            while (!$queue.Count -and !$task.IsCompleted -and $clock.Elapsed.TotalSeconds -lt 4) { Start-Sleep -Milliseconds 10 }
-            if ($task.IsCompleted) { $null = $board.EndInvoke($task); throw "Missing chime gate: $($board.Streams.Error)" }
-            Check ($queue.Count -eq 1 -and !$posts.Count) 'First POST escaped the gate'
+        }
+        $target=(Read-ChatObject $path).targets[0]
+        Check ($target.state -ceq 'delivered' -and !$queue.Count) 'POST must finish before display polling'
+        $registered=$scenario -notin 'inline','muted','silent-sound','legacy-retry'
+        $shouldChime=$registered -and $scenario -ne 'late-retry'
+        if ($registered) {
+            Check ($context.PendingDisplayChimes.ContainsKey($id)) 'Successful fresh POST did not arm a display chime'
+        } else {
+            Check (!$context.PendingDisplayChimes.Count) "Unexpected pending chime: $scenario"
+        }
+        if ($shouldChime) {
+            $script:displayed=@()
+            Update-ChatDisplayedChimes $context
+            Check (!$queue.Count -and $context.PendingDisplayChimes.ContainsKey($id)) 'Absence must retain the pending display'
+        }
+        $script:displayed=@($id)
+        $before=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        Update-ChatDisplayedChimes $context
+        $after=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        Check (!$context.PendingDisplayChimes.Count) 'Matching display receipt was not consumed'
+        if ($shouldChime) {
+            $confirmed=$null
+            Check ($queue.Count -eq 1 -and $queue.TryPeek([ref]$confirmed)) 'Display confirmation missing from audio queue'
+            Check ($confirmed.Deadline -ge $before+3000 -and $confirmed.Deadline -le $after+3000) 'Deadline must be three seconds from confirmation'
+            Check (!$confirmed.Done.Task.IsCompleted) 'Newly confirmed event already completed'
+            if ($scenario -eq 'stalled') { $confirmed.Deadline=$before-1 }
             Update-ChatBoardChimeRequests $ctx
             if ($scenario -in 'played','failed','expired') {
                 $runtime.Status = 'PENDING'
@@ -124,7 +144,7 @@ try {
                 if ($scenario -ne 'expired') {
                     Check ($observedGain -eq $expectedGain) 'Missing receiver playback gain'
                     Update-ChatBoardChimeRequests $ctx
-                    Check (!$posts.Count -and $runtime.Status -ceq 'PENDING') 'Playback start released POST'
+                    Check ($runtime.Status -ceq 'PENDING' -and !$confirmed.Done.Task.IsCompleted) 'Playback start completed the event'
                     if ($scenario -eq 'failed') { $play.SetException([Exception]::new('Endpoint failed')) }
                     else { $play.SetResult($true) }
                     Update-ChatPeerChime $runtime $ctx
@@ -132,14 +152,8 @@ try {
                 $expected = if ($scenario -eq 'played') { 'PLAYED' } else { 'FAILED' }
                 Check ($runtime.Status -ceq $expected) 'Wrong playback completion'
                 Update-ChatBoardChimeRequests $ctx
+                Check ($confirmed.Done.Task.IsCompleted -and $confirmed.Done.Task.Result -eq ($expected -ceq 'PLAYED')) 'Wrong completion delivered to the confirmed event'
             }
-        }
-        Check ($task.AsyncWaitHandle.WaitOne(7000)) "Board delivery stalled: $scenario"
-        $null = $board.EndInvoke($task)
-        Check (!$board.HadErrors) "Board fixture failed: $($board.Streams.Error)"
-        if ($scenario -eq 'stalled') {
-            Check ($clock.Elapsed.TotalSeconds -ge 4.5 -and $clock.Elapsed.TotalSeconds -lt 7) 'Unbounded or premature fallback'
-            Update-ChatBoardChimeRequests $ctx
         }
         $log = [IO.File]::ReadAllText($ctx.LogPath)
         Check ($log -notmatch 'fixture') 'Logged message content'
@@ -148,12 +162,9 @@ try {
             Check ($log.Contains('sender: owner BD1A6B88') -and $log.Contains('receiver: played')) 'Missing chime success diagnostics'
         }
         if ($scenario -eq 'no-owner') { Check ($log.Contains('sender: no speaker')) 'Missing no-speaker diagnostic' }
-        if ($scenario -eq 'stalled') { Check ($log.Contains('sender: timeout')) 'Missing sender timeout diagnostic' }
-        $expectedPosts = if ($scenario -eq 'played') { 2 } else { 1 }
-        $expectedElections = if ($scenario -in 'inline','muted','silent-sound') { 0 } else { 1 }
-        Check ($posts.Count -eq $expectedPosts -and $elections -eq $expectedElections -and !$queue.Count) "Duplicate or missing dispatch: $scenario"
-        while ($posts.Count) { $uuid=$null; [void]$posts.TryDequeue([ref]$uuid); Check ($uuid -ceq $id) 'Wrong POST UUID' }
-        $target = (Read-ChatObject "$root/board-attempts/$id.json").targets[0]
+        $expectedPosts = if ($retry) { 2 } else { 1 }
+        $expectedElections = if ($shouldChime -and $scenario -ne 'stalled') { 1 } else { 0 }
+        Check ($postCount -eq $expectedPosts -and $elections -eq $expectedElections -and !$queue.Count) "Duplicate or missing dispatch: $scenario"
         Check ($null -ne $target.chime_volume -and $target.chime_volume -eq $expectedVolume) "Lost first-attempt volume: $scenario"
         Check ($target.board_sound -ceq $expectedSound) "Lost first-attempt sound: $scenario"
         Check ($target.state -ceq 'delivered') "Missing board receipt: $scenario"
@@ -190,8 +201,7 @@ try {
         Update-ChatPeerChime $runtime $ctx
         Check (!$eligible -and !$active -and !$playCount -and $runtime.Status -ceq 'FAILED') "Unavailable endpoint mishandled: $case"
     }
-    'PASS transient discovery, cache expiry, disconnect, cold failure, diagnostics, sender volume, mute, legacy gain, pre-board playback completion, failure, stale claim, no speaker, bounded fallback, restart retry and inline board delivery'
+    'PASS transient discovery, cache expiry, disconnect, cold failure, diagnostics, sender volume, mute, legacy gain, post-display playback completion, failure, stale claim, no speaker, expired event, fresh retry, late retry, legacy retry and inline board delivery'
 } finally {
-    $board.Dispose()
     if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root,$true) }
 }

@@ -529,6 +529,22 @@ try {
             $activeId = [guid]::NewGuid().ToString()
             Set-FixtureBoardReceipt $activeId 'delivered'
             Check ((Send-FixtureChime $a $device $activeId) -ceq $bId) 'Connected preferred PC hid an active remote'
+            $shown=[guid]::NewGuid().ToString()
+            $leaf="$device-$aId-$shown.json"
+            function DisplayDeadline { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()+3000 }
+            Set-FixturePreJournal "$root/$aId" $shown
+            Reject { Send-ChatDisplayedBoardChime $a $device $shown 95 bell (DisplayDeadline) } 'display chime on pending journal'
+            Set-FixtureBoardReceipt $shown 'delivered'
+            Reject { Send-ChatDisplayedBoardChime $a $device $shown 95 bell ((DisplayDeadline)-4000) } 'expired display deadline'
+            Reject { Send-ChatDisplayedBoardChime $a $device $shown 95 bell ((DisplayDeadline)+5000) } 'excessive display deadline'
+            Check (!(Test-Path "$root/$aId/chime-owners/$leaf")) 'Rejected display chime assigned an owner'
+            Check ((Send-ChatDisplayedBoardChime $a $device $shown 95 bell (DisplayDeadline)) -ceq $preferredId) 'Displayed chime election'
+            $queued=Get-Content "$dir/chime-pending/$leaf" -Raw | ConvertFrom-Json
+            Check ($queued.sound -ceq 'bell' -and $queued.volume -eq 95) 'Displayed chime lost sound or gain'
+            [IO.File]::Move("$dir/chime-pending/$leaf","$dir/chime-claimed/$leaf")
+            $preferred.CompleteChime($device,$aId,$shown,$true)
+            Check ((Send-ChatDisplayedBoardChime $a $device $shown 310 rise (DisplayDeadline)) -ceq $preferredId) 'Displayed chime retry lost owner'
+            Check (!(Test-Path "$dir/chime-pending/$leaf") -and $a.BoardChimeStatus($device,$shown) -ceq 'PLAYED') 'Displayed chime replayed'
             $preId=[guid]::NewGuid().ToString()
             Set-FixtureBoardReceipt $preId 'pending'
             Reject { Send-ChatPreBoardChime $a $device $preId } 'pending journal without pre-send deadline'

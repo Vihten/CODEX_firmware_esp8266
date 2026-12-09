@@ -784,6 +784,9 @@ public sealed class PeerWireV1 : IDisposable {
         return claim==null ? "UNKNOWN" : ClaimResult(claim);
     }
     public string BoardChimeStatus(string device,string uuid) {
+        return ReadBoardChimeStatus(device,uuid,Int64.MaxValue);
+    }
+    string ReadBoardChimeStatus(string device,string uuid,long expires) {
         CheckChime(device,uuid);
         try {
             var record=ReadChimeRecord(ChimePath("chime-owners",device,id,uuid));
@@ -794,7 +797,8 @@ public sealed class PeerWireV1 : IDisposable {
                 lock (gate) return !stopped && Pin==pin ? PlaybackStatus(device,id,uuid) : "UNKNOWN";
             }
             IPAddress target;
-            return Exchange(owner,uuid,null,out target,"CHIME_STATUS",device,pin,900);
+            long left=expires-DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            return left<=0 ? "UNKNOWN" : Exchange(owner,uuid,null,out target,"CHIME_STATUS",device,pin,(int)Math.Min(left,900));
         } catch (Exception) { return "UNKNOWN"; }
     }
     // The board worker journals either a short pre-send window or a confirmed delivery.
@@ -828,10 +832,10 @@ public sealed class PeerWireV1 : IDisposable {
         }
     }
     static readonly string[] OfficeSpeakers = {"885277C6","BD1A6B88"};
-    Row FindChimePeer(string device,string uuid,HashSet<string> excluded,HashSet<string> allowed,Stopwatch clock,Row fallback,long budgetMs,bool retryQueries,string sound) {
+    Row FindChimePeer(string device,string uuid,HashSet<string> excluded,HashSet<string> allowed,Stopwatch clock,Row fallback,long budgetMs,bool retryQueries,string sound,bool selectedProtocol) {
         var rows = Roster().Where(x=>x.online && !excluded.Contains(x.id) && (allowed==null || allowed.Contains(x.id)))
             .OrderBy(x=>x.id,StringComparer.Ordinal);
-        var probes=sound=="fart" ? new [] {"CHIME_QUERY_V2","CHIME_QUERY"} : new [] {"CHIME_SOUND_QUERY"};
+        var probes=!selectedProtocol && sound=="fart" ? new [] {"CHIME_QUERY_V2","CHIME_QUERY"} : new [] {"CHIME_SOUND_QUERY"};
         foreach (var group in rows.GroupBy(x=>OfficeSpeakers.Contains(x.id)).OrderByDescending(g=>g.Key)) {
             var candidates=group.ToArray();
             var answers=new string[candidates.Length];
@@ -882,11 +886,22 @@ public sealed class PeerWireV1 : IDisposable {
         if (volume==0 || sound=="mute") return null;
         return ElectChime(device,uuid,OfficeSpeakers,true,volume,sound);
     }
-    string ElectChime(string device,string uuid,string[] allowedOwners,bool preSend,int volume=200,string sound="fart") {
+    public string SendDisplayedBoardChime(string device,string uuid,int volume,string sound,long deadline) {
+        CheckSound(sound);
+        Require(volume>=0 && volume<=400,"Invalid chime volume");
+        long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        Require(deadline>now && deadline<=now+3000,"Invalid displayed chime deadline");
+        if (volume==0 || sound=="mute") return null;
+        return ElectChime(device,uuid,OfficeSpeakers,false,volume,sound,deadline);
+    }
+    string ElectChime(string device,string uuid,string[] allowedOwners,bool preSend,int volume=200,string sound="fart",long deadline=Int64.MaxValue) {
         CheckChime(device,uuid);
-        long expires=RequireBoardReceipt(device,uuid,preSend);
+        bool displayed=deadline!=Int64.MaxValue;
+        long expires=Math.Min(deadline,RequireBoardReceipt(device,uuid,preSend));
         var allowed=allowedOwners==null ? null : new HashSet<string>(allowedOwners);
-        lock (chimeGate) {
+        long wait=expires-DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (wait<=0 || !Monitor.TryEnter(chimeGate,displayed ? (int)Math.Min(3000,wait) : Timeout.Infinite)) return null;
+        try {
             string path = ChimePath("chime-owners",device,id,uuid);
             var clock = Stopwatch.StartNew();
             long budgetMs=Math.Min(ChimeQueryBudgetMs,expires-DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
@@ -901,8 +916,8 @@ public sealed class PeerWireV1 : IDisposable {
                     if (allowed!=null && !allowed.Contains(owner)) return null;
                     // A preboard commit may already have reached this owner. Only poll on retry.
                     // Older assignments also lack evidence of negotiated sound support.
-                    if (record.ContainsKey("sound") || sound!="fart") {
-                        string status=BoardChimeStatus(device,uuid);
+                    if (displayed || record.ContainsKey("sound") || sound!="fart") {
+                        string status=ReadBoardChimeStatus(device,uuid,expires);
                         return status=="UNKNOWN" ? null : owner;
                     }
                 } else {
@@ -910,10 +925,10 @@ public sealed class PeerWireV1 : IDisposable {
                     string local;
                     lock (gate) local = declined.Contains(id) || (allowed!=null && !allowed.Contains(id)) ? "INELIGIBLE" : CheckOrQueueChime(device,id,uuid,false,true);
                     Row row = local=="INELIGIBLE" ? null : new Row {id=id,pin=Pin};
-                    if (local!="ACTIVE") row = FindChimePeer(device,uuid,declined,allowed,clock,row,budgetMs,preSend && declined.Count==0,sound);
+                    if (local!="ACTIVE") row = FindChimePeer(device,uuid,declined,allowed,clock,row,budgetMs,(preSend || displayed) && declined.Count==0,sound,displayed);
                     if (row==null || DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()>=expires) return null;
                     owner=row.id; pin=row.pin;
-                    if (preSend) CreateRecord(path,new {owner=owner,pin=pin,sound=sound});
+                    if (preSend || displayed) CreateRecord(path,new {owner=owner,pin=pin,sound=sound});
                     else CreateRecord(path,new {owner=owner,pin=pin});
                 }
                 long remaining=expires-DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -922,6 +937,7 @@ public sealed class PeerWireV1 : IDisposable {
                 if (owner==id) {
                     lock (gate) {
                         Require(!stopped && pin==Pin,"Local chime identity changed");
+                        if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()>=expires) return null;
                         result=CheckOrQueueChime(device,id,uuid,true,false,volume,sound);
                     }
                 } else {
@@ -930,7 +946,7 @@ public sealed class PeerWireV1 : IDisposable {
                     // Probe without queuing. Never retry a gain commit as a legacy commit on a lost ACK.
                     string op="CHIME";
                     string payload=volume.ToString(CultureInfo.InvariantCulture);
-                    if (sound!="fart") {
+                    if (displayed || sound!="fart") {
                         op="CHIME_SOUND";
                         payload+=":"+sound;
                     } else if (volume!=200) {
@@ -955,7 +971,7 @@ public sealed class PeerWireV1 : IDisposable {
                 declined.Add(owner);
             }
             return null;
-        }
+        } finally { Monitor.Exit(chimeGate); }
     }
     const long LegacyFileLimit = 100L * 1024 * 1024;
     readonly HashSet<string> receivingFiles = new HashSet<string>();
@@ -2394,6 +2410,7 @@ function Get-ChatPeerCandidates($Runtime) { $Runtime.Candidates() }
 function Send-ChatPeerMessage($Runtime,$RecipientId,$Id,$Text) { $Runtime.Send($RecipientId,$Id,$Text) }
 function Set-ChatPeerChimeEligible($Runtime,[bool]$Eligible,[bool]$Active=$false) { $Runtime.SetChimeEligible($Eligible,$Active) }
 function Send-ChatBoardChime($Runtime,$Device,$Id) { $Runtime.SendBoardChime($Device,$Id) }
+function Send-ChatDisplayedBoardChime($Peer,$Device,$Id,[ValidateRange(0,400)][int]$Volume,[string]$SoundId,[long]$Deadline) { $Peer.SendDisplayedBoardChime($Device,$Id,$Volume,$SoundId,$Deadline) }
 function Send-ChatPreBoardChime($Runtime,$Device,$Id,[ValidateRange(0,400)][int]$Volume=200,[string]$Sound="fart") { $Runtime.SendPreBoardChime($Device,$Id,$Volume,$Sound) }
 function Get-ChatDownloadsDirectory([string]$DownloadsDirectory) {
     Initialize-ChatPeerWire

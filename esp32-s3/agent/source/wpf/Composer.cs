@@ -464,6 +464,7 @@ namespace OfficeChat {
         void BuildComposer() {
             composerWindow=MakeWindow("Офісний чат",900,610);
             composerWindow.PreviewKeyDown+=delegate(object s,KeyEventArgs e) {
+                if (boardSettingsTrigger!=null && boardSettingsTrigger.IsChecked==true) return;
                 if (e.Key==Key.T && (Keyboard.Modifiers&(ModifierKeys.Control|ModifierKeys.Shift))==(ModifierKeys.Control|ModifierKeys.Shift)) {e.Handled=true; ShowSampleToast(); return;}
                 if (e.Key==Key.U && (Keyboard.Modifiers&(ModifierKeys.Control|ModifierKeys.Shift))==(ModifierKeys.Control|ModifierKeys.Shift)) {e.Handled=true; ShowSampleUrgent(); return;}
                 if (e.Key==Key.P && (Keyboard.Modifiers&(ModifierKeys.Control|ModifierKeys.Shift))==(ModifierKeys.Control|ModifierKeys.Shift)) {e.Handled=true; PlayUploadSent("Звіт.pdf"); return;}
@@ -545,7 +546,7 @@ namespace OfficeChat {
                 quick.Children.Add(chip.Button);
                 quick.SizeChanged+=delegate { chip.Icon.Visibility=quick.ActualWidth<150 ? Visibility.Collapsed : Visibility.Visible; };
             }
-            var soundButton=BuildBoardSettings(destinations);
+            var soundButton=BuildBoardSettings(shell,root);
             DockPanel.SetDock(soundButton,Dock.Right);
             boardRow.Children.Add(soundButton);
             boardRow.Children.Add(quick);
@@ -666,7 +667,7 @@ namespace OfficeChat {
             composerWindow.AllowDrop=true;
             DragEventHandler drag=delegate(object sender,DragEventArgs e) {
                 if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
-                e.Effects=CanEditConversation() && ConversationId!="board" && !composerSelection.ContainsKey("board")
+                e.Effects=boardSettingsTrigger.IsChecked!=true && CanEditConversation() && ConversationId!="board" && !composerSelection.ContainsKey("board")
                     ? e.AllowedEffects & DragDropEffects.Copy : DragDropEffects.None;
                 var paths=e.Data.GetData(DataFormats.FileDrop) as string[];
                 if (composerAttachIndicator!=null && e.Effects==DragDropEffects.Copy && paths!=null && paths.Length>0) {
@@ -813,7 +814,7 @@ namespace OfficeChat {
             composerBoard.Checked+=changeBoard;
             composerBoard.Unchecked+=changeBoard;
             footer.Children.Add(composerBoard);
-            boardSoundLink=ComposerLink("Звук табло",delegate { soundButton.IsChecked=true; boardSoundPicker.Focus(); });
+            boardSoundLink=ComposerLink("Звук табло",delegate { boardSettingsOpener=boardSoundLink; soundButton.IsChecked=true; });
             ComposerId(boardSoundLink,"BoardSoundSettings");
             footer.Children.Add(boardSoundLink);
             composerAttention=ComposerLink("Сповістити…",OpenAttentionMenu);
@@ -969,8 +970,7 @@ namespace OfficeChat {
                         if (slot.Length>0) pinnedDesks[id]=slot;
                     }
                 }
-                boardSoundPicker.SelectedValue=Detail(data,"board_sound");
-                if (!composerSelection.ContainsKey("board") || boardSoundPicker.SelectedIndex<0) boardSoundPicker.SelectedIndex=0;
+                SetBoardSound(composerSelection.ContainsKey("board") ? Detail(data,"board_sound") : "fart");
                 attentionRecipients.Clear();
                 if (composerSelection.ContainsKey("board")) {
                     foreach (var row in DetailRows(data,"attention_recipients")) {
@@ -1176,8 +1176,8 @@ namespace OfficeChat {
             UpdateMapControls();
             bool hasBoard=composerSelection.ContainsKey("board");
             boardSoundLink.Visibility=hasBoard ? Visibility.Visible : Visibility.Collapsed;
-            boardSoundPicker.IsEnabled=boardSoundLink.IsEnabled=hasBoard && editable;
-            if (!hasBoard) boardSoundPicker.SelectedIndex=0;
+            boardSoundPads.IsEnabled=boardSoundLink.IsEnabled=hasBoard && editable;
+            if (!hasBoard) SetBoardSound("fart");
             UpdateAttentionControls(editable);
         }
 
@@ -1465,7 +1465,7 @@ namespace OfficeChat {
             composerApplying=true;
             try {
                 StopBoardPreview();
-                boardSoundPicker.SelectedIndex=0;
+                SetBoardSound("fart");
                 attentionRecipients.Clear();
                 composerText.Clear();
                 SetComposerContext("","","",false);

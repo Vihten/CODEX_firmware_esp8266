@@ -13,12 +13,24 @@ namespace OfficeChat {
     partial class ChatApp {
         const string BoardSettingsTitle="Параметри табло";
 
-        ComboBox boardSoundPicker;
+        string BoardSound="fart";
+        Action<string> refreshBoardSound;
+        FrameworkElement boardSoundPads;
+        ToggleButton boardSettingsTrigger;
+        Control boardSettingsOpener;
         Button boardSoundLink;
         SoundPlayer boardPreview;
         MemoryStream boardPreviewStream;
 
-        string BoardSound { get { return boardSoundPicker.SelectedValue as string ?? "fart"; } }
+        void SetBoardSound(string id) {
+            switch (id) {
+                case "bell": case "pulse": case "rise": case "mute": break;
+                default: id="fart"; break;
+            }
+            if (id==BoardSound) return;
+            BoardSound=id;
+            refreshBoardSound(id);
+        }
 
         void StopBoardPreview() {
             if (boardPreview!=null) {
@@ -32,11 +44,11 @@ namespace OfficeChat {
             }
         }
 
-        void PreviewBoardSound(int gain) {
+        void PreviewBoardSound(string id,int gain) {
             StopBoardPreview();
-            if (BoardSound=="mute" || gain==0) return;
+            if (id=="mute" || gain==0) return;
             try {
-                boardPreviewStream=new MemoryStream(BoardSounds.Wave(BoardSound,gain),false);
+                boardPreviewStream=new MemoryStream(BoardSounds.Wave(id,gain),false);
                 boardPreview=new SoundPlayer(boardPreviewStream);
                 boardPreview.Load();
                 boardPreview.Play();
@@ -72,7 +84,7 @@ namespace OfficeChat {
             } finally { File.Delete(temp); }
         }
 
-        ToggleButton BuildBoardSettings(StackPanel destinations) {
+        ToggleButton BuildBoardSettings(Grid shell,Grid composer) {
             var trigger=new ToggleButton {Width=34,Height=36,Margin=new Thickness(2,0,0,0),Padding=new Thickness(5),
                 VerticalAlignment=VerticalAlignment.Center,Template=ComposerTemplate(typeof(ToggleButton),12,true,false),
                 Background=AeroTheme.Pearl,BorderBrush=ChromeEdge,BorderThickness=new Thickness(1),ToolTip=BoardSettingsTitle};
@@ -82,46 +94,75 @@ namespace OfficeChat {
             speaker.Stroke=Ink;
             trigger.Content=speaker;
 
-            var body=new StackPanel();
-            var panel=new Border {Child=body,Background=ActionFace,BorderBrush=ChromeEdge,BorderThickness=new Thickness(1),
-                Padding=new Thickness(8,6,8,5),Margin=new Thickness(0,4,0,0),CornerRadius=new CornerRadius(8),Visibility=Visibility.Collapsed};
-            destinations.Children.Add(panel);
-            var soundArea=new StackPanel {Margin=new Thickness(0,0,0,6)};
-            body.Children.Add(soundArea);
-            soundArea.Children.Add(ComposerLabel("Звук повідомлення",Ink));
-            var row=new DockPanel();
-            soundArea.Children.Add(row);
-            boardSoundPicker=new ComboBox {SelectedValuePath="Tag",MinHeight=30,VerticalContentAlignment=VerticalAlignment.Center};
-            ComposerId(boardSoundPicker,"BoardSoundPicker");
-            AutomationProperties.SetName(boardSoundPicker,"Звук повідомлення на табло");
-            foreach (var item in new[] {
-                new ComboBoxItem {Tag="fart",Content="Пук"},new ComboBoxItem {Tag="bell",Content="Дзвінок"},
-                new ComboBoxItem {Tag="pulse",Content="Пульс"},new ComboBoxItem {Tag="rise",Content="Підйом"},
-                new ComboBoxItem {Tag="mute",Content="Без звуку"}}) boardSoundPicker.Items.Add(item);
-            boardSoundPicker.SelectedIndex=0;
-            boardSoundPicker.SelectionChanged+=delegate {
-                StopBoardPreview();
-                if (composerSelection.ContainsKey("board")) ComposerEdited();
-            };
-            var volume=AddBoardSlider(body,trigger,"BoardVolume","Гучність сигналу табло","Гучність",
+            boardSettingsTrigger=trigger;
+            var overlay=new Grid {Background=Tone("#70415A70",SystemColors.ControlDarkBrush),Visibility=Visibility.Collapsed};
+            shell.Children.Add(overlay);
+            var content=new StackPanel();
+            var scroll=new ScrollViewer {Content=content,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Focusable=false};
+            var panel=new Border {Child=scroll,MaxWidth=700,VerticalAlignment=VerticalAlignment.Center,
+                Margin=new Thickness(14),Padding=new Thickness(16),Background=ActionFace,BorderBrush=ChromeEdge,
+                BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(16)};
+            ComposerId(panel,"BoardSettingsPanel");
+            AutomationProperties.SetName(panel,BoardSettingsTitle);
+            KeyboardNavigation.SetTabNavigation(panel,KeyboardNavigationMode.Cycle);
+            KeyboardNavigation.SetControlTabNavigation(panel,KeyboardNavigationMode.Cycle);
+            overlay.Children.Add(panel);
+
+            var header=new DockPanel {Margin=new Thickness(0,0,0,14)};
+            content.Children.Add(header);
+            var close=ComposerGlyph("Закрити параметри табло","M6 6 L18 18 M18 6 L6 18",delegate {trigger.IsChecked=false;});
+            ComposerId(close,"BoardSettingsClose");
+            AutomationProperties.SetName(close,"Закрити параметри табло");
+            DockPanel.SetDock(close,Dock.Right);
+            header.Children.Add(close);
+            var title=ComposerLabel(BoardSettingsTitle,Ink);
+            title.FontSize=20;
+            title.FontWeight=FontWeights.SemiBold;
+            title.VerticalAlignment=VerticalAlignment.Center;
+            header.Children.Add(title);
+
+            var columns=new Grid();
+            columns.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(2,GridUnitType.Star)});
+            columns.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(16)});
+            columns.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(3,GridUnitType.Star)});
+            content.Children.Add(columns);
+            var levels=new StackPanel();
+            ComposerId(levels,"BoardSettingsLevels");
+            columns.Children.Add(levels);
+            var volume=AddBoardSlider(levels,trigger,"BoardVolume","Гучність сигналу табло","Гучність",
                 "board-chime-volume.txt",0,400,200,"Без звуку");
-            var preview=ComposerGlyph("Прослухати на цьому ПК","M7 4 L20 12 L7 20 Z",delegate { PreviewBoardSound((int)volume.Value); });
-            ComposerId(preview,"BoardSoundPreview");
-            AutomationProperties.SetName(preview,"Прослухати на цьому ПК");
-            DockPanel.SetDock(preview,Dock.Right);
-            row.Children.Add(preview);
-            row.Children.Add(boardSoundPicker);
-            boardSoundPicker.IsEnabledChanged+=delegate {
-                soundArea.Visibility=boardSoundPicker.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
-                if (!boardSoundPicker.IsEnabled) StopBoardPreview();
-            };
-            body.Children.Add(new Border {Height=1,Background=ChromeEdge,Margin=new Thickness(0,6,0,6)});
-            AddBoardSlider(body,trigger,"BoardTextSpeed","Швидкість тексту на табло","Швидкість тексту на табло",
+            levels.Children.Add(new Border {Height=1,Background=ChromeEdge,Margin=new Thickness(0,16,0,16)});
+            AddBoardSlider(levels,trigger,"BoardTextSpeed","Швидкість тексту на табло","Швидкість тексту на табло",
                 "board-text-speed.txt",50,400,100,"50%");
-            trigger.Checked+=delegate { panel.Visibility=Visibility.Visible; if (boardSoundPicker.IsEnabled) boardSoundPicker.Focus(); else volume.Focus(); };
-            trigger.Unchecked+=delegate { StopBoardPreview(); panel.Visibility=Visibility.Collapsed; };
-            panel.PreviewKeyDown+=delegate(object sender,KeyEventArgs e) {
-                if (e.Key==Key.Escape) { trigger.IsChecked=false; trigger.Focus(); e.Handled=true; }
+            boardSoundPads=BuildBoardSoundPads(id=>PreviewBoardSound(id,(int)volume.Value),id=>{
+                if (!composerSelection.ContainsKey("board") || !CanEditConversation() || id==BoardSound) return;
+                SetBoardSound(id);
+                ComposerEdited();
+            },out refreshBoardSound);
+            ComposerId(boardSoundPads,"BoardSoundPads");
+            Grid.SetColumn(boardSoundPads,2);
+            columns.Children.Add(boardSoundPads);
+            refreshBoardSound(BoardSound);
+
+            trigger.Checked+=delegate {
+                if (boardSettingsOpener==null) boardSettingsOpener=trigger;
+                overlay.Visibility=Visibility.Visible;
+                composer.IsEnabled=false;
+                volume.Focus();
+            };
+            trigger.Unchecked+=delegate {
+                StopBoardPreview();
+                overlay.Visibility=Visibility.Collapsed;
+                composer.IsEnabled=true;
+                if (boardSettingsOpener==null || !boardSettingsOpener.Focus()) trigger.Focus();
+                boardSettingsOpener=null;
+            };
+            overlay.MouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs e) {
+                if (e.OriginalSource==overlay) {trigger.IsChecked=false; e.Handled=true;}
+            };
+            overlay.PreviewKeyDown+=delegate(object sender,KeyEventArgs e) {
+                if (e.Key==Key.Escape) { trigger.IsChecked=false; e.Handled=true; }
             };
             composerWindow.Closing+=delegate { if (trigger.IsChecked==true) trigger.IsChecked=false; };
             return trigger;

@@ -6,7 +6,7 @@ function Check($condition,$message) { if (!$condition) { throw $message } }
 $root = Join-Path ([IO.Path]::GetTempPath()) ('pre-board-chime-' + [guid]::NewGuid())
 $queue = [Collections.Concurrent.ConcurrentQueue[object]]::new()
 $posts = [Collections.Concurrent.ConcurrentQueue[string]]::new()
-$ctx = @{ChimeQueue=$queue}
+$ctx = @{ChimeQueue=$queue; LogPath="$root/chime.log"}
 $runtime = [pscustomobject]@{MailboxRoot=$root; Status='PENDING'}
 $ctx.Peer = $runtime
 $runtime | Add-Member ScriptMethod PruneChimeRecords {}
@@ -18,11 +18,19 @@ $runtime | Add-Member ScriptMethod CompleteChime { param($device,$sender,$id,$pl
     Check ($device -ceq 'ABC123' -and $sender -ceq 'AABBCCDD' -and $id -ceq $script:id) 'Wrong claim identity'
     $this.Status = if ($played) { 'PLAYED' } else { 'FAILED' }
 }
-function Get-HarmanKardonSpeaker { @{EndpointId='speaker-3';Active=$true} }
-function Set-ChatPeerChimeEligible {}
+$script:probe = 'connected'
+function Get-HarmanKardonSpeaker {
+    if ($script:probe -eq 'exception') { throw 'Fixture discovery failure' }
+    if ($script:probe -eq 'connected') { @{EndpointId='speaker-3';Active=$true} }
+}
+function Set-ChatPeerChimeEligible($Peer,$Eligible,$Active) {
+    $script:eligible = $Eligible
+    $script:active = $Active
+}
 function Start-SpeakerPlayback($EndpointId,$GainPercent) {
     Check ($EndpointId -ceq 'speaker-3') 'Wrong audio endpoint'
     Check ($GainPercent -eq $expectedGain) 'Wrong receiver playback gain'
+    $script:playCount++
     $script:observedGain = $GainPercent
     return ,$script:play.Task
 }
@@ -55,6 +63,10 @@ try {
         $script:electedVolume = $null
         $script:id = [guid]::NewGuid().ToString()
         $script:elections = 0
+        $script:playCount = 0
+        $script:probe = 'connected'
+        $script:chatChimeState = $null
+        [IO.File]::WriteAllText($ctx.LogPath,'')
         $runtime.Status = 'UNKNOWN'
         $script:play = [Threading.Tasks.TaskCompletionSource[bool]]::new()
         $board.Commands.Clear()
@@ -70,7 +82,7 @@ try {
                 if ($scenario -eq 'played' -and !$context.Retried) { throw 'Lost board receipt' }
                 @{ok=$true;displayed_ids=@($uuid)}
             }
-            $context = @{Endpoint=@{Device='ABC123'}}
+            $context = @{Endpoint=@{Device='ABC123'}; LogPath="$root/chime.log"}
             if ($scenario -ne 'inline') { $context.ChimeQueue=$queue }
             $msg = @{id=$id;text='fixture';recipient_ids=@('board')}
             $record = New-ChatDelivery $context $msg
@@ -95,16 +107,21 @@ try {
                 $runtime.Status = 'PENDING'
                 $path = "$root/chime-pending/ABC123-AABBCCDD-$id.json"
                 $payload = if ($scenario -eq 'failed') { @{} } else { @{volume=$electedVolume} }
+                if ($scenario -eq 'played') {
+                    Update-ChatPeerChime $runtime $ctx
+                    $script:chatChimeState.ChimeProbe = $null
+                    $script:probe = 'exception'
+                }
                 Write-ChatObject $path $payload
                 if ($scenario -eq 'expired') { [IO.File]::SetLastWriteTimeUtc($path,[datetime]::UtcNow.AddMinutes(-1)) }
-                Update-ChatPeerChime $runtime
+                Update-ChatPeerChime $runtime $ctx
                 if ($scenario -ne 'expired') {
                     Check ($observedGain -eq $expectedGain) 'Missing receiver playback gain'
                     Update-ChatBoardChimeRequests $ctx
                     Check (!$posts.Count -and $runtime.Status -ceq 'PENDING') 'Playback start released POST'
                     if ($scenario -eq 'failed') { $play.SetException([Exception]::new('Endpoint failed')) }
                     else { $play.SetResult($true) }
-                    Update-ChatPeerChime $runtime
+                    Update-ChatPeerChime $runtime $ctx
                 }
                 $expected = if ($scenario -eq 'played') { 'PLAYED' } else { 'FAILED' }
                 Check ($runtime.Status -ceq $expected) 'Wrong playback completion'
@@ -118,6 +135,14 @@ try {
             Check ($clock.Elapsed.TotalSeconds -ge 4.5 -and $clock.Elapsed.TotalSeconds -lt 7) 'Unbounded or premature fallback'
             Update-ChatBoardChimeRequests $ctx
         }
+        $log = [IO.File]::ReadAllText($ctx.LogPath)
+        Check ($log -notmatch 'fixture') 'Logged message content'
+        if ($scenario -eq 'played') {
+            Check ($eligible -and $active -and $playCount -eq 1) 'Transient discovery failure lost speaker or duplicated playback'
+            Check ($log.Contains('sender: owner BD1A6B88') -and $log.Contains('receiver: played')) 'Missing chime success diagnostics'
+        }
+        if ($scenario -eq 'no-owner') { Check ($log.Contains('sender: no speaker')) 'Missing no-speaker diagnostic' }
+        if ($scenario -eq 'stalled') { Check ($log.Contains('sender: timeout')) 'Missing sender timeout diagnostic' }
         $expectedPosts = if ($scenario -eq 'played') { 2 } else { 1 }
         $expectedElections = if ($scenario -in 'inline','muted') { 0 } else { 1 }
         Check ($posts.Count -eq $expectedPosts -and $elections -eq $expectedElections -and !$queue.Count) "Duplicate or missing dispatch: $scenario"
@@ -126,7 +151,31 @@ try {
         Check ($null -ne $target.chime_volume -and $target.chime_volume -eq $expectedVolume) "Lost first-attempt volume: $scenario"
         Check ($target.state -ceq 'delivered') "Missing board receipt: $scenario"
     }
-    'PASS sender volume, mute, legacy gain, pre-board playback completion, failure, stale claim, no speaker, bounded fallback, restart retry and inline board delivery'
+    foreach ($case in 'expired-cache','disconnect','cold') {
+        $script:chatChimeState = $null
+        $script:playCount = 0
+        if ($case -ne 'cold') {
+            $script:probe = 'connected'
+            Update-ChatPeerChime $runtime $ctx
+            Check ($eligible -and $active) 'Connected speaker ineligible'
+            if ($case -eq 'expired-cache') {
+                $script:chatChimeState.LastSpeakerSeen = @{Elapsed=[TimeSpan]::FromSeconds(16)}
+            } else {
+                $script:probe = 'disconnected'
+                $script:chatChimeState.ChimeProbe = $null
+                Update-ChatPeerChime $runtime $ctx
+                Check (!$eligible -and !$active) 'Disconnected endpoint still eligible'
+            }
+            $script:chatChimeState.ChimeProbe = $null
+        }
+        $script:probe = 'exception'
+        $script:id = [guid]::NewGuid().ToString()
+        $runtime.Status = 'PENDING'
+        Write-ChatObject "$root/chime-pending/ABC123-AABBCCDD-$id.json" @{}
+        Update-ChatPeerChime $runtime $ctx
+        Check (!$eligible -and !$active -and !$playCount -and $runtime.Status -ceq 'FAILED') "Unavailable endpoint mishandled: $case"
+    }
+    'PASS transient discovery, cache expiry, disconnect, cold failure, diagnostics, sender volume, mute, legacy gain, pre-board playback completion, failure, stale claim, no speaker, bounded fallback, restart retry and inline board delivery'
 } finally {
     $board.Dispose()
     if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root,$true) }

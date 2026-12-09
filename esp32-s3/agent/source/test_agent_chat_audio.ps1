@@ -12,7 +12,20 @@ function Assert-Throws($Action, $Pattern) {
 # Exercise the same native enumeration used in the packaged agent.
 Initialize-AgentSpeaker
 $clip = [CodexLan.SpeakerAudio]::BoardChimeWave(100)
-$hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($clip)).Replace('-','')
+if ([BitConverter]::ToInt32($clip,40) -ne $clip.Length-44 -or [BitConverter]::ToInt32($clip,4) -ne $clip.Length-8) { throw 'Invalid WAV sizes' }
+$lead = 8820*2
+$tail = 2205*2
+$peak = 0
+for ($i=44;$i -lt 44+$lead;$i+=2) { $peak=[Math]::Max($peak,[Math]::Abs([int][BitConverter]::ToInt16($clip,$i))) }
+if ($peak -lt 1 -or $peak -gt 65) { throw 'Missing or loud Bluetooth lead-in' }
+if ($clip[($clip.Length-$tail)..($clip.Length-1)] -ne 0) { throw 'Expected release silence' }
+# Recreate the original WAV to check that the selected recording is unchanged.
+$original = [byte[]]::new($clip.Length-$lead-$tail)
+[Array]::Copy($clip,$original,44)
+[Array]::Copy($clip,44+$lead,$original,44,$original.Length-44)
+[BitConverter]::GetBytes([int]($original.Length-8)).CopyTo($original,4)
+[BitConverter]::GetBytes([int]($original.Length-44)).CopyTo($original,40)
+$hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($original)).Replace('-','')
 if ($hash -ne 'D9F5C8A26276192ECE6ED3075A1351E97E1537226AEECF988A7D144918C40A8C') { throw 'Unexpected board sound recording' }
 $previousEnergy = -1.0
 foreach ($gain in 0, 50, 100, 200, 400) {

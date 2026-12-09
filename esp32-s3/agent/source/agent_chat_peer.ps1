@@ -825,7 +825,7 @@ public sealed class PeerWireV1 : IDisposable {
         }
     }
     static readonly string[] OfficeSpeakers = {"885277C6","BD1A6B88"};
-    Row FindChimePeer(string device,string uuid,HashSet<string> excluded,HashSet<string> allowed,Stopwatch clock,Row fallback) {
+    Row FindChimePeer(string device,string uuid,HashSet<string> excluded,HashSet<string> allowed,Stopwatch clock,Row fallback,long budgetMs,bool retryQueries) {
         var rows = Roster().Where(x=>x.online && !excluded.Contains(x.id) && (allowed==null || allowed.Contains(x.id)))
             .OrderBy(x=>x.id,StringComparer.Ordinal);
         foreach (var group in rows.GroupBy(x=>OfficeSpeakers.Contains(x.id)).OrderByDescending(g=>g.Key)) {
@@ -833,20 +833,23 @@ public sealed class PeerWireV1 : IDisposable {
             var answers=new string[candidates.Length];
             Parallel.For(0,candidates.Length,new ParallelOptions {MaxDegreeOfParallelism=4},i=>{
                 Row row=candidates[i];
-                long deadline=Math.Min(ChimeQueryBudgetMs,clock.ElapsedMilliseconds+600);
-                IPAddress target;
-                foreach (string op in new [] {"CHIME_QUERY_V2","CHIME_QUERY"}) {
-                    int left=(int)(deadline-clock.ElapsedMilliseconds);
-                    if (left<=0) return;
-                    try { answers[i]=Exchange(row.id,uuid,null,out target,op,device,row.pin,left); return; }
-                    catch (Exception) { } // Legacy peers close the ranked query.
+                // Only unanswered pre-send probes get a second round, before ranking or assignment.
+                for (int attempt=0; attempt<(retryQueries ? 2 : 1); attempt++) {
+                    long deadline=Math.Min(budgetMs,clock.ElapsedMilliseconds+600);
+                    IPAddress target;
+                    foreach (string op in new [] {"CHIME_QUERY_V2","CHIME_QUERY"}) {
+                        int left=(int)(deadline-clock.ElapsedMilliseconds);
+                        if (left<=0) break;
+                        try { answers[i]=Exchange(row.id,uuid,null,out target,op,device,row.pin,left); return; }
+                        catch (Exception) { } // Legacy peers close the ranked query.
+                    }
                 }
             });
             for (int i=0;i<candidates.Length;i++) {
                 if (answers[i]=="ACTIVE") return candidates[i];
                 if (answers[i]=="ELIGIBLE" && fallback==null) fallback=candidates[i];
             }
-            if (clock.ElapsedMilliseconds>=ChimeQueryBudgetMs) break;
+            if (clock.ElapsedMilliseconds>=budgetMs) break;
         }
         return fallback;
     }
@@ -871,8 +874,9 @@ public sealed class PeerWireV1 : IDisposable {
         lock (chimeGate) {
             string path = ChimePath("chime-owners",device,id,uuid);
             var clock = Stopwatch.StartNew();
+            long budgetMs=Math.Min(ChimeQueryBudgetMs,expires-DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             var declined = new HashSet<string>();
-            while (clock.ElapsedMilliseconds<ChimeQueryBudgetMs) {
+            while (clock.ElapsedMilliseconds<budgetMs) {
                 string owner, pin;
                 bool recovered = File.Exists(path);
                 if (recovered) {
@@ -885,7 +889,7 @@ public sealed class PeerWireV1 : IDisposable {
                     string local;
                     lock (gate) local = declined.Contains(id) || (allowed!=null && !allowed.Contains(id)) ? "INELIGIBLE" : CheckOrQueueChime(device,id,uuid,false,true);
                     Row row = local=="INELIGIBLE" ? null : new Row {id=id,pin=Pin};
-                    if (local!="ACTIVE") row = FindChimePeer(device,uuid,declined,allowed,clock,row);
+                    if (local!="ACTIVE") row = FindChimePeer(device,uuid,declined,allowed,clock,row,budgetMs,preSend && declined.Count==0);
                     if (row==null || DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()>=expires) return null;
                     owner=row.id; pin=row.pin;
                     CreateRecord(path,new {owner=owner,pin=pin});

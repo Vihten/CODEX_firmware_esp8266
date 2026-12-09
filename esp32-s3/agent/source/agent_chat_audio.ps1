@@ -151,7 +151,22 @@ namespace CodexLan {
                 wave[i] = (byte)pcm;
                 wave[i + 1] = (byte)(pcm >> 8);
             }
-            return wave;
+            // Keep the Bluetooth stream active before and just after the short clip.
+            // A quiet nonzero lead-in also opens output paths with a digital-silence gate.
+            const int leadFrames = 8820, tailFrames = 2205, rate = 22050;
+            byte[] playback = new byte[wave.Length + 2 * (leadFrames + tailFrames)];
+            System.Buffer.BlockCopy(wave, 0, playback, 0, 44);
+            System.Buffer.BlockCopy(BitConverter.GetBytes(playback.Length - 8), 0, playback, 4, 4);
+            System.Buffer.BlockCopy(BitConverter.GetBytes(playback.Length - 44), 0, playback, 40, 4);
+            for (int frame = 0; frame < leadFrames; ++frame) {
+                double fade = Math.Min(1.0, Math.Min(frame, leadFrames - 1 - frame) / 220.0);
+                short pilot = (short)(65 * Math.Min(1.0, gainPercent / 100.0) * fade *
+                    Math.Sin(2 * Math.PI * 330 * frame / rate));
+                playback[44 + frame * 2] = (byte)pilot;
+                playback[45 + frame * 2] = (byte)(pilot >> 8);
+            }
+            System.Buffer.BlockCopy(wave, 44, playback, 44 + 2 * leadFrames, wave.Length - 44);
+            return playback;
         }
         private static void Play(DeviceInformation device, MediaSource source, int timeoutSeconds) {
             using (var player = new MediaPlayer()) {

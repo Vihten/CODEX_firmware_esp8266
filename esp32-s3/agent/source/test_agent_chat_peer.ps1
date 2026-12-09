@@ -149,7 +149,7 @@ function Test-BeaconReplies($ReceiverPin,$SenderPort,$ReceiverPeerPin) {
 }
 # Query succeeds, then commit either explicitly declines or loses its receipt.
 function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
-    foreach ($mode in 'decline','drop','legacy-quiet','invalid-info','legacy-boost') {
+    foreach ($mode in 'transient-drop','decline','drop','legacy-quiet','invalid-info','legacy-boost') {
         $listener = [Net.Sockets.TcpListener]::new([ipaddress]'127.0.0.5',$PortNumber)
         $listener.Start()
         $worker = [powershell]::Create()
@@ -158,6 +158,10 @@ function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
                 param($listener,$cert,$mode,$pin)
                 $ErrorActionPreference = 'Stop'
                 $ops=@('CHIME_QUERY_V2','CHIME_QUERY','CHIME')
+                if ($mode -eq 'transient-drop') {
+                    $ops=@('CHIME_QUERY_V2','CHIME_QUERY','CHIME_QUERY_V2','CHIME')
+                }
+                $step=0
                 if ($mode -eq 'drop') { $ops+='CHIME_STATUS' }
                 if ($mode -in 'legacy-quiet','invalid-info','legacy-boost') {
                     $ops=@('CHIME_QUERY_V2','CHIME_QUERY','CHIME_GAIN_INFO')
@@ -178,7 +182,10 @@ function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
                         $length = 256*$reader.ReadByte()+$reader.ReadByte()
                         $frame = [Text.Encoding]::UTF8.GetString($reader.ReadBytes($length)).Split('|')
                         if ($frame[1] -cne $op) { throw "Unexpected fixture operation $($frame[1])" }
-                        if ($op -cin 'CHIME_QUERY_V2','CHIME_STATUS') { continue } # Legacy receiver closes unknown operations.
+                        $step++
+                        if ($mode -eq 'transient-drop') {
+                            if ($step -ne 3) { continue } # Lose both initial probes and the sole commit receipt.
+                        } elseif ($op -cin 'CHIME_QUERY_V2','CHIME_STATUS') { continue } # Legacy receiver closes unknown operations.
                         if ($op -ceq 'CHIME' -and $mode -ceq 'drop') { continue }
                         if ($op -ceq 'CHIME_GAIN_INFO' -and $mode -ne 'invalid-info') { continue }
                         $status = if ($op -ceq 'CHIME' -and $mode -eq 'legacy-boost') { 'QUEUED' }
@@ -204,6 +211,13 @@ function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
                     Check (-not (Send-ChatPreBoardChime $a $device $eventId 50)) 'Quiet legacy request acknowledged'
                     Check (-not $listener.Pending()) 'Quiet legacy request sent a commit'
                 }
+            } elseif ($mode -eq 'transient-drop') {
+                Set-FixturePreJournal "$root/$aId" $eventId
+                $timer=[Diagnostics.Stopwatch]::StartNew()
+                Reject { Send-ChatPreBoardChime $a $device $eventId } 'lost pre-send commit receipt after query recovery'
+                Check ($timer.ElapsedMilliseconds -lt 5000) 'Query recovery exceeded pre-send deadline'
+                $owner=Get-Content "$root/$aId/chime-owners/$filename" -Raw | ConvertFrom-Json
+                Check ($owner.owner -ceq $PreferredId -and !$listener.Pending()) 'Ambiguous pre-send commit retried or reassigned'
             } elseif ($mode -eq 'decline') {
                 Check ((Send-FixtureChime $a $device $eventId) -ceq $bId) 'Explicit negative commit did not reselect'
             } else {

@@ -1112,7 +1112,9 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now,$
                             $Context.ChimeQueue.Enqueue(@{Device=$Target.device; Id=$Message.id; Volume=$Target.chime_volume; Done=$done; Deadline=$deadline})
                             # Only the dedicated board runspace waits. Election and status I/O run on the audio worker.
                             $left = [Math]::Max(0L, [Math]::Min(5000L, $deadline - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))
-                            [void]$done.Task.Wait([int]$left)
+                            if (-not $done.Task.Wait([int]$left)) {
+                                Write-ChatDiagnosticLog $Context 'board chime sender: timeout'
+                            }
                             if ($Context.Stop -and $Context.Stop.WaitOne(0)) { return }
                         }
                         $reply = Invoke-ChatRest $Context send $Message.id $boardTo $Message.text
@@ -1230,6 +1232,7 @@ function Update-ChatPeerChime($Peer,$WorkerContext) {
         $Context.ChimeTask = $null
         $claim = $Context.ChimeClaim
         $null = $Peer.CompleteChime($claim[0],$claim[1],$claim[2],$played)
+        if ($played) { Write-ChatDiagnosticLog $WorkerContext 'board chime receiver: played' }
     }
     if (-not $Context.ChimeProbe -or $Context.ChimeProbe.Elapsed.TotalSeconds -ge 5) {
         $Context.ChimeProbe = [Diagnostics.Stopwatch]::StartNew()
@@ -1242,13 +1245,19 @@ function Update-ChatPeerChime($Peer,$WorkerContext) {
             }
             $Context.ChimeEndpoint = $speaker.EndpointId
             $Context.ChimeAudioActive = [bool]$speaker.Active
+            $Context.LastSpeakerSeen = if ($Context.ChimeEndpoint) { [Diagnostics.Stopwatch]::StartNew() }
+            if ($Context.ProbeFailure) { Write-ChatDiagnosticLog $WorkerContext 'speaker check recovered' }
+            $Context.ProbeFailure = $false
         } catch {
-            $Context.ChimeEndpoint = $null
-            $Context.ProbeFailure = $_.Exception.Message
-            Set-ChatPeerChimeEligible $Peer $false
-            throw
+            if (-not $Context.ProbeFailure) { Write-ChatDiagnosticLog $WorkerContext 'speaker discovery failed' }
+            $Context.ProbeFailure = $true
         }
-        $Context.ProbeFailure = $null
+    }
+    # Allow three normal probe intervals from the last confirmed endpoint.
+    if ($Context.ProbeFailure -and $Context.LastSpeakerSeen -and $Context.LastSpeakerSeen.Elapsed.TotalSeconds -ge 15) {
+        $Context.ChimeEndpoint = $null
+        $Context.ChimeAudioActive = $false
+        $Context.LastSpeakerSeen = $null
     }
     Set-ChatPeerChimeEligible $Context.Peer ([bool]$Context.ChimeEndpoint) ([bool]$Context.ChimeAudioActive)
     $pending = Join-Path $Context.Root 'chime-pending'
@@ -1302,12 +1311,15 @@ function Update-ChatBoardChimeRequests($Context) {
                 $event.Owner = Send-ChatPreBoardChime $Context.Peer $event.Device $event.Id $event.Volume
                 if (-not $event.Owner) {
                     [void]$event.Done.TrySetResult($false)
+                    Write-ChatDiagnosticLog $Context 'board chime sender: no speaker'
                     continue
                 }
+                Write-ChatDiagnosticLog $Context "board chime sender: owner $($event.Owner)"
             }
             $status = $Context.Peer.BoardChimeStatus($event.Device,$event.Id)
             if ($status -cin @('PLAYED','FAILED')) {
                 [void]$event.Done.TrySetResult($status -ceq 'PLAYED')
+                Write-ChatDiagnosticLog $Context "board chime sender: $status on $($event.Owner)"
             } else { $Context.ChimeQueue.Enqueue($event) }
         } catch {
             # An ambiguous election or status read must never trigger another election.
@@ -1873,7 +1885,7 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                         if ($ctx.Peer) {
                             try {
                                 Update-ChatPeerChime $ctx.Peer $ctx
-                                if ($ctx.AudioError -and -not $script:chatChimeState.ProbeFailure) {
+                                if ($ctx.AudioError) {
                                     Write-ChatDiagnosticLog $ctx 'speaker check recovered'
                                     $ctx.AudioError = $null
                                 }

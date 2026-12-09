@@ -56,7 +56,7 @@ try {
     }
     foreach ($script:scenario in 'played','failed','expired','no-owner','stalled','inline','muted','silent-sound') {
         $expectedSound = switch ($scenario) {
-            'played' { 'clap' }; 'no-owner' { 'bark' }; 'expired' { 'pipe' }; 'silent-sound' { 'mute' }; default { 'fart' }
+            'played' { 'siren' }; 'no-owner' { 'bark' }; 'expired' { 'pipe' }; 'silent-sound' { 'mute' }; default { 'fart' }
         }
         $expectedVolume = switch ($scenario) {
             'played' { 400 }; 'failed' { 137 }; 'muted' { 0 }; default { 200 }

@@ -294,7 +294,7 @@ try {
     Assert-PickerFrame $popup.Child $reference
     $select=@{}
     $preview=@{}
-    $sounds=@('fart','bark','pipe','gay','pig','clap','ahh','blyat')
+    $sounds=@('fart','siren','pipe','gay','pig','clap','ahh','blyat')
     foreach ($id in ($sounds + 'mute')) {
         $select[$id]=Control $popup.Child "BoardSelect_$id"
         Check ($select[$id] -is [Windows.Controls.RadioButton] -and $select[$id].Focusable) "Missing sound radio $id"
@@ -305,7 +305,7 @@ try {
     }
     Check (!(Control $popup.Child 'BoardPreview_mute')) 'Mute has a preview'
     Check ($select.fart.IsChecked -and (Snapshot).board_sound -ceq 'fart') 'Wrong default sound'
-    foreach ($id in 'pipe','clap','mute','gay','pig','ahh','blyat','fart','bark') {
+    foreach ($id in 'pipe','clap','mute','gay','pig','ahh','blyat','fart','siren') {
         Activate-Control $select[$id]
         $checked=@($select.Keys | Where-Object { $select[$_].IsChecked })
         Check ($checked.Count -eq 1 -and $checked[0] -ceq $id -and (Snapshot).board_sound -ceq $id) "Wrong selection for $id"
@@ -324,13 +324,13 @@ try {
     Test-PickerMouse $false
     Close-SettingsPopup $popup
     Invoke-Composer SelectConversation @('board')
-    Check ($select.bark.IsChecked -and (Snapshot).board_sound -ceq 'bark') 'Parked sound-only draft lost'
+    Check ($select.siren.IsChecked -and (Snapshot).board_sound -ceq 'siren') 'Parked sound-only draft lost'
     Activate-Control $gain
     $popup=Get-SettingsPopup $gain
     Test-PickerMouse $true
     Invoke-Composer ApplyComposerDraft @((Data $savedSound))
     Invoke-Composer UpdateComposerControls
-    Check ($select.bark.IsChecked -and (Snapshot).board_sound -ceq 'bark') 'Saved sound failed to restore'
+    Check ($select.siren.IsChecked -and (Snapshot).board_sound -ceq 'siren') 'Saved sound failed to restore'
     foreach ($view in 'map','chat') {
         if ($popup.IsOpen) { Close-SettingsPopup $popup }
         Invoke-Composer SetOfficeView @(($view -eq 'map'))
@@ -339,7 +339,7 @@ try {
         Check ($gain.IsVisible -and $gain.IsEnabled) "Missing settings speaker in $view"
         Activate-Control $gain
         $popup=Get-SettingsPopup $gain
-        Check ($window.ActualWidth -eq $ComposerWidth -and $select.bark.IsChecked) "Wrong viewport or selection in $view"
+        Check ($window.ActualWidth -eq $ComposerWidth -and $select.siren.IsChecked) "Wrong viewport or selection in $view"
         $panel=Control $popup.Child 'BoardSettingsPanel'
         $levels=Control $panel 'BoardSettingsLevels'
         $attention=Control $levels 'BoardAttention'
@@ -368,7 +368,7 @@ try {
             $first=$pads[$sounds[$i]]
             $second=$pads[$sounds[$i+1]]
             Check ($first.Right -le $second.Left -and [Math]::Abs($first.Top-$second.Top) -le 1 -and
-                [Math]::Abs($first.Left-$pads.fart.Left) -le 1 -and [Math]::Abs($second.Left-$pads.bark.Left) -le 1 -and
+                [Math]::Abs($first.Left-$pads.fart.Left) -le 1 -and [Math]::Abs($second.Left-$pads.siren.Left) -le 1 -and
                 ($i -eq 0 -or $pads[$sounds[$i-2]].Bottom -le $first.Top)) "Unexpected pad layout in $view at $ComposerWidth"
         }
         Capture $popup.Child "board-settings-$view-$ComposerWidth.png"

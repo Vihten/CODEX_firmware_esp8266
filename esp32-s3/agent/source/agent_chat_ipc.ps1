@@ -988,7 +988,7 @@ function New-ChatAttachmentDraft([string]$Root,[string[]]$RecipientIds,[string]$
 
 function Get-ChatBoardSound($Sound) {
     if ($null -eq $Sound) { return 'fart' }
-    if ($Sound -isnot [string] -or $Sound -cnotin 'fart','bell','pulse','rise','mute','bark','pipe','gay','pig','clap','ahh','blyat') { throw 'Invalid board sound' }
+    if ($Sound -isnot [string] -or $Sound -cnotin 'fart','bell','pulse','rise','mute','siren','bark','pipe','gay','pig','clap','ahh','blyat') { throw 'Invalid board sound' }
     return $Sound
 }
 
@@ -1110,7 +1110,7 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now,$
                 $requestChime = $board -and $Target.board_sound -cne 'mute' -and $Target.chime_volume -gt 0 -and !$Target.started -and !$Target.chime_deadline_ms -and $null -ne $Context.ChimeQueue
                 if ($requestChime) {
                     # Allow longer recordings to finish before posting; keep the usual short fallback.
-                    $waitMs = if ($Target.board_sound -cin 'clap','gay','blyat') { 15000L } else { 5000L }
+                    $waitMs = if ($Target.board_sound -cin 'siren','clap','gay','blyat') { 15000L } else { 5000L }
                     $deadline = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + $waitMs
                     $Target | Add-Member NoteProperty chime_deadline_ms $deadline -Force
                 }

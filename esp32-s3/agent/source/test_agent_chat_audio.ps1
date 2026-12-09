@@ -51,9 +51,10 @@ foreach ($id in 'bell','pulse','rise','mute') {
     }
     if ($nonzero -ne ($id -ne 'mute') -or $wave.Length -gt 88244) { throw "Unexpected sound preset $id" }
 }
-# Frame counts and hashes come from the seven canonical source WAVs at half gain.
+# Frame counts and hashes come from the canonical source WAVs at half gain.
 # Skip the Bluetooth lead-in and tail when comparing the original recording.
 $recordings = @{
+    siren = @(137728,'D3C1023CB45CF5A0F6798E81B38EF20977A0C88E754EBED98C68C060A56AD40E')
     bark = @(26901,'6294742CC3DFFB2B55951640D8C36E663777FB2FD9018C370C884F432D4B0F21')
     pipe = @(61440,'01EA408EB684413401FA2BB1C4E3BA8CBE040D2B43AC5E836B389B6D0A74178F')
     gay = @(121364,'76FF6A2AFB519DC8D0695CE2A5F9412D81644B24F8E274FD813231D34C1FC083')

@@ -23,7 +23,8 @@ namespace OfficeChat {
 
         void SetBoardSound(string id) {
             switch (id) {
-                case "bark": case "pipe": case "gay": case "pig":
+                case "bark": id="siren"; break;
+                case "siren": case "pipe": case "gay": case "pig":
                 case "clap": case "ahh": case "blyat": case "mute": break;
                 default: id="fart"; break;
             }

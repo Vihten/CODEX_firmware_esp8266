@@ -539,7 +539,7 @@ try {
             Check ($defaultClaim.sound -ceq 'fart') 'Default sound'
             $default=$defaultClaim.volume
             Check ($default -is [ValueType] -and $default -eq 200) 'Default numeric gain'
-            foreach ($selection in @(1,'fart'),@(400,'fart'),@(1,'bell'),@(400,'pulse'),@(75,'clap'),@(120,'bark'),@(110,'gay'),@(100,'pig'),@(150,'pipe'),@(110,'ahh'),@(50,'blyat')) {
+            foreach ($selection in @(1,'fart'),@(400,'fart'),@(1,'bell'),@(400,'pulse'),@(75,'clap'),@(120,'siren'),@(110,'gay'),@(100,'pig'),@(150,'pipe'),@(110,'ahh'),@(50,'blyat')) {
                 $volume,$sound=$selection
                 $gainId=[guid]::NewGuid().ToString()
                 Set-FixturePreJournal "$root/$aId" $gainId

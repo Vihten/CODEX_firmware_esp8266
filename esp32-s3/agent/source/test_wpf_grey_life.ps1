@@ -45,7 +45,8 @@ function Act {Field greyAct}
 function Path {,$type.GetField('greyPath',$flags).GetValue($app)}
 function Snacks {,$type.GetField('greySnacks',$flags).GetValue($app)}
 # A climb is only real along a bubble's own side: the upright body touches it and at most
-# the hind paws hang below its bottom edge. Anything else would be climbing thin air.
+# the hind paws hang below its bottom edge, and his feet never rise past its rim. Anything else
+# would be climbing thin air.
 function On-Wall($leg) {
     $scale=(Field greyScale).ScaleX
     foreach ($ledge in @(Field greyLedges)) {
@@ -53,7 +54,7 @@ function On-Wall($leg) {
         $box=Invoke-Chat GreyBounds @($ledge.Source)
         if ($box.IsEmpty) {continue}
         $beside=[Math]::Abs($leg.From.X+46*$scale-$box.Left) -lt 3 -or [Math]::Abs($leg.From.X+22*$scale-$box.Right) -lt 3
-        if ($beside -and $leg.From.Y -le $box.Bottom+14*$scale+1.5 -and $leg.To.Y -ge $box.Top-15 -and $leg.To.Y -lt $leg.From.Y) {return $true}
+        if ($beside -and $leg.From.Y -le $box.Bottom+14*$scale+1.5 -and $leg.To.Y -ge $box.Top+10 -and $leg.To.Y -lt $leg.From.Y) {return $true}
     }
     return $false
 }

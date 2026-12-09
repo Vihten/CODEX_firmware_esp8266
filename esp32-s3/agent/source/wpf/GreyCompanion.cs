@@ -831,7 +831,7 @@ namespace OfficeChat {
 
         // A scramble up the side of the bubble itself. The wall has to be there for the whole way:
         // Grey stands right beside the bubble, leaps to its side when its bottom edge is out of
-        // reach (cling), goes up paw over paw to just above the rim (top) and steps over (over).
+        // reach (cling), goes up paw over paw until his forepaws are over the rim (top) and hops up (over).
         bool GreyWall(GreyLedge from,GreyLedge onto,double near,out double foot,out double cling,out double top,out double over,out int face) {
             foot=cling=top=over=0;
             face=0;
@@ -849,7 +849,8 @@ namespace OfficeChat {
             foot=GreyClamp(useLeft ? fromLeft : fromRight,low,high);
             // No more than his hind paws hang below the bubble's bottom edge.
             cling=Math.Min(from.Y,box.Bottom+14*scale);
-            top=onto.Y-Math.Min(14,rise*.2);
+            // The scramble ends with his forepaws over the rim and his hind paws still on the wall.
+            top=onto.Y+20*scale;
             if (from.Y-cling>135 || cling-top<16) return false;
             over=GreyClamp(useLeft ? box.Left+4 : box.Right-width-4,onto.Left,Math.Max(onto.Left,onto.Right-width));
             face=useLeft ? 1 : -1;

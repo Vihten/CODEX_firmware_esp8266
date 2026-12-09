@@ -130,6 +130,9 @@ namespace OfficeChat {
                 dc.DrawEllipse(FrozenBrush(Color.FromArgb(54,59,67,72)),null,new Point(40,65),35,3);
                 // Broad back rising behind a low head, forepaws tucked under the chin.
                 dc.DrawGeometry(coat,line,Geometry.Parse("M5 49 C1 29 14 8 33 5 C54 0 74 11 78 33 C83 51 75 63 60 65 L23 65 Q9 65 5 55 Z"));
+                // Tail follows the left flank and curls inward beside the forepaw.
+                var tail=new LinearGradientBrush(Color.FromRgb(147,143,140),Color.FromRgb(82,80,80),74);
+                dc.DrawGeometry(tail,line,Geometry.Parse("M15 18 C6 19 -3 28 -5 40 C-7 49 -4 58 2 60 Q8 63 12 56 Q13 53 10 52 C5 53 4 49 5 43 C6 35 10 29 17 26 Z"));
                 dc.DrawGeometry(cheeks,line,Geometry.Parse("M9 50 C7 45 10 40 16 42 L41 52 Q57 52 60 58 Q63 65 53 66 L17 65 Q6 65 9 59 Z"));
                 dc.DrawGeometry(coat,line,Geometry.Parse("M11 36 L8 18 Q8 15 11 16 L25 22 Q37 18 47 23 L61 17 Q64 16 63 19 L60 34 C64 44 60 55 51 59 Q38 65 23 60 C11 56 7 49 11 36 Z"));
                 dc.DrawGeometry(ear,null,Geometry.Parse("M11 19 L22 24 L14 30 Z M60 20 L56 30 L50 25 Z"));

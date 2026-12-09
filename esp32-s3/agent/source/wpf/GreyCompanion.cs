@@ -23,6 +23,7 @@ namespace OfficeChat {
             public double Left, Right, Y;
             // How far the usable span sits inside the element's own edges.
             public double InsetLeft=2, InsetRight=2;
+            public bool Cramped; // a bubble right above covers his headroom: fine to land on, never picked for a stroll
         }
         sealed class GreyMove {
             public string Kind;
@@ -76,6 +77,9 @@ namespace OfficeChat {
         GreySnack greyHandSnack, greyGoal;
         Rect greyPouch=Rect.Empty;
         bool greyHeld, greyPressed, greyFloorOpen=true;
+        FrameworkElement greyWall; // the bubble whose side he clings to after being set against it
+        int greyWallSide;
+        double greyWallOffset;
         double greyClimbBias=.5; // how often a bubble within a leap is scaled by its side instead
         Point greyPress, greyCarry, greyCarryLast;
         double greySwing, greySwingSpeed, greyFull, greyFollowReady, greyPouchLift;
@@ -173,7 +177,7 @@ namespace OfficeChat {
                         transform.Children.Add(greyScale);
                         transform.Children.Add(greyPosition);
                         greySprite=new GreyCompanionSprite {Width=68,Height=54,Focusable=false,IsHitTestVisible=false,RenderTransform=transform};
-                        greyTimer=new DispatcherTimer(DispatcherPriority.Background);
+                        greyTimer=new DispatcherTimer(DispatcherPriority.Render);
                         greyTimer.Tick+=delegate {RenderGreyPose(greyTime.Elapsed.TotalSeconds);};
                         greyTreats=new GreyTreatLayer();
                     }
@@ -287,7 +291,8 @@ namespace OfficeChat {
             bool busy=greyMove!=null || greyAct=="swat" || greyAct=="stretch" || greyAct=="catch" || greyAct=="land" || greyHearts>0 || greyPointerIn ||
                 greyAct=="eat" || greyAct=="beg" || greyAct=="wiggle" || greyAct=="roll" || greyAct=="peek" || greyAct=="emerge";
             foreach (var snack in greySnacks) if (!snack.Landed) { busy=true; break; }
-            double ms=greyHeld || greyHandSnack!=null ? 33 : greyAtDesk ? 250 : busy ? 40 : greyAct=="sleep" || greyAct=="loaf" ? 110 : 66;
+            // Anything that travels is drawn at display rate; a cat sitting still needs far less.
+            double ms=greyHeld || greyHandSnack!=null ? 16 : greyAtDesk ? 250 : busy ? 16 : greyAct=="sleep" || greyAct=="loaf" ? 80 : 33;
             // A chat left in the background still lives, just at a calmer frame rate.
             if (!greyActive.Owner.IsActive && !greyPointerIn) ms=Math.Max(ms,greyMove!=null ? 66 : 125);
             var interval=TimeSpan.FromMilliseconds(ms);
@@ -331,7 +336,7 @@ namespace OfficeChat {
             // Grey climbs out from behind one of the messages (or cards) on screen,
             // preferring the newest ones near the bottom.
             var perches=new List<GreyLedge>();
-            foreach (var ledge in greyLedges) if (ledge.Source!=null) perches.Add(ledge);
+            foreach (var ledge in greyLedges) if (ledge.Source!=null && !ledge.Cramped) perches.Add(ledge);
             perches.Sort((a,b)=>b.Y.CompareTo(a.Y));
             if (perches.Count>0) {
                 var perch=perches[Math.Min(perches.Count-1,(int)Math.Floor(Math.Pow(greyRandom.NextDouble(),2)*Math.Min(4,perches.Count)))];
@@ -402,7 +407,7 @@ namespace OfficeChat {
                 var border=element as Border;
                 if (border==null || !GreySolid(border.Background) || border.CornerRadius.TopLeft+border.CornerRadius.TopRight<=0) continue;
                 var box=GreyBounds(element);
-                if (box.IsEmpty || box.Width<width*.9 || box.Height<14) continue;
+                if (box.IsEmpty || box.Width<width*.6 || box.Height<14) continue;
                 if (box.Width*box.Height>stage.Width*stage.Height*.55) continue;
                 boxes.Add(new KeyValuePair<FrameworkElement,Rect>(element,box));
                 if (boxes.Count>160) break;
@@ -420,19 +425,21 @@ namespace OfficeChat {
                 double y=box.Top+1;
                 if (y-feet<stage.Top+2 || y>greyFloor.Y-10) continue;
                 double left=Math.Max(box.Left+2,stage.Left+2), right=Math.Min(box.Right-2,stage.Right-2);
-                if (right-left<width*.8) continue;
-                // Grey's headroom must be clear: a bubble right above on the same side would be covered.
+                if (right-left<width*.6) continue;
+                // Every message holds him. Where a bubble right above leaves his headroom clear he
+                // keeps to that part; where it leaves none the whole top still counts, but only
+                // for landing on, so he never falls through a message he was dropped onto.
                 var span=GreyClearSpan(boxes,pair.Key,left,right,y-feet,y-1);
-                if (span.Value-span.Key<width*.95) continue;
-                left=span.Key; right=span.Value;
+                bool cramped=span.Value-span.Key<width*.95;
+                if (!cramped) { left=span.Key; right=span.Value; }
                 GreyLedge twin=null;
                 foreach (var known in greyLedges)
                     if (known!=greyFloor && Math.Abs(known.Y-y)<6 && known.Left<right && left<known.Right) { twin=known; break; }
                 if (twin!=null) {
-                    if (right-left>twin.Right-twin.Left) { twin.Source=pair.Key; twin.Left=left; twin.Right=right; twin.Y=y; twin.InsetLeft=left-box.Left; twin.InsetRight=box.Right-right; }
+                    if (twin.Cramped && !cramped || twin.Cramped==cramped && right-left>twin.Right-twin.Left) { twin.Source=pair.Key; twin.Left=left; twin.Right=right; twin.Y=y; twin.InsetLeft=left-box.Left; twin.InsetRight=box.Right-right; twin.Cramped=cramped; }
                     continue;
                 }
-                greyLedges.Add(new GreyLedge {Source=pair.Key,Left=left,Right=right,Y=y,InsetLeft=left-box.Left,InsetRight=box.Right-right});
+                greyLedges.Add(new GreyLedge {Source=pair.Key,Left=left,Right=right,Y=y,InsetLeft=left-box.Left,InsetRight=box.Right-right,Cramped=cramped});
                 if (greyLedges.Count>40) break;
             }
             // Keep the ledge Grey stands on (and any he is heading for) tied to their elements.
@@ -491,11 +498,9 @@ namespace OfficeChat {
             bool over=greyPointerIn && !greyAtDesk && body.Contains(greyPointer);
             greyHover=over ? greyHover+dt : Math.Max(0,greyHover-dt*2);
             var near=new Rect(greyX-8,greyFeet-feet-8,width+16,height+16);
-            // Under the pointer Grey turns see-through so text stays readable, unless he is being petted.
-            double fade=greyPointerIn && near.Contains(greyPointer) ? (greyHearts>.3 ? .8 : .35) : 1;
-            // While he is carried, fed or eating he stays solid: the user is looking right at him.
-            if (greyHeld || greyHandSnack!=null || greyAct=="eat") { fade=1; greyHover=0; }
-            greyFade+=(fade-greyFade)*Math.Min(1,dt*9);
+            // He stays solid under the pointer: that is where he gets stroked and picked up.
+            if (greyHeld || greyHandSnack!=null || greyAct=="eat") greyHover=0;
+            greyFade=1;
         }
 
         Rect GreyBody() {
@@ -526,7 +531,8 @@ namespace OfficeChat {
             if (greyHeld) { StepGreyHeld(dt); return; }
             if (greyMove==null && greyPath.Count==0) {
                 // The bubble may have scrolled away or shrunk under Grey's feet.
-                if (!TrackGreyLedge(greyOn)) FallGrey();
+                if (greyAct=="cling") { if (!HoldGreyWall()) { StartGreyAct("land",.3); FallGrey(); } }
+                else if (!TrackGreyLedge(greyOn)) FallGrey();
                 else {
                     greyFeet=greyOn.Y;
                     double middle=greyX+width/2;
@@ -568,7 +574,7 @@ namespace OfficeChat {
         void ReactGreyToPointer(double dt) {
             if (!greyPointerIn || greyAtDesk) return;
             if (greyAct=="sleep" && greyHover>1.2) { greyHover=0; greyNext="sit"; StartGreyAct("stretch",1.6); return; }
-            if (greyAct=="roll" || greyAct=="peek" || greyAct=="wiggle" || greyAct=="eat" || greyAct=="beg") return;
+            if (greyAct=="roll" || greyAct=="peek" || greyAct=="wiggle" || greyAct=="eat" || greyAct=="beg" || greyAct=="cling") return;
             // Parked under the pointer for a while: Grey politely moves out of the way.
             if (greyHover>3.4 && GreyIdle()) { greyHover=0; greyHearts=0; if (!WanderGrey(true)) StartGreyAct("sit",1); return; }
             if (!GreyIdle() || greyAct=="loaf") return;
@@ -618,6 +624,7 @@ namespace OfficeChat {
             greyNext=null;
             if (greyAct=="desk") { SettleGreyAtDesk(); greyAtDesk=false; StartGreyAct("stretch",1.6); greyNext="sit"; return; }
             if (greyAct=="eat") { FinishGreyMeal(); return; }
+            if (greyAct=="cling") { LeaveGreyWall(); return; }
             if (greyAct=="wiggle") {
                 // The pounce the wiggle was winding up for.
                 var on=greyOn ?? greyFloor;
@@ -703,10 +710,10 @@ namespace OfficeChat {
 
         bool ExploreGrey() {
             var options=new List<GreyLedge>();
-            foreach (var ledge in greyLedges) if (ledge!=greyOn && Math.Abs(ledge.Y-greyFeet)<=135) options.Add(ledge);
+            foreach (var ledge in greyLedges) if (ledge!=greyOn && !ledge.Cramped && Math.Abs(ledge.Y-greyFeet)<=135) options.Add(ledge);
             // Rarely, a long way up by several leaps or a drop down from a bubble.
             if (options.Count==0 || greyRandom.NextDouble()<.18) {
-                foreach (var ledge in greyLedges) if (ledge!=greyOn && !options.Contains(ledge)) options.Add(ledge);
+                foreach (var ledge in greyLedges) if (ledge!=greyOn && !ledge.Cramped && !options.Contains(ledge)) options.Add(ledge);
             }
             while (options.Count>0) {
                 var target=options[greyRandom.Next(options.Count)];
@@ -881,7 +888,7 @@ namespace OfficeChat {
         bool AscendGrey() {
             var current=greyOn ?? greyFloor;
             var options=new List<GreyLedge>();
-            foreach (var ledge in greyLedges) if (ledge!=current && current.Y-ledge.Y>60) options.Add(ledge);
+            foreach (var ledge in greyLedges) if (ledge!=current && !ledge.Cramped && current.Y-ledge.Y>60) options.Add(ledge);
             double width=GreyWidth();
             while (options.Count>0) {
                 var target=options[greyRandom.Next(options.Count)];
@@ -984,7 +991,7 @@ namespace OfficeChat {
                 grab.Inflate(5,5);
                 if (grab.Contains(point)) { GreyPullSnack(point); return true; }
             }
-            if (greyAtDesk || greyActive.Priority>2 || greyAct=="emerge") return false;
+            if (greyAtDesk || greyAct=="emerge") return false;
             if (GreyBody().Contains(point)) { greyPressed=true; greyPress=point; }
             return false;
         }
@@ -1028,6 +1035,8 @@ namespace OfficeChat {
                 double width=GreyWidth();
                 greyX=GreyClamp(greyX,greyStage.Left,greyStage.Right-width);
                 greyFeet=GreyClamp(greyFeet,greyStage.Top+GreyFeetOffset(),greyFloor.Y);
+                // Set against the side of a bubble he digs his claws in and hangs there.
+                if (GreyGrabWall(point)) return mine;
                 StartGreyAct("land",.3);
                 FallGrey();
                 // He steps clear of whatever he was dropped against, then washes the indignity off.
@@ -1039,6 +1048,83 @@ namespace OfficeChat {
                 greyNext="groom";
             }
             return mine;
+        }
+
+        // The hand let go beside a bubble's side edge: he takes hold of it. The wall is that
+        // bubble's own side and nothing else, exactly as when he climbs by himself.
+        bool GreyGrabWall(Point hand) {
+            double scale=greyScale.ScaleX, width=GreyWidth(), reach=18;
+            FrameworkElement wall=null;
+            int side=0;
+            var hold=Rect.Empty;
+            foreach (var ledge in greyLedges) {
+                if (ledge.Source==null) continue;
+                var box=GreyBounds(ledge.Source);
+                if (box.IsEmpty || box.Height<24 || hand.Y<box.Top-10 || hand.Y>box.Bottom+16) continue;
+                double left=Math.Abs(hand.X-box.Left), right=Math.Abs(hand.X-box.Right);
+                double x=left<=right ? box.Left-46*scale : box.Right-22*scale;
+                if (Math.Min(left,right)>=reach || x<greyStage.Left || x+width>greyStage.Right) continue;
+                reach=Math.Min(left,right);
+                wall=ledge.Source; side=left<=right ? 1 : -1; hold=box;
+            }
+            if (wall==null) return false;
+            greyWall=wall;
+            greyWallSide=side;
+            greyFeet=GreyClamp(greyFeet,hold.Top+20*scale,Math.Max(hold.Top+20*scale,hold.Bottom+14*scale));
+            greyWallOffset=greyFeet-hold.Top;
+            greyPath.Clear();
+            greyMove=null;
+            greyOn=null;
+            greyNext=null;
+            StartGreyAct("cling",GreyRandom(1.4,2.6));
+            return HoldGreyWall();
+        }
+
+        // Keeps a clinging Grey on his bubble while the chat scrolls; false once it is gone.
+        bool HoldGreyWall() {
+            var box=GreyBounds(greyWall);
+            if (box.IsEmpty) return false;
+            double scale=greyScale.ScaleX;
+            double x=greyWallSide>0 ? box.Left-46*scale : box.Right-22*scale, feet=box.Top+greyWallOffset;
+            if (x<greyStage.Left-1 || x+GreyWidth()>greyStage.Right+1 || feet-GreyFeetOffset()<greyStage.Top || feet>greyFloor.Y) return false;
+            greyX=x;
+            greyFeet=feet;
+            greyRight=greyWallSide>0;
+            return true;
+        }
+
+        // After hanging a moment he scrambles up and over the rim, or lets go where no top will hold him.
+        void LeaveGreyWall() {
+            GreyLedge top=null;
+            foreach (var ledge in greyLedges) if (ledge.Source==greyWall && TrackGreyLedge(ledge)) { top=ledge; break; }
+            var box=GreyBounds(greyWall);
+            if (top==null || box.IsEmpty) { StartGreyAct("land",.3); FallGrey(); return; }
+            double scale=greyScale.ScaleX, width=GreyWidth(), rim=top.Y+20*scale;
+            greyPath.Clear();
+            if (greyFeet>rim+1) {
+                var climb=new GreyMove {Kind="climb",From=new Point(greyX,greyFeet),To=new Point(greyX,rim),Face=greyWallSide};
+                climb.Length=GreyMoveLength("climb",climb.From,climb.To);
+                greyPath.Enqueue(climb);
+            }
+            double over=GreyClamp(greyWallSide>0 ? box.Left+4 : box.Right-width-4,top.Left,Math.Max(top.Left,top.Right-width));
+            QueueGrey("jump",new Point(greyX,Math.Min(greyFeet,rim)),new Point(over,top.Y),top);
+            greyNext=greyRandom.NextDouble()<.5 ? "sit" : "groom";
+        }
+
+        // The chat scrolled by this many pixels: everything Grey is doing on the messages moves
+        // with them at once, so he neither lags behind his bubble nor jumps to catch up.
+        void GreyFeedScrolled(double change) {
+            if (greyActive==null || greyActive.Priority!=1 || greyOnMap || !greyMotion || greySprite==null || Math.Abs(change)<.01) return;
+            if (greyMove!=null) ShiftGreyLeg(greyMove,change);
+            foreach (var leg in greyPath) ShiftGreyLeg(leg,change);
+            greyScanAt=Math.Min(greyScanAt,greyClock+.15);
+            RenderGreyPose(greyTime.Elapsed.TotalSeconds);
+        }
+
+        void ShiftGreyLeg(GreyMove leg,double change) {
+            // Ends that rest on the composer rim stay put; ends on a message or its side move.
+            if (Math.Abs(leg.From.Y-greyFloor.Y)>1.5) leg.From=new Point(leg.From.X,leg.From.Y-change);
+            if (leg.Onto==null ? Math.Abs(leg.To.Y-greyFloor.Y)>1.5 : leg.Onto.Source!=null) leg.To=new Point(leg.To.X,leg.To.Y-change);
         }
 
         Point GreyHandPoint(Point point) {
@@ -1342,6 +1428,7 @@ namespace OfficeChat {
                 case "beg": pose="beg"; phase=(t/.7)%1; return;
                 case "wiggle": pose="wiggle"; phase=(t/1.1)%1; return;
                 case "roll": pose="roll"; phase=(t/1.7)%1; return;
+                case "cling": pose="climb"; phase=.5; return;
                 case "held": pose="held"; phase=GreyClamp(.5+greySwing/56,0,1); return;
                 case "desk": pose="rest"; phase=.5; return;
                 default: pose="sit"; phase=(t/3)%1; return;

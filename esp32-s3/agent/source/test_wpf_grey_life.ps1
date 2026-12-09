@@ -135,7 +135,8 @@ try {
     $ledges=@(Field greyLedges)
     Check (@($ledges | Where-Object {$_.Source -and $cards -contains $_.Source}).Count -ge 2) 'Ledges are not tied to message bubbles'
     $feetHeight=45*(Field greyScale).ScaleX
-    foreach ($ledge in $ledges | Where-Object Source) {
+    # Ledges he picks for himself leave the message above uncovered; cramped ones only catch him.
+    foreach ($ledge in $ledges | Where-Object {$_.Source -and !$_.Cramped}) {
         $headroom=[Windows.Rect]::new($ledge.Left,$ledge.Y-$feetHeight,$ledge.Right-$ledge.Left,$feetHeight-1)
         foreach ($card in $cards) {
             if ([object]::ReferenceEquals($card,$ledge.Source)) {continue}
@@ -319,6 +320,62 @@ try {
     Check (!(Field greyHeld) -and (Moving)) 'A released Grey did not fall'
     for ($i=0;$i -lt 200 -and (Moving);$i++) {Tick}
     Check ((Field greyOn) -and [object]::ReferenceEquals((Field greyOn).Source,$shelf.Source) -and [Math]::Abs((Field greyFeet)-(Field greyOn).Y) -lt .5) 'Dropped Grey did not land on the bubble below'
+
+    # Set against the side of a bubble he takes hold of it, hangs a moment and scrambles up on top.
+    Seat
+    for ($i=0;$i -lt 20;$i++) {Tick}
+    Seat
+    $scale=(Field greyScale).ScaleX
+    $stageNow=Field greyStage
+    $grip=$null
+    foreach ($ledge in (@(Field greyLedges) | Where-Object {$_.Source -and $cards -contains $_.Source} | Sort-Object Y -Descending)) {
+        $box=Invoke-Chat GreyBounds @($ledge.Source)
+        if ($box.Left-46*$scale -ge $stageNow.Left+2) {$grip=@{Ledge=$ledge;Box=$box;X=$box.Left;Want=$box.Left-46*$scale}; break}
+        if ($box.Right+46*$scale -le $stageNow.Right-2) {$grip=@{Ledge=$ledge;Box=$box;X=$box.Right;Want=$box.Right-22*$scale}; break}
+    }
+    Check ($grip) 'Fixture has no bubble with room beside it'
+    $body=[Windows.Point]::new((Field greyX)+34*$scale,(Field greyFeet)-22*$scale)
+    $null=Invoke-Chat GreyPress @($body)
+    $hold=[Windows.Point]::new($grip.X+4,$grip.Box.Top+$grip.Box.Height/2)
+    Check (Invoke-Chat GreyDrag @($hold)) 'Dragging did not lift Grey for the wall'
+    Tick
+    Check (Invoke-Chat GreyRelease @($hold)) 'Letting go at a wall was not handled'
+    Check ((Act) -ceq 'cling' -and [Math]::Abs((Field greyX)-$grip.Want) -lt 1) "Grey did not take hold of the bubble's side (act=$(Act), x=$(Field greyX), wanted $($grip.Want))"
+    Tick
+    Check ((Field greySprite).Action -ceq 'climb' -and (Field greyFeet) -le $grip.Box.Bottom+14*$scale+1 -and (Field greyFeet) -ge $grip.Box.Top+10) 'A clinging Grey is not on the wall'
+    for ($i=0;$i -lt 600 -and ((Act) -ceq 'cling' -or (Moving));$i++) {Tick}
+    Check ((Field greyOn) -and [object]::ReferenceEquals((Field greyOn).Source,$grip.Ledge.Source) -and [Math]::Abs((Field greyFeet)-(Field greyOn).Y) -lt .5) 'Grey did not scramble from the wall onto the bubble'
+
+    # Every message holds him: dropped onto any card he lands on it, however close the one above.
+    foreach ($card in $cards) {
+        $box=Invoke-Chat GreyBounds @($card)
+        $stageNow=Field greyStage
+        if ($box.IsEmpty -or $box.Width -lt 68*$scale*.6 -or $box.Top-45*$scale -lt $stageNow.Top+2 -or $box.Top -gt (Field greyFloor).Y-12) {continue}
+        Seat
+        $body=[Windows.Point]::new((Field greyX)+34*$scale,(Field greyFeet)-22*$scale)
+        $null=Invoke-Chat GreyPress @($body)
+        $above=[Windows.Point]::new($box.Left+$box.Width/2,$box.Top-30)
+        $null=Invoke-Chat GreyDrag @($above); Tick
+        $null=Invoke-Chat GreyRelease @($above)
+        for ($i=0;$i -lt 300 -and (Moving);$i++) {Tick}
+        Tick
+        Check ([Math]::Abs((Field greyFeet)-($box.Top+1)) -lt 1.5) "Grey fell through the message at $box (feet $(Field greyFeet))"
+    }
+
+    # Scrolling carries him along with his message in the same frame.
+    $scroller=Field threadScroll
+    if ($scroller.ScrollableHeight -gt 30) {
+        $rest=@(Field greyLedges) | Where-Object {$_.Source -and !$_.Cramped} | Sort-Object Y | Select-Object -Last 1
+        (Path).Clear(); Set-Field greyMove $null
+        Set-Field greyOn $rest; Set-Field greyFeet ([double]$rest.Y); Set-Field greyX ([double]$rest.Left)
+        Invoke-Chat StartGreyAct @('sit',[double]60); Tick
+        $was=(Invoke-Chat GreyBounds @($rest.Source)).Top
+        $scroller.ScrollToVerticalOffset($scroller.VerticalOffset-[Math]::Min(18,$scroller.VerticalOffset)); Pump
+        $now=(Invoke-Chat GreyBounds @($rest.Source)).Top
+        Check ([Math]::Abs($now-$was) -gt 2) 'The fixture did not scroll'
+        Check ([Math]::Abs((Field greyFeet)-($now+1)) -lt .6) "Grey lagged behind his message while scrolling (feet $(Field greyFeet), message top $now)"
+        $scroller.ScrollToBottom(); Pump; Tick
+    } else {'NOTE the fixture conversation does not scroll; the scroll check was skipped'}
 
     # Mischief, each started on purpose: which ones a short random run draws is down to luck.
     Seat

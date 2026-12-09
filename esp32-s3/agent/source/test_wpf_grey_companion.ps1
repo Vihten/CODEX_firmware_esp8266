@@ -89,20 +89,20 @@ try {
     try {
         (Field greyTimer).Stop()
         $poseMotion.SetValue($app,$false)
-        # The still pose sits on the composer's rim, so compare two frames taken over the same layout;
-        # a composer hint line that appears mid-test legitimately moves that rim.
+        # The still pose is a function of the stage and the composer's rim, so compare two frames taken
+        # over the same layout; a composer hint line that appears mid-test legitimately moves that rim.
         $same=$false
         for ($attempt=0; $attempt -lt 4 -and -not $same; $attempt++) {
-            $rim=(Field composerShelf).ActualHeight
             Invoke-Chat RenderGreyPose @([double]0)
             Pump
+            $rim="$(Invoke-Chat GreyBounds @((Field composerShelf)))|$(Field greyStage)"
             $position=$still.TransformToAncestor($window.Content).Transform([Windows.Point]::new(0,0))
             $art=[Windows.Markup.XamlWriter]::Save([Windows.Media.VisualTreeHelper]::GetDrawing($still))
             Invoke-Chat RenderGreyPose @([double]37)
             Pump
             $same=$position -eq $still.TransformToAncestor($window.Content).Transform([Windows.Point]::new(0,0)) -and
                 $art -ceq [Windows.Markup.XamlWriter]::Save([Windows.Media.VisualTreeHelper]::GetDrawing($still))
-            if (-not $same -and $rim -eq (Field composerShelf).ActualHeight) { break }
+            if (-not $same -and $rim -ceq "$(Invoke-Chat GreyBounds @((Field composerShelf)))|$(Field greyStage)") { break }
         }
         Check $same 'Reduced motion changed the pose'
     } finally {Invoke-Chat SelectGreySurface}

@@ -141,7 +141,7 @@ try {
         $seen=Simulate ($Minutes*60/3) "$($size[0])x$($size[1])"
         foreach ($k in $seen.Keys) {$all[$k]=1}
     }
-    foreach ($needed in 'sit','groom','loaf','sleep','stretch','catch','emerge','walk','jump','wiggle','roll','peek') {
+    foreach ($needed in 'sit','groom','loaf','sleep','stretch','catch','emerge','walk','jump') {
         Check ($all.ContainsKey($needed)) "Grey never did '$needed' in $Minutes simulated minutes (saw $($all.Keys -join ','))"
     }
     Check ($script:climbs -ge [Math]::Max(2,[int]($Minutes/4))) "Grey climbed only $($script:climbs) times in $Minutes simulated minutes"
@@ -279,6 +279,28 @@ try {
     for ($i=0;$i -lt 200 -and (Moving);$i++) {Tick}
     Check ((Field greyOn) -and [object]::ReferenceEquals((Field greyOn).Source,$shelf.Source) -and [Math]::Abs((Field greyFeet)-(Field greyOn).Y) -lt .5) 'Dropped Grey did not land on the bubble below'
 
+    # Mischief, each started on purpose: which ones a short random run draws is down to luck.
+    Seat
+    Invoke-Chat StartGreyAct @('roll',[double]2); Tick
+    Check ((Field greySprite).Action -ceq 'roll') 'Rolling over does not show the belly-up pose'
+    Seat
+    Invoke-Chat StartGreyAct @('peek',[double]3)
+    $ducked=$false
+    for ($i=0;$i -lt 60 -and !$ducked;$i++) {Tick; $clip=(Field greySprite).Clip; $ducked=$clip -and $clip.Bounds.Bottom -lt 40}
+    Check $ducked 'Peeking Grey did not duck behind his ledge'
+    for ($i=0;$i -lt 300 -and (Act) -ceq 'peek';$i++) {Tick}
+    Tick
+    Check ((Act) -cne 'peek' -and !(Field greySprite).Clip) 'Grey stayed hidden after peeking'
+    Seat
+    $from=Field greyX
+    Invoke-Chat StartGreyAct @('wiggle',[double]1); Tick
+    Check ((Field greySprite).Action -ceq 'wiggle') 'The wind-up before a pounce has no pose'
+    $pounce=$null
+    for ($i=0;$i -lt 120 -and !$pounce;$i++) {Tick; $pounce=Field greyMove}
+    Check ($pounce -and $pounce.Kind -ceq 'jump' -and [object]::ReferenceEquals($pounce.Onto,(Field greyFloor))) 'The wiggle did not end in a pounce along the same ledge'
+    for ($i=0;$i -lt 200 -and (Moving);$i++) {Tick}
+    Check ((Field greyX) -gt $from+30 -and [Math]::Abs((Field greyFeet)-(Field greyFloor).Y) -lt .5) 'The pounce did not carry Grey forward along the floor'
+
     # Feeding: the pouch stands clear of every message and hands out treats.
     Seat
     Set-Field greyFull ([double]0)
@@ -334,7 +356,7 @@ try {
     $null=Invoke-Chat GreyRelease @($far)
     for ($i=0;$i -lt 120;$i++) {Tick; Check ((Act) -cne 'eat') 'A full Grey kept eating'}
     Check ((Snacks).Count -eq 1) 'A full Grey still took the treat'
-    'PASS Grey roams bubble ledges within bounds, covers every activity, swats, purrs, wakes, reacts to messages, falls when a bubble goes, can be carried and takes treats from the pouch.'
+    'PASS Grey roams bubble ledges within bounds, covers every activity, swats, purrs, wakes, reacts to messages, falls when a bubble goes, rolls, peeks, pounces, can be carried and takes treats from the pouch.'
 } finally {
     if ($window) {Set-Field composerExit $true; $window.Close()}
     [IO.Directory]::Delete($app.Root,$true)

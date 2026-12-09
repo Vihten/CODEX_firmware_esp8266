@@ -133,9 +133,10 @@ namespace OfficeChat {
                 RenderGreyPose(greyTime.Elapsed.TotalSeconds);
             };
             host.PreviewMouseLeftButtonUp+=(sender,e)=>{
+                // Capture is given back first: a surface that changed mid-drag must not keep the mouse.
+                if (host.IsMouseCaptured) host.ReleaseMouseCapture();
                 if (greyActive!=surface) return;
                 bool mine=GreyRelease(e.GetPosition(layer));
-                if (host.IsMouseCaptured) host.ReleaseMouseCapture();
                 if (mine) e.Handled=true;
             };
             host.LostMouseCapture+=(sender,e)=>{
@@ -642,12 +643,12 @@ namespace OfficeChat {
             options.Add(new KeyValuePair<string,double>("wander",5+16*greyEnergy));
             if (greyLedges.Count>1) {
                 options.Add(new KeyValuePair<string,double>("explore",4+22*greyEnergy));
-                options.Add(new KeyValuePair<string,double>("climb",8+18*greyEnergy));
+                options.Add(new KeyValuePair<string,double>("climb",9+18*greyEnergy));
             }
             // Mischief: a pounce at nothing, a roll on his back, hide-and-peek behind his own ledge.
-            options.Add(new KeyValuePair<string,double>("wiggle",2+8*greyEnergy));
-            options.Add(new KeyValuePair<string,double>("roll",2+3*greyEnergy));
-            if (!greyOnMap) options.Add(new KeyValuePair<string,double>("peek",3+3*greyEnergy));
+            options.Add(new KeyValuePair<string,double>("wiggle",4+8*greyEnergy));
+            options.Add(new KeyValuePair<string,double>("roll",5+3*greyEnergy));
+            if (!greyOnMap) options.Add(new KeyValuePair<string,double>("peek",6+3*greyEnergy));
             if (greyFeet-GreyFeetOffset()-greyStage.Top>40) options.Add(new KeyValuePair<string,double>("catch",3+8*greyEnergy));
             if (greyOnMap && greyDeskInView) options.Add(new KeyValuePair<string,double>("home",7));
             for (int attempt=0;attempt<4;attempt++) {
@@ -972,9 +973,13 @@ namespace OfficeChat {
                 greyFeet=GreyClamp(greyFeet,greyStage.Top+GreyFeetOffset(),greyFloor.Y);
                 StartGreyAct("land",.3);
                 FallGrey();
-                // Set down, he washes the indignity off.
+                // He steps clear of whatever he was dropped against, then washes the indignity off.
+                var onto=greyOn ?? greyFloor;
+                foreach (var leg in greyPath) onto=leg.Onto;
+                if (greyPath.Count==0) greyFeet=onto.Y;
+                double clear=GreyClamp(greyX,onto.Left,Math.Max(onto.Left,onto.Right-width));
+                QueueGrey("walk",new Point(greyX,onto.Y),new Point(clear,onto.Y),onto);
                 greyNext="groom";
-                if (greyPath.Count==0) { greyFeet=(greyOn ?? greyFloor).Y; greyNext="groom"; }
             }
             return mine;
         }

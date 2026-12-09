@@ -287,8 +287,8 @@ try {
     $nestor = @{seat='Нестор';id=$other.id;fingerprint=$other.fingerprint}
     foreach ($case in @(
         @{conversation_id='';recipients=@($alex,$nestor)}
-        @{conversation_id='board';recipients=@($board)}
-        @{conversation_id='';recipients=@($alex,$board)}
+        @{conversation_id='board';board_sound='rise';recipients=@($board)}
+        @{conversation_id='';board_sound='pulse';recipients=@($alex,$board)}
         @{conversation_id='all';recipients=@($alex,$nestor,$extra)}
     )) {
         $case.text='map selection'
@@ -297,9 +297,38 @@ try {
         $loaded=Action composer-load
         Check (($loaded.recipients.id -join ',') -ceq ($case.recipients.id -join ',') -and
             $loaded.recipients[0].seat -ceq $case.recipients[0].seat) 'Draft lost selected bindings'
+        if ($case.board_sound) { Check ($loaded.board_sound -ceq $case.board_sound) 'Snapshot lost board sound' }
         $id=(Action composer-send $json).id
         $msg=Read-ChatObject "$MailboxRoot/outbox/$id.json"
         $delivery=Read-ChatObject "$MailboxRoot/deliveries/$id.json"
+        Check ($msg.text -ceq $case.text -and $msg.board_sound -ceq $case.board_sound) 'Envelope changed text or sound'
+        if ($case.board_sound) {
+            $peerTarget = $delivery.targets | Where-Object id -ceq $peer.id
+            if ($peerTarget) {
+                function Send-ChatPeerMessage($runtime,$recipient,$uuid,$body) {
+                    Check ($recipient -ceq $peer.id -and $uuid -ceq $id -and $body -ceq $case.text -and !$args.Count) 'Sound leaked into LAN send'
+                    return $uuid
+                }
+                $ctx = @{Peer=@{};Bindings=@{};Online=@{}}
+                $ctx.Bindings[$peer.id] = $peer
+                $ctx.Online[$peer.id] = $true
+                Send-ChatTarget $MailboxRoot $ctx $msg $delivery $peerTarget "$MailboxRoot/deliveries/$id.json" $delivery.queued
+                Check ($peerTarget.state -ceq 'delivered') 'Mixed LAN delivery did not receive its receipt'
+            }
+            $boardTarget = $delivery.targets | Where-Object id -ceq 'board'
+            Check ($boardTarget.board_sound -ceq $case.board_sound) 'Journal lost board sound'
+            $boardTarget.state = 'failed'
+            Write-ChatObject "$MailboxRoot/deliveries/$id.json" $delivery
+            [IO.File]::Move("$MailboxRoot/outbox/$id.json","$MailboxRoot/failed/$id.json")
+            Request-ChatRecipientRetry $MailboxRoot $id board
+            Receive-ChatRetryRequests $MailboxRoot @{} ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+            $retry = Read-ChatObject "$MailboxRoot/outbox/$id.json"
+            $retryTarget = (Read-ChatObject "$MailboxRoot/deliveries/$id.json").targets | Where-Object id -ceq 'board'
+            Check ($retry.board_sound -ceq $case.board_sound -and $retryTarget.board_sound -ceq $case.board_sound -and
+                $retryTarget.state -ceq 'pending') 'Manual retry lost board sound'
+            $retry.board_sound = 'bell'
+            Check ((Get-ChatDraftDigest $retry) -cne $delivery.digest) 'Digest ignored sound change'
+        }
         Check (($msg.recipient_ids -join ',') -ceq ($case.recipients.id -join ',') -and
             ($delivery.targets.id -join ',') -ceq ($case.recipients.id -join ',')) 'Map send changed the recipient set'
         Check (($id.Substring(14,4) -ceq '8a11') -eq ($case.conversation_id -ceq 'all')) 'Wrong map broadcast discriminator'
@@ -311,7 +340,7 @@ try {
     $legacyDraft=@{version=1;text='old map';recipients=@($peer,$other)}
     Write-ChatObject "$MailboxRoot/composer-draft.json" $legacyDraft
     $loaded=Action composer-load
-    Check (!$loaded.conversation_id -and ($loaded.recipients.id -join ',') -ceq ($legacyDraft.recipients.id -join ',')) 'Lost historical map draft'
+    Check ($loaded.board_sound -ceq 'fart' -and !$loaded.conversation_id -and ($loaded.recipients.id -join ',') -ceq ($legacyDraft.recipients.id -join ',')) 'Lost historical map draft'
     $before=@(Get-ChildItem "$MailboxRoot/outbox/*.json").Count
     $extra.name='Alex'
     Write-ChatObject "$MailboxRoot/roster.json" $roster

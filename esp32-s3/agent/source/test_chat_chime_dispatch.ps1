@@ -27,14 +27,16 @@ function Set-ChatPeerChimeEligible($Peer,$Eligible,$Active) {
     $script:eligible = $Eligible
     $script:active = $Active
 }
-function Start-SpeakerPlayback($EndpointId,$GainPercent) {
+function Start-SpeakerPlayback($EndpointId,$GainPercent,$SoundId) {
+    Check ($SoundId -ceq $expectedSound) 'Wrong receiver playback sound'
     Check ($EndpointId -ceq 'speaker-3') 'Wrong audio endpoint'
     Check ($GainPercent -eq $expectedGain) 'Wrong receiver playback gain'
     $script:playCount++
     $script:observedGain = $GainPercent
     return ,$script:play.Task
 }
-function Send-ChatPreBoardChime($Peer,$Device,$MessageId,$Volume) {
+function Send-ChatPreBoardChime($Peer,$Device,$MessageId,$Volume,$SoundId) {
+    Check ($SoundId -ceq $expectedSound) 'Wrong sender sound'
     Check ($Peer -eq $runtime -and $Device -ceq 'ABC123' -and $MessageId -ceq $script:id) 'Wrong election identity'
     $target = (Read-ChatObject "$root/board-attempts/$MessageId.json").targets[0]
     Check ($target.state -ceq 'pending' -and $target.boot -and $target.started -and $target.chime_deadline_ms) 'Missing pre-send journal'
@@ -52,7 +54,10 @@ try {
         [IO.File]::WriteAllText($setting,$invalid)
         Check ((Get-ChatBoardChimeVolume $root) -eq 200) "Wrong default for invalid volume '$invalid'"
     }
-    foreach ($script:scenario in 'played','failed','expired','no-owner','stalled','inline','muted') {
+    foreach ($script:scenario in 'played','failed','expired','no-owner','stalled','inline','muted','silent-sound') {
+        $expectedSound = switch ($scenario) {
+            'played' { 'bell' }; 'no-owner' { 'pulse' }; 'expired' { 'rise' }; 'silent-sound' { 'mute' }; default { 'fart' }
+        }
         $expectedVolume = switch ($scenario) {
             'played' { 400 }; 'failed' { 137 }; 'muted' { 0 }; default { 200 }
         }
@@ -71,7 +76,7 @@ try {
         $script:play = [Threading.Tasks.TaskCompletionSource[bool]]::new()
         $board.Commands.Clear()
         [void]$board.AddScript({
-            param($directory,$root,$queue,$posts,$id,$scenario)
+            param($directory,$root,$queue,$posts,$id,$scenario,$sound)
             $ErrorActionPreference = 'Stop'
             . "$directory/agent_update.ps1"
             . "$directory/agent_chat_ipc.ps1"
@@ -85,6 +90,7 @@ try {
             $context = @{Endpoint=@{Device='ABC123'}; LogPath="$root/chime.log"}
             if ($scenario -ne 'inline') { $context.ChimeQueue=$queue }
             $msg = @{id=$id;text='fixture';recipient_ids=@('board')}
+            if ($sound -cne 'fart') { $msg.board_sound = $sound }
             $record = New-ChatDelivery $context $msg
             Send-ChatBoardDraft $root $context $msg $record
             if ($scenario -eq 'played') {
@@ -95,10 +101,10 @@ try {
                 Write-ChatObject $path $progress
                 Send-ChatBoardDraft $root @{ChimeQueue=$queue;Retried=$true} $msg $record
             }
-        }).AddArgument($PSScriptRoot).AddArgument($root).AddArgument($queue).AddArgument($posts).AddArgument($id).AddArgument($scenario)
+        }).AddArgument($PSScriptRoot).AddArgument($root).AddArgument($queue).AddArgument($posts).AddArgument($id).AddArgument($scenario).AddArgument($expectedSound)
         $task = $board.BeginInvoke()
         $clock = [Diagnostics.Stopwatch]::StartNew()
-        if ($scenario -notin 'inline','muted') {
+        if ($scenario -notin 'inline','muted','silent-sound') {
             while (!$queue.Count -and !$task.IsCompleted -and $clock.Elapsed.TotalSeconds -lt 4) { Start-Sleep -Milliseconds 10 }
             if ($task.IsCompleted) { $null = $board.EndInvoke($task); throw "Missing chime gate: $($board.Streams.Error)" }
             Check ($queue.Count -eq 1 -and !$posts.Count) 'First POST escaped the gate'
@@ -106,7 +112,7 @@ try {
             if ($scenario -in 'played','failed','expired') {
                 $runtime.Status = 'PENDING'
                 $path = "$root/chime-pending/ABC123-AABBCCDD-$id.json"
-                $payload = if ($scenario -eq 'failed') { @{} } else { @{volume=$electedVolume} }
+                $payload = if ($scenario -eq 'failed') { @{} } else { @{volume=$electedVolume;sound=$expectedSound} }
                 if ($scenario -eq 'played') {
                     Update-ChatPeerChime $runtime $ctx
                     $script:chatChimeState.ChimeProbe = $null
@@ -144,13 +150,22 @@ try {
         if ($scenario -eq 'no-owner') { Check ($log.Contains('sender: no speaker')) 'Missing no-speaker diagnostic' }
         if ($scenario -eq 'stalled') { Check ($log.Contains('sender: timeout')) 'Missing sender timeout diagnostic' }
         $expectedPosts = if ($scenario -eq 'played') { 2 } else { 1 }
-        $expectedElections = if ($scenario -in 'inline','muted') { 0 } else { 1 }
+        $expectedElections = if ($scenario -in 'inline','muted','silent-sound') { 0 } else { 1 }
         Check ($posts.Count -eq $expectedPosts -and $elections -eq $expectedElections -and !$queue.Count) "Duplicate or missing dispatch: $scenario"
         while ($posts.Count) { $uuid=$null; [void]$posts.TryDequeue([ref]$uuid); Check ($uuid -ceq $id) 'Wrong POST UUID' }
         $target = (Read-ChatObject "$root/board-attempts/$id.json").targets[0]
         Check ($null -ne $target.chime_volume -and $target.chime_volume -eq $expectedVolume) "Lost first-attempt volume: $scenario"
+        Check ($target.board_sound -ceq $expectedSound) "Lost first-attempt sound: $scenario"
         Check ($target.state -ceq 'delivered') "Missing board receipt: $scenario"
     }
+    $script:id = [guid]::NewGuid().ToString()
+    $script:chatChimeState = $null
+    $script:probe = 'connected'
+    $script:playCount = 0
+    $runtime.Status = 'PENDING'
+    Write-ChatObject "$root/chime-pending/ABC123-AABBCCDD-$id.json" @{sound='mute'}
+    Update-ChatPeerChime $runtime $ctx
+    Check (!$playCount -and $runtime.Status -ceq 'FAILED') 'Muted claim started playback or remained pending'
     foreach ($case in 'expired-cache','disconnect','cold') {
         $script:chatChimeState = $null
         $script:playCount = 0

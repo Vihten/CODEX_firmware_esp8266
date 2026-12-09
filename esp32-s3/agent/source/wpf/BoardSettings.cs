@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Globalization;
 using System.IO;
+using System.Media;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Automation;
@@ -11,6 +12,39 @@ using System.Windows.Input;
 namespace OfficeChat {
     partial class ChatApp {
         const string BoardSettingsTitle="Параметри табло";
+
+        ComboBox boardSoundPicker;
+        Button boardSoundLink;
+        SoundPlayer boardPreview;
+        MemoryStream boardPreviewStream;
+
+        string BoardSound { get { return boardSoundPicker.SelectedValue as string ?? "fart"; } }
+
+        void StopBoardPreview() {
+            if (boardPreview!=null) {
+                boardPreview.Stop();
+                boardPreview.Dispose();
+                boardPreview=null;
+            }
+            if (boardPreviewStream!=null) {
+                boardPreviewStream.Dispose();
+                boardPreviewStream=null;
+            }
+        }
+
+        void PreviewBoardSound(int gain) {
+            StopBoardPreview();
+            if (BoardSound=="mute" || gain==0) return;
+            try {
+                boardPreviewStream=new MemoryStream(BoardSounds.Wave(BoardSound,gain),false);
+                boardPreview=new SoundPlayer(boardPreviewStream);
+                boardPreview.Load();
+                boardPreview.Play();
+            } catch (InvalidOperationException) {
+                StopBoardPreview();
+                composerStatus.Text="Не вдалося відтворити звук.";
+            }
+        }
 
         static int ReadBoardPercent(string path,int minimum,int maximum,int fallback) {
             try {
@@ -52,13 +86,40 @@ namespace OfficeChat {
             var panel=new Border {Child=body,Background=ActionFace,BorderBrush=ChromeEdge,BorderThickness=new Thickness(1),
                 Padding=new Thickness(8,6,8,5),Margin=new Thickness(0,4,0,0),CornerRadius=new CornerRadius(8),Visibility=Visibility.Collapsed};
             destinations.Children.Add(panel);
+            var soundArea=new StackPanel {Margin=new Thickness(0,0,0,6)};
+            body.Children.Add(soundArea);
+            soundArea.Children.Add(ComposerLabel("Звук повідомлення",Ink));
+            var row=new DockPanel();
+            soundArea.Children.Add(row);
+            boardSoundPicker=new ComboBox {SelectedValuePath="Tag",MinHeight=30,VerticalContentAlignment=VerticalAlignment.Center};
+            ComposerId(boardSoundPicker,"BoardSoundPicker");
+            AutomationProperties.SetName(boardSoundPicker,"Звук повідомлення на табло");
+            foreach (var item in new[] {
+                new ComboBoxItem {Tag="fart",Content="Пук"},new ComboBoxItem {Tag="bell",Content="Дзвінок"},
+                new ComboBoxItem {Tag="pulse",Content="Пульс"},new ComboBoxItem {Tag="rise",Content="Підйом"},
+                new ComboBoxItem {Tag="mute",Content="Без звуку"}}) boardSoundPicker.Items.Add(item);
+            boardSoundPicker.SelectedIndex=0;
+            boardSoundPicker.SelectionChanged+=delegate {
+                StopBoardPreview();
+                if (composerSelection.ContainsKey("board")) ComposerEdited();
+            };
             var volume=AddBoardSlider(body,trigger,"BoardVolume","Гучність сигналу табло","Гучність",
                 "board-chime-volume.txt",0,400,200,"Без звуку");
+            var preview=ComposerGlyph("Прослухати на цьому ПК","M7 4 L20 12 L7 20 Z",delegate { PreviewBoardSound((int)volume.Value); });
+            ComposerId(preview,"BoardSoundPreview");
+            AutomationProperties.SetName(preview,"Прослухати на цьому ПК");
+            DockPanel.SetDock(preview,Dock.Right);
+            row.Children.Add(preview);
+            row.Children.Add(boardSoundPicker);
+            boardSoundPicker.IsEnabledChanged+=delegate {
+                soundArea.Visibility=boardSoundPicker.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+                if (!boardSoundPicker.IsEnabled) StopBoardPreview();
+            };
             body.Children.Add(new Border {Height=1,Background=ChromeEdge,Margin=new Thickness(0,6,0,6)});
             AddBoardSlider(body,trigger,"BoardTextSpeed","Швидкість тексту на табло","Швидкість тексту на табло",
                 "board-text-speed.txt",50,400,100,"50%");
-            trigger.Checked+=delegate { panel.Visibility=Visibility.Visible; volume.Focus(); };
-            trigger.Unchecked+=delegate { panel.Visibility=Visibility.Collapsed; };
+            trigger.Checked+=delegate { panel.Visibility=Visibility.Visible; if (boardSoundPicker.IsEnabled) boardSoundPicker.Focus(); else volume.Focus(); };
+            trigger.Unchecked+=delegate { StopBoardPreview(); panel.Visibility=Visibility.Collapsed; };
             panel.PreviewKeyDown+=delegate(object sender,KeyEventArgs e) {
                 if (e.Key==Key.Escape) { trigger.IsChecked=false; trigger.Focus(); e.Handled=true; }
             };

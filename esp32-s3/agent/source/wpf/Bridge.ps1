@@ -135,7 +135,7 @@ function Get-WpfIncoming($id) {
 }
 
 function New-WpfDraft {
-    @{version=1;conversation_id='';text='';recipients=@();attention_recipients=@();attachment=$null;attachments=@();recovered_id=$null;delivery_id=$null;sending_id=$null}
+    @{version=1;conversation_id='';board_sound='fart';text='';recipients=@();attention_recipients=@();attachment=$null;attachments=@();recovered_id=$null;delivery_id=$null;sending_id=$null}
 }
 
 function ConvertTo-WpfDraft($value) {
@@ -143,6 +143,7 @@ function ConvertTo-WpfDraft($value) {
         $value.recipients.Count -gt 13) { throw 'Некоректна чернетка.' }
     $draft = New-WpfDraft
     $draft.text = $value.text
+    $draft.board_sound = Get-ChatBoardSound $value.board_sound
     $seenIds = @{}
     $draft.recipients = @(foreach ($r in $value.recipients) {
         if ($r.id -isnot [string] -or $r.id -cnotmatch '\A([0-9A-F]{8}|board)\z' -or $seenIds[$r.id] -or
@@ -315,6 +316,7 @@ function Get-WpfRecovery([string]$id) {
         }
         $draft.recovered_id = $msg.id
         $draft.text = $msg.text
+        $draft.board_sound = Get-ChatBoardSound $msg.board_sound
         if ($msg.sources) { $draft.attachments = @($msg.sources) }
         if ($msg.attachment) {
             $draft.attachment = @{Name=$msg.attachment.name;Path=[string](Get-ChatAttachmentPath $MailboxRoot $msg.id $msg.attachment)}
@@ -427,7 +429,7 @@ function Send-WpfEnvelope($draft,$stage,$replyTo) {
         $body = if ([string]::IsNullOrWhiteSpace($draft.text)) { '' } else { $draft.text }
         $null = New-ChatAttachmentDraft $stage $ids $body $selection[0].Path $selection[0].Name $id
     } else {
-        & { param($MailboxRoot) $null = Write-ChatOutgoingEnvelope $ids $draft.text $id } $stage
+        & { param($MailboxRoot) $null = Write-ChatOutgoingEnvelope $ids $draft.text $id $draft.board_sound } $stage
     }
     # Resolve again after a potentially slow attachment copy. Pin the journal
     # so later enrollment changes cannot redirect an already queued message.

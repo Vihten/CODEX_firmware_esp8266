@@ -1576,7 +1576,7 @@ function Restore-ComposerSnapshot {
     finally { $script:suspendDraftSave = $false }
 }
 
-function Write-ChatOutgoingEnvelope([string[]]$RecipientIds, [string]$Text,[guid]$MessageId = [guid]::NewGuid()) {
+function Write-ChatOutgoingEnvelope([string[]]$RecipientIds, [string]$Text,[guid]$MessageId = [guid]::NewGuid(),$BoardSound) {
     $body = $Text.Replace([Environment]::NewLine,"`n")
     if ([string]::IsNullOrWhiteSpace($body) -or [Text.Encoding]::UTF8.GetByteCount($body) -gt 512 -or
         $body -match '[\x00-\x09\x0b-\x1f\x7f]') { throw 'Перевірте текст повідомлення (до 512 байтів).' }
@@ -1590,7 +1590,9 @@ function Write-ChatOutgoingEnvelope([string[]]$RecipientIds, [string]$Text,[guid
     $id = $MessageId.ToString()
     $path = Join-Path $outbox "$id.json"
     try {
-        $json = @{id=$id;recipient_ids=$RecipientIds;text=$body} | ConvertTo-Json -Compress
+        $envelope = @{id=$id;recipient_ids=$RecipientIds;text=$body}
+        if ($RecipientIds -ccontains 'board') { $envelope.board_sound = Get-ChatBoardSound $BoardSound }
+        $json = $envelope | ConvertTo-Json -Compress
         [IO.File]::WriteAllText("$path.tmp",$json,(New-Object Text.UTF8Encoding($false)))
         [IO.File]::Move("$path.tmp",$path)
     } finally { [IO.File]::Delete("$path.tmp") }

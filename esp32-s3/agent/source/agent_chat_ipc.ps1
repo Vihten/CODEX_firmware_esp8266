@@ -986,10 +986,21 @@ function New-ChatAttachmentDraft([string]$Root,[string[]]$RecipientIds,[string]$
     return $id
 }
 
+function Get-ChatBoardSound($Sound) {
+    if ($null -eq $Sound) { return 'fart' }
+    if ($Sound -isnot [string] -or $Sound -cnotin 'fart','bell','pulse','rise','mute') { throw 'Invalid board sound' }
+    return $Sound
+}
+
 function Get-ChatDraftDigest($Message) {
     $hash = [Security.Cryptography.SHA256]::Create()
     try {
         $value = ($Message.recipient_ids -join ',') + [char]10 + $Message.text
+        if ($Message.recipient_ids -ccontains 'board') {
+            $sound = Get-ChatBoardSound $Message.board_sound
+            # Keep pre-sound journals valid for the original default.
+            if ($sound -cne 'fart') { $value = 'board-sound' + [char]0 + $sound + [char]0 + $value }
+        }
         if ($Message.sources) {
             $parts = @(foreach ($source in $Message.sources) {
                 @($source.Path,$source.Name,$source.Kind,[string]$source.size,[string]$source.mtime) -join [char]0
@@ -1015,7 +1026,9 @@ function New-ChatDelivery($Context,$Message,$Legacy) {
         $device = if ($id -ceq 'board') { $Context.Endpoint.Device }
         $state = if ($Legacy) { 'uncertain' } elseif ($id -cne 'board' -and -not $pin) { 'failed' } else { 'pending' }
         $name = if ($id -ceq 'board') { 'Табло' } elseif ($pin) { $Context.Bindings[$id].name }
-        [pscustomobject]@{id=$id;name=$name;state=$state;started=0L;retry=0L;pin=$pin;device=$device;boot=$null}
+        $target = [pscustomobject]@{id=$id;name=$name;state=$state;started=0L;retry=0L;pin=$pin;device=$device;boot=$null}
+        if ($id -ceq 'board') { $target | Add-Member NoteProperty board_sound (Get-ChatBoardSound $Message.board_sound) }
+        $target
     })
     $record = [pscustomobject]@{id=$Message.id;digest=(Get-ChatDraftDigest $Message);queued=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         targets=$targets;text=$Message.text;attachment_name=$Message.attachment.name;attachment_size=$Message.attachment.size}
@@ -1094,7 +1107,7 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now,$
                 return
             }
             if ($Target.state -ceq 'pending') {
-                $requestChime = $board -and $Target.chime_volume -gt 0 -and !$Target.started -and !$Target.chime_deadline_ms -and $null -ne $Context.ChimeQueue
+                $requestChime = $board -and $Target.board_sound -cne 'mute' -and $Target.chime_volume -gt 0 -and !$Target.started -and !$Target.chime_deadline_ms -and $null -ne $Context.ChimeQueue
                 if ($requestChime) {
                     $deadline = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 5000
                     $Target | Add-Member NoteProperty chime_deadline_ms $deadline -Force
@@ -1109,7 +1122,7 @@ function Send-ChatTarget($Root,$Context,$Message,$Record,$Target,$Journal,$Now,$
                     if ($board) {
                         if ($requestChime) {
                             $done = [Threading.Tasks.TaskCompletionSource[bool]]::new()
-                            $Context.ChimeQueue.Enqueue(@{Device=$Target.device; Id=$Message.id; Volume=$Target.chime_volume; Done=$done; Deadline=$deadline})
+                            $Context.ChimeQueue.Enqueue(@{Device=$Target.device; Id=$Message.id; Volume=$Target.chime_volume; SoundId=(Get-ChatBoardSound $Target.board_sound); Done=$done; Deadline=$deadline})
                             # Only the dedicated board runspace waits. Election and status I/O run on the audio worker.
                             $left = [Math]::Max(0L, [Math]::Min(5000L, $deadline - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))
                             if (-not $done.Task.Wait([int]$left)) {
@@ -1287,8 +1300,13 @@ function Update-ChatPeerChime($Peer,$WorkerContext) {
                 if ([string]$record.volume -cnotmatch '\A[0-9]{1,3}\z' -or [int]$record.volume -gt 400) { throw 'Invalid claimed chime volume' }
                 $volume = [int]$record.volume
             }
+            $soundId = Get-ChatBoardSound $record.sound
+            if ($soundId -ceq 'mute') {
+                $null = $Peer.CompleteChime($claim[0],$claim[1],$claim[2],$false)
+                continue
+            }
             $Context.ChimeClaim = $claim
-            $Context.ChimeTask = Start-SpeakerPlayback -EndpointId $Context.ChimeEndpoint -GainPercent $volume -TimeoutSeconds 5
+            $Context.ChimeTask = Start-SpeakerPlayback -EndpointId $Context.ChimeEndpoint -GainPercent $volume -TimeoutSeconds 5 -SoundId $soundId
         } catch {
             $null = $Peer.CompleteChime($claim[0],$claim[1],$claim[2],$false)
             throw
@@ -1308,7 +1326,7 @@ function Update-ChatBoardChimeRequests($Context) {
         }
         try {
             if (-not $event.Owner) {
-                $event.Owner = Send-ChatPreBoardChime $Context.Peer $event.Device $event.Id $event.Volume
+                $event.Owner = Send-ChatPreBoardChime $Context.Peer $event.Device $event.Id $event.Volume $event.SoundId
                 if (-not $event.Owner) {
                     [void]$event.Done.TrySetResult($false)
                     Write-ChatDiagnosticLog $Context 'board chime sender: no speaker'

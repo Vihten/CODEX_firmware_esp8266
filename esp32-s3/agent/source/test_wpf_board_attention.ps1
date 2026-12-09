@@ -71,8 +71,28 @@ try {
     $window.Show()
     $window.UpdateLayout()
     $gain=Control $window 'BoardSettingsButton'
-    $gain.IsChecked=$true
+    $link=Control $window 'BoardSoundSettings'
+    Check ($link.IsVisible -and $link.IsEnabled) 'Missing board conversation sound action'
+    Click $link
     $window.UpdateLayout()
+    $picker=Control $window 'BoardSoundPicker'
+    $preview=Control $window 'BoardSoundPreview'
+    Check ($picker.IsVisible -and $picker.Focusable -and $preview.IsVisible) 'Missing sound controls'
+    Check (($picker.Items.Tag -join ',') -ceq 'fart,bell,pulse,rise,mute' -and (Snapshot).board_sound -ceq 'fart') 'Preset IDs or default'
+    $picker.SelectedValue='bell'
+    Invoke-Composer SelectConversation @($peer.id)
+    Check (!$link.IsVisible -and !(Snapshot).PSObject.Properties['board_sound']) 'Peer draft contains board sound'
+    Invoke-Composer SelectConversation @('board')
+    Check ($picker.SelectedValue -ceq 'bell' -and (Snapshot).board_sound -ceq 'bell') 'Parked sound-only draft lost'
+    $gain.IsChecked=$false
+    Invoke-Composer SetOfficeView @($true)
+    $window.UpdateLayout()
+    Check ($link.IsVisible -and $link.IsEnabled) 'Missing board sound in office map'
+    Click $link
+    $window.UpdateLayout()
+    Check ($picker.IsVisible -and $picker.IsEnabled) 'Map picker inaccessible'
+    Capture $window 'board-settings-map.png'
+    Invoke-Composer SetOfficeView @($false)
     $slider=Control $window 'BoardVolumeSlider'
     $percent=Control $window 'BoardVolumePercent'
     $path=Join-Path $app.Root 'board-chime-volume.txt'
@@ -115,7 +135,16 @@ try {
     $window.UpdateLayout()
     Check ($slider.ActualWidth -gt 75 -and $gain.ActualWidth -ge 32) 'Compact gain control clipped'
     Check ($speed.ActualWidth -eq $slider.ActualWidth -and $speedPercent.ActualWidth -gt 20) 'Compact speed control clipped'
+    Check ($picker.ActualWidth -ge 75 -and $preview.ActualWidth -ge 28) 'Compact sound controls clipped'
     Capture $window 'board-settings-compact.png'
+    $picker.SelectedValue='pulse'
+    Click $preview
+    $stream=Field boardPreviewStream
+    $expected=$type.Assembly.GetType('OfficeChat.BoardSounds')::Wave('pulse',73)
+    Check ((Field boardPreview) -and [Convert]::ToBase64String($stream.ToArray()) -ceq [Convert]::ToBase64String($expected)) 'Preview waveform or gain'
+    $picker.SelectedValue='mute'
+    Click $preview
+    Check (!$stream.CanRead -and !(Field boardPreview) -and (Snapshot).board_sound -ceq 'mute') 'Mute or preview cleanup failed'
     $gain.IsChecked=$false
     [IO.File]::WriteAllText($path,'401')
     [IO.File]::WriteAllText($speedPath,'49')
@@ -157,8 +186,11 @@ try {
     Check (!(Snapshot).attention_recipients) 'Board toggle retained attention'
     Invoke-Composer ApplyComposerDraft @((Data $draft))
     Invoke-Composer ResetComposerDraft
-    Check (!(Snapshot).attention_recipients) 'Reset retained attention'
-    'PASS board volume and text speed ranges, keyboard, persistence, failed save and compact layout; board picker eligibility, count, snapshot, parked restore, pin rotation, board toggle and reset'
+    Check (!(Snapshot).attention_recipients -and (Snapshot).board_sound -ceq 'fart') 'Reset retained board settings'
+    $draft.PSObject.Properties.Remove('board_sound')
+    Invoke-Composer ApplyComposerDraft @((Data $draft))
+    Check ((Snapshot).board_sound -ceq 'fart') 'Legacy draft default'
+    'PASS board sound presets, local preview, draft isolation, map and conversation actions, narrow and normal layouts; board volume and text speed ranges, keyboard, persistence, failed save and compact layout; board picker eligibility, count, snapshot, parked restore, pin rotation, board toggle and reset'
 } finally {
     if ($window) {$type.GetField('composerExit',$flags).SetValue($app,$true);$window.Close()}
     [IO.Directory]::Delete($app.Root,$true)

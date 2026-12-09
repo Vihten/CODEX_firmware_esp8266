@@ -149,7 +149,7 @@ function Test-BeaconReplies($ReceiverPin,$SenderPort,$ReceiverPeerPin) {
 }
 # Query succeeds, then commit either explicitly declines or loses its receipt.
 function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
-    foreach ($mode in 'transient-drop','decline','drop','legacy-quiet','invalid-info','legacy-boost') {
+    foreach ($mode in 'transient-drop','decline','drop','legacy-quiet','invalid-info','legacy-boost','legacy-sound','sound-drop') {
         $listener = [Net.Sockets.TcpListener]::new([ipaddress]'127.0.0.5',$PortNumber)
         $listener.Start()
         $worker = [powershell]::Create()
@@ -159,7 +159,7 @@ function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
                 $ErrorActionPreference = 'Stop'
                 $ops=@('CHIME_QUERY_V2','CHIME_QUERY','CHIME')
                 if ($mode -eq 'transient-drop') {
-                    $ops=@('CHIME_QUERY_V2','CHIME_QUERY','CHIME_QUERY_V2','CHIME')
+                    $ops=@('CHIME_QUERY_V2','CHIME_QUERY','CHIME_QUERY_V2','CHIME','CHIME_STATUS')
                 }
                 $step=0
                 if ($mode -eq 'drop') { $ops+='CHIME_STATUS' }
@@ -167,6 +167,8 @@ function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
                     $ops=@('CHIME_QUERY_V2','CHIME_QUERY','CHIME_GAIN_INFO')
                     if ($mode -eq 'legacy-boost') { $ops+='CHIME' }
                 }
+                if ($mode -eq 'legacy-sound') { $ops=@('CHIME_SOUND_QUERY','CHIME_SOUND_QUERY') }
+                if ($mode -eq 'sound-drop') { $ops=@('CHIME_SOUND_QUERY','CHIME_SOUND','CHIME_STATUS') }
                 foreach ($op in $ops) {
                     $tcp = $listener.AcceptTcpClient()
                     try {
@@ -182,14 +184,23 @@ function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
                         $length = 256*$reader.ReadByte()+$reader.ReadByte()
                         $frame = [Text.Encoding]::UTF8.GetString($reader.ReadBytes($length)).Split('|')
                         if ($frame[1] -cne $op) { throw "Unexpected fixture operation $($frame[1])" }
+                        if ($op -ceq 'CHIME_SOUND_QUERY') {
+                            if ($frame[7] -cne 'bell') { throw 'Wrong proposed sound' }
+                            if ($mode -eq 'legacy-sound') { continue }
+                        }
+                        if ($op -ceq 'CHIME_SOUND') {
+                            if ($frame[7] -cne '75:bell') { throw 'Wrong commit payload' }
+                            continue # Drop the ACK after receiving exactly one commit.
+                        }
                         $step++
                         if ($mode -eq 'transient-drop') {
-                            if ($step -ne 3) { continue } # Lose both initial probes and the sole commit receipt.
-                        } elseif ($op -cin 'CHIME_QUERY_V2','CHIME_STATUS') { continue } # Legacy receiver closes unknown operations.
+                            if ($step -ne 3 -and $op -ne 'CHIME_STATUS') { continue } # Lose both initial probes and the sole commit receipt.
+                        } elseif ($mode -ne 'sound-drop' -and $op -cin 'CHIME_QUERY_V2','CHIME_STATUS') { continue } # Legacy receiver closes unknown operations.
                         if ($op -ceq 'CHIME' -and $mode -ceq 'drop') { continue }
                         if ($op -ceq 'CHIME_GAIN_INFO' -and $mode -ne 'invalid-info') { continue }
                         $status = if ($op -ceq 'CHIME' -and $mode -eq 'legacy-boost') { 'QUEUED' }
                                   elseif ($op -ceq 'CHIME') { 'INELIGIBLE' } else { 'ELIGIBLE' }
+                        if ($op -ceq 'CHIME_STATUS') { $status='PENDING' }
                         $answer = 'LFPEER1',($op+'_ACK'),$frame[3],$frame[2],$frame[4],$frame[6],$status
                         $data = [Text.Encoding]::UTF8.GetBytes(($answer -join '|'))
                         $tls.WriteByte(0)
@@ -211,10 +222,21 @@ function Test-ChimeCommitBoundary($PortNumber,$Cert,$PreferredId) {
                     Check (-not (Send-ChatPreBoardChime $a $device $eventId 50)) 'Quiet legacy request acknowledged'
                     Check (-not $listener.Pending()) 'Quiet legacy request sent a commit'
                 }
+            } elseif ($mode -in 'legacy-sound','sound-drop') {
+                Set-FixturePreJournal "$root/$aId" $eventId
+                if ($mode -eq 'legacy-sound') {
+                    Check (-not (Send-ChatPreBoardChime $a $device $eventId 75 bell)) 'Legacy peer selected for bell'
+                    Check (![IO.File]::Exists("$root/$aId/chime-owners/$filename")) 'Unsupported peer assigned'
+                } else {
+                    Reject { Send-ChatPreBoardChime $a $device $eventId 75 bell } 'lost selected-sound ACK'
+                    Check ((Send-ChatPreBoardChime $a $device $eventId 300 rise) -ceq $PreferredId) 'Lost sound ACK recovery'
+                }
+                Check (!$listener.Pending()) 'Unexpected fallback or duplicate commit'
             } elseif ($mode -eq 'transient-drop') {
                 Set-FixturePreJournal "$root/$aId" $eventId
                 $timer=[Diagnostics.Stopwatch]::StartNew()
                 Reject { Send-ChatPreBoardChime $a $device $eventId } 'lost pre-send commit receipt after query recovery'
+                Check ((Send-ChatPreBoardChime $a $device $eventId) -ceq $PreferredId) 'Lost default ACK recovery'
                 Check ($timer.ElapsedMilliseconds -lt 5000) 'Query recovery exceeded pre-send deadline'
                 $owner=Get-Content "$root/$aId/chime-owners/$filename" -Raw | ConvertFrom-Json
                 Check ($owner.owner -ceq $PreferredId -and !$listener.Pending()) 'Ambiguous pre-send commit retried or reassigned'
@@ -513,26 +535,36 @@ try {
             Set-FixturePreJournal "$root/$aId" $preId
             Check ((Send-ChatPreBoardChime $a $device $preId) -ceq $preferredId) 'Office election included unrelated active route'
             $preLeaf="$device-$aId-$preId.json"
-            $default=(Get-Content "$dir/chime-pending/$preLeaf" -Raw | ConvertFrom-Json).volume
+            $defaultClaim=Get-Content "$dir/chime-pending/$preLeaf" -Raw | ConvertFrom-Json
+            Check ($defaultClaim.sound -ceq 'fart') 'Default sound'
+            $default=$defaultClaim.volume
             Check ($default -is [ValueType] -and $default -eq 200) 'Default numeric gain'
-            foreach ($volume in 1,400) {
+            foreach ($selection in @(1,'fart'),@(400,'fart'),@(1,'bell'),@(400,'pulse')) {
+                $volume,$sound=$selection
                 $gainId=[guid]::NewGuid().ToString()
                 Set-FixturePreJournal "$root/$aId" $gainId
-                Check ((Send-ChatPreBoardChime $a $device $gainId $volume) -ceq $preferredId) 'Gain delivery'
+                Check ((Send-ChatPreBoardChime $a $device $gainId $volume $sound) -ceq $preferredId) 'Gain delivery'
                 $leaf="$device-$aId-$gainId.json"
                 [IO.File]::Move("$dir/chime-pending/$leaf","$dir/chime-claimed/$leaf")
                 $preferred.CompleteChime($device,$aId,$gainId,$true)
                 Check ((Send-ChatPreBoardChime $a $device $gainId 250) -ceq $preferredId) 'Gain retry'
-                $stored=(Get-Content "$dir/chime-claimed/$leaf" -Raw | ConvertFrom-Json).volume
+                $claim=Get-Content "$dir/chime-claimed/$leaf" -Raw | ConvertFrom-Json
+                Check ($claim.sound -ceq $sound) 'Remote sound changed on retry'
+                $stored=$claim.volume
                 Check ($stored -is [ValueType] -and $stored -eq $volume -and ![IO.File]::Exists("$dir/chime-pending/$leaf")) 'Gain lost or replayed after claim'
             }
             $localId=[guid]::NewGuid().ToString()
             Set-FixturePreJournal $dir $localId
-            Check ((Send-ChatPreBoardChime $preferred $device $localId 65) -ceq $preferredId) 'Local gain election'
+            Check ((Send-ChatPreBoardChime $preferred $device $localId 65 rise) -ceq $preferredId) 'Local gain election'
             Check ((Get-Content "$dir/chime-pending/$device-$preferredId-$localId.json" -Raw | ConvertFrom-Json).volume -eq 65) 'Local gain missing'
+            Check ((Get-Content "$dir/chime-pending/$device-$preferredId-$localId.json" -Raw | ConvertFrom-Json).sound -ceq 'rise') 'Local sound missing'
             $mute=[guid]::NewGuid().ToString()
             Set-FixturePreJournal "$root/$aId" $mute
             Check (-not (Send-ChatPreBoardChime $a $device $mute 0)) 'Mute selected an owner'
+            Check (-not (Send-ChatPreBoardChime $a $device $mute 400 mute)) 'Mute sound selected an owner'
+            Reject { Send-ChatPreBoardChime $a $device $mute 200 bogus } 'unknown sound'
+            Reject { $exchange.Invoke($a,@($preferredId,$mute,'200:bogus',$null,'CHIME_SOUND',$device,$preferred.Pin,900)) } 'inbound unknown sound'
+            Check (!$a.SendPreBoardChime($device,[guid]::NewGuid().ToString(),200,'mute')) 'Mute required an election journal'
             Check (![IO.File]::Exists("$root/$aId/chime-owners/$device-$aId-$mute.json")) 'Mute created assignment'
             Reject { Send-ChatPreBoardChime $a $device $mute -1 } 'negative gain'
             Reject { $a.SendPreBoardChime($device,$mute,401) } 'excessive gain'

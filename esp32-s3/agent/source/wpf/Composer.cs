@@ -813,6 +813,9 @@ namespace OfficeChat {
             composerBoard.Checked+=changeBoard;
             composerBoard.Unchecked+=changeBoard;
             footer.Children.Add(composerBoard);
+            boardSoundLink=ComposerLink("Звук табло",delegate { soundButton.IsChecked=true; boardSoundPicker.Focus(); });
+            ComposerId(boardSoundLink,"BoardSoundSettings");
+            footer.Children.Add(boardSoundLink);
             composerAttention=ComposerLink("Сповістити…",OpenAttentionMenu);
             ComposerId(composerAttention,"BoardAttention");
             composerAttention.HorizontalAlignment=HorizontalAlignment.Left;
@@ -966,6 +969,8 @@ namespace OfficeChat {
                         if (slot.Length>0) pinnedDesks[id]=slot;
                     }
                 }
+                boardSoundPicker.SelectedValue=Detail(data,"board_sound");
+                if (!composerSelection.ContainsKey("board") || boardSoundPicker.SelectedIndex<0) boardSoundPicker.SelectedIndex=0;
                 attentionRecipients.Clear();
                 if (composerSelection.ContainsKey("board")) {
                     foreach (var row in DetailRows(data,"attention_recipients")) {
@@ -1014,7 +1019,7 @@ namespace OfficeChat {
         }
 
         bool HasComposerDraft() {
-            return attentionRecipients.Count>0 || composerText.Text.Length>0 || composerSources.Count>0 || !String.IsNullOrEmpty(composerOrigin);
+            return (composerSelection.ContainsKey("board") && BoardSound!="fart") || attentionRecipients.Count>0 || composerText.Text.Length>0 || composerSources.Count>0 || !String.IsNullOrEmpty(composerOrigin);
         }
 
         bool CanEditConversation() {
@@ -1169,6 +1174,10 @@ namespace OfficeChat {
                 (hasFile ? composerSources.All(f=>f.Available) : !String.IsNullOrWhiteSpace(body));
             composerReload.Visibility=!composerLoaded && !composerBusy ? Visibility.Visible : Visibility.Collapsed;
             UpdateMapControls();
+            bool hasBoard=composerSelection.ContainsKey("board");
+            boardSoundLink.Visibility=hasBoard ? Visibility.Visible : Visibility.Collapsed;
+            boardSoundPicker.IsEnabled=boardSoundLink.IsEnabled=hasBoard && editable;
+            if (!hasBoard) boardSoundPicker.SelectedIndex=0;
             UpdateAttentionControls(editable);
         }
 
@@ -1235,6 +1244,7 @@ namespace OfficeChat {
                 {"attachments",composerSources.Select(f=>new {f.Path,f.Name,f.Kind}).ToArray()},
                 {"recovered_id",composerOrigin},{"delivery_id",composerDelivery}
             };
+            if (composerSelection.ContainsKey("board")) data["board_sound"]=BoardSound;
             if (composerSelection.ContainsKey("board") && attentionRecipients.Count>0)
                 data["attention_recipients"]=attentionRecipients.Select(p=>new {id=p.Key,fingerprint=p.Value}).ToArray();
             return new JavaScriptSerializer().Serialize(data);
@@ -1454,6 +1464,8 @@ namespace OfficeChat {
         void ResetComposerDraft() {
             composerApplying=true;
             try {
+                StopBoardPreview();
+                boardSoundPicker.SelectedIndex=0;
                 attentionRecipients.Clear();
                 composerText.Clear();
                 SetComposerContext("","","",false);

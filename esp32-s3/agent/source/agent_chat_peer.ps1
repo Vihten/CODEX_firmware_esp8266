@@ -737,13 +737,13 @@ public sealed class PeerWireV1 : IDisposable {
         return chimeEligible && RecordCount(pending)+RecordCount(claimed)<MaxChimeRecords ? "ELIGIBLE" : "INELIGIBLE";
     }
     // Called under gate after binding verification, or directly by the local coordinator.
-    string CheckOrQueueChime(string device,string sender,string uuid,bool commit,bool ranked=false,int volume=200) {
+    string CheckOrQueueChime(string device,string sender,string uuid,bool commit,bool ranked=false,int volume=200,string sound="fart") {
         string pending = ChimePath("chime-pending",device,sender,uuid);
         string claimed = ChimePath("chime-claimed",device,sender,uuid);
         string status = ChimeStatus(pending,claimed);
         if (!commit && status!="INELIGIBLE") return ranked && chimeActive ? "ACTIVE" : "ELIGIBLE";
         if (status!="ELIGIBLE") return status;
-        CreateRecord(pending,new {device=device,sender_id=sender,id=uuid,volume=volume});
+        CreateRecord(pending,new {device=device,sender_id=sender,id=uuid,volume=volume,sound=sound});
         return "QUEUED";
     }
     static void CheckChimeOwner(string owner,string pin) {
@@ -756,8 +756,8 @@ public sealed class PeerWireV1 : IDisposable {
         if (op=="CHIME_GAIN_INFO") return status=="SUPPORTED";
         if (op=="CHIME_STATUS") return status=="PLAYED" || status=="FAILED" || status=="PENDING" || status=="UNKNOWN";
         if (status=="INELIGIBLE") return true;
-        if (op=="CHIME" || op=="CHIME_GAIN") return status=="QUEUED";
-        return status=="ELIGIBLE" || (op=="CHIME_QUERY_V2" && status=="ACTIVE");
+        if (op=="CHIME" || op=="CHIME_GAIN" || op=="CHIME_SOUND") return status=="QUEUED";
+        return status=="ELIGIBLE" || ((op=="CHIME_QUERY_V2" || op=="CHIME_SOUND_QUERY") && status=="ACTIVE");
     }
     static string ClaimResult(Dictionary<string,object> claim) {
         object value;
@@ -825,9 +825,10 @@ public sealed class PeerWireV1 : IDisposable {
         }
     }
     static readonly string[] OfficeSpeakers = {"885277C6","BD1A6B88"};
-    Row FindChimePeer(string device,string uuid,HashSet<string> excluded,HashSet<string> allowed,Stopwatch clock,Row fallback,long budgetMs,bool retryQueries) {
+    Row FindChimePeer(string device,string uuid,HashSet<string> excluded,HashSet<string> allowed,Stopwatch clock,Row fallback,long budgetMs,bool retryQueries,string sound) {
         var rows = Roster().Where(x=>x.online && !excluded.Contains(x.id) && (allowed==null || allowed.Contains(x.id)))
             .OrderBy(x=>x.id,StringComparer.Ordinal);
+        var probes=sound=="fart" ? new [] {"CHIME_QUERY_V2","CHIME_QUERY"} : new [] {"CHIME_SOUND_QUERY"};
         foreach (var group in rows.GroupBy(x=>OfficeSpeakers.Contains(x.id)).OrderByDescending(g=>g.Key)) {
             var candidates=group.ToArray();
             var answers=new string[candidates.Length];
@@ -837,10 +838,10 @@ public sealed class PeerWireV1 : IDisposable {
                 for (int attempt=0; attempt<(retryQueries ? 2 : 1); attempt++) {
                     long deadline=Math.Min(budgetMs,clock.ElapsedMilliseconds+600);
                     IPAddress target;
-                    foreach (string op in new [] {"CHIME_QUERY_V2","CHIME_QUERY"}) {
+                    foreach (string op in probes) {
                         int left=(int)(deadline-clock.ElapsedMilliseconds);
                         if (left<=0) break;
-                        try { answers[i]=Exchange(row.id,uuid,null,out target,op,device,row.pin,left); return; }
+                        try { answers[i]=Exchange(row.id,uuid,sound,out target,op,device,row.pin,left); return; }
                         catch (Exception) { } // Legacy peers close the ranked query.
                     }
                 }
@@ -863,11 +864,18 @@ public sealed class PeerWireV1 : IDisposable {
         return SendPreBoardChime(device,uuid,200);
     }
     public string SendPreBoardChime(string device,string uuid,int volume) {
-        Require(volume>=0 && volume<=400,"Invalid chime volume");
-        if (volume==0) return null;
-        return ElectChime(device,uuid,OfficeSpeakers,true,volume);
+        return SendPreBoardChime(device,uuid,volume,"fart");
     }
-    string ElectChime(string device,string uuid,string[] allowedOwners,bool preSend,int volume=200) {
+    static void CheckSound(string sound) {
+        Require(sound=="fart" || sound=="bell" || sound=="pulse" || sound=="rise" || sound=="mute","Invalid chime sound");
+    }
+    public string SendPreBoardChime(string device,string uuid,int volume,string sound) {
+        CheckSound(sound);
+        Require(volume>=0 && volume<=400,"Invalid chime volume");
+        if (volume==0 || sound=="mute") return null;
+        return ElectChime(device,uuid,OfficeSpeakers,true,volume,sound);
+    }
+    string ElectChime(string device,string uuid,string[] allowedOwners,bool preSend,int volume=200,string sound="fart") {
         CheckChime(device,uuid);
         long expires=RequireBoardReceipt(device,uuid,preSend);
         var allowed=allowedOwners==null ? null : new HashSet<string>(allowedOwners);
@@ -884,15 +892,22 @@ public sealed class PeerWireV1 : IDisposable {
                     owner = record["owner"]; pin = record["pin"];
                     CheckChimeOwner(owner,pin);
                     if (allowed!=null && !allowed.Contains(owner)) return null;
+                    // A preboard commit may already have reached this owner. Only poll on retry.
+                    // Older assignments also lack evidence of negotiated sound support.
+                    if (record.ContainsKey("sound") || sound!="fart") {
+                        string status=BoardChimeStatus(device,uuid);
+                        return status=="UNKNOWN" ? null : owner;
+                    }
                 } else {
                     if (RecordCount(path)>=MaxChimeRecords) return null;
                     string local;
                     lock (gate) local = declined.Contains(id) || (allowed!=null && !allowed.Contains(id)) ? "INELIGIBLE" : CheckOrQueueChime(device,id,uuid,false,true);
                     Row row = local=="INELIGIBLE" ? null : new Row {id=id,pin=Pin};
-                    if (local!="ACTIVE") row = FindChimePeer(device,uuid,declined,allowed,clock,row,budgetMs,preSend && declined.Count==0);
+                    if (local!="ACTIVE") row = FindChimePeer(device,uuid,declined,allowed,clock,row,budgetMs,preSend && declined.Count==0,sound);
                     if (row==null || DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()>=expires) return null;
                     owner=row.id; pin=row.pin;
-                    CreateRecord(path,new {owner=owner,pin=pin});
+                    if (preSend) CreateRecord(path,new {owner=owner,pin=pin,sound=sound});
+                    else CreateRecord(path,new {owner=owner,pin=pin});
                 }
                 long remaining=expires-DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 if (remaining<=0) return null;
@@ -900,14 +915,18 @@ public sealed class PeerWireV1 : IDisposable {
                 if (owner==id) {
                     lock (gate) {
                         Require(!stopped && pin==Pin,"Local chime identity changed");
-                        result=CheckOrQueueChime(device,id,uuid,true,false,volume);
+                        result=CheckOrQueueChime(device,id,uuid,true,false,volume,sound);
                     }
                 } else {
                     // Exceptions (including a lost ACK) leave this exact owner and pin on disk.
                     IPAddress target;
                     // Probe without queuing. Never retry a gain commit as a legacy commit on a lost ACK.
                     string op="CHIME";
-                    if (volume!=200) {
+                    string payload=volume.ToString(CultureInfo.InvariantCulture);
+                    if (sound!="fart") {
+                        op="CHIME_SOUND";
+                        payload+=":"+sound;
+                    } else if (volume!=200) {
                         try {
                             // Exchange validates the exact SUPPORTED reply and the pinned identities.
                             Exchange(owner,uuid,null,out target,"CHIME_GAIN_INFO",device,pin,(int)Math.Min(remaining,600));
@@ -919,7 +938,7 @@ public sealed class PeerWireV1 : IDisposable {
                         remaining=expires-DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                         if (remaining<=0) return null;
                     }
-                    result=Exchange(owner,uuid,volume.ToString(CultureInfo.InvariantCulture),out target,op,device,pin,(int)Math.Min(remaining,900));
+                    result=Exchange(owner,uuid,payload,out target,op,device,pin,(int)Math.Min(remaining,900));
                 }
                 if (result=="QUEUED") return owner;
                 // A recovered assignment may still have an earlier commit in flight.
@@ -1278,11 +1297,20 @@ public sealed class PeerWireV1 : IDisposable {
             }
             if (p[1]=="FILE2") { ReceiveBatch(client,tls,p,deadline); return; }
             if (p[1]=="FILE1") { ReceiveFile(tls,p,deadline); return; }
-            if (p[1]=="CHIME_GAIN_INFO" || p[1]=="CHIME_GAIN" || p[1]=="CHIME_STATUS" || p[1]=="CHIME_QUERY_V2" || p[1]=="CHIME_QUERY" || p[1]=="CHIME") {
+            if (p[1]=="CHIME_SOUND_QUERY" || p[1]=="CHIME_SOUND" || p[1]=="CHIME_GAIN_INFO" || p[1]=="CHIME_GAIN" || p[1]=="CHIME_STATUS" || p[1]=="CHIME_QUERY_V2" || p[1]=="CHIME_QUERY" || p[1]=="CHIME") {
                 bool gain=p[1]=="CHIME_GAIN";
-                Require(p.Length==(gain ? 8 : 7),"Invalid chime frame");
+                bool selected=p[1]=="CHIME_SOUND", soundQuery=p[1]=="CHIME_SOUND_QUERY";
+                Require(p.Length==(gain || selected || soundQuery ? 8 : 7),"Invalid chime frame");
+                string sound=soundQuery ? p[7] : "fart";
+                string gainText=gain ? p[7] : null;
+                if (selected) {
+                    var fields=p[7].Split(':');
+                    Require(fields.Length==2,"Invalid chime selection");
+                    gainText=fields[0]; sound=fields[1];
+                }
+                CheckSound(sound);
                 int volume=200;
-                if (gain) Require(Int32.TryParse(p[7],NumberStyles.None,CultureInfo.InvariantCulture,out volume) &&
+                if (gain || selected) Require(Int32.TryParse(gainText,NumberStyles.None,CultureInfo.InvariantCulture,out volume) &&
                     volume>=0 && volume<=400,"Invalid chime volume");
                 CheckChime(p[6],p[4]);
                 string result;
@@ -1290,8 +1318,8 @@ public sealed class PeerWireV1 : IDisposable {
                     Require(AssertBinding(sender,Fingerprint(tls.RemoteCertificate))==Decode(p[5]),"Sender name mismatch");
                     if (p[1]=="CHIME_GAIN_INFO") result="SUPPORTED";
                     else if (p[1]=="CHIME_STATUS") result=PlaybackStatus(p[6],sender,p[4]);
-                    else if (volume==0) result="INELIGIBLE";
-                    else result=CheckOrQueueChime(p[6],sender,p[4],gain || p[1]=="CHIME",p[1]=="CHIME_QUERY_V2",volume);
+                    else if (volume==0 || sound=="mute") result="INELIGIBLE";
+                    else result=CheckOrQueueChime(p[6],sender,p[4],selected || gain || p[1]=="CHIME",soundQuery || p[1]=="CHIME_QUERY_V2",volume,sound);
                 }
                 Frame(tls,Version,p[1]+"_ACK",id,sender,p[4],p[6],result);
                 return;
@@ -1587,7 +1615,7 @@ public sealed class PeerWireV1 : IDisposable {
                             return uuid;
                         }
                         if (op!="SEND" && op!="SEND_BOARD_NOTICE") {
-                            if (op=="CHIME_GAIN") Frame(tls,Version,op,id,recipient,uuid,B64(name),device,body);
+                            if (op=="CHIME_GAIN" || op=="CHIME_SOUND_QUERY" || op=="CHIME_SOUND") Frame(tls,Version,op,id,recipient,uuid,B64(name),device,body);
                             else Frame(tls,Version,op,id,recipient,uuid,B64(name),device);
                             var reply = ReadFrame(tls);
                             Require(reply.Length==7 && reply[0]==Version && reply[1]==op+"_ACK" && reply[2]==recipient &&
@@ -2359,7 +2387,7 @@ function Get-ChatPeerCandidates($Runtime) { $Runtime.Candidates() }
 function Send-ChatPeerMessage($Runtime,$RecipientId,$Id,$Text) { $Runtime.Send($RecipientId,$Id,$Text) }
 function Set-ChatPeerChimeEligible($Runtime,[bool]$Eligible,[bool]$Active=$false) { $Runtime.SetChimeEligible($Eligible,$Active) }
 function Send-ChatBoardChime($Runtime,$Device,$Id) { $Runtime.SendBoardChime($Device,$Id) }
-function Send-ChatPreBoardChime($Runtime,$Device,$Id,[ValidateRange(0,400)][int]$Volume=200) { $Runtime.SendPreBoardChime($Device,$Id,$Volume) }
+function Send-ChatPreBoardChime($Runtime,$Device,$Id,[ValidateRange(0,400)][int]$Volume=200,[string]$Sound="fart") { $Runtime.SendPreBoardChime($Device,$Id,$Volume,$Sound) }
 function Get-ChatDownloadsDirectory([string]$DownloadsDirectory) {
     Initialize-ChatPeerWire
     [CodexLan.PeerWireV1]::DownloadsDirectory($DownloadsDirectory)

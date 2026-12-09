@@ -11,7 +11,7 @@ function Assert-Throws($Action, $Pattern) {
 
 # Exercise the same native enumeration used in the packaged agent.
 Initialize-AgentSpeaker
-$clip = [CodexLan.SpeakerAudio]::BoardChimeWave(100)
+$clip = [OfficeChat.BoardSounds]::Wave('fart',100)
 if ([BitConverter]::ToInt32($clip,40) -ne $clip.Length-44 -or [BitConverter]::ToInt32($clip,4) -ne $clip.Length-8) { throw 'Invalid WAV sizes' }
 $lead = 8820*2
 $tail = 2205*2
@@ -29,7 +29,7 @@ $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().Comput
 if ($hash -ne 'D9F5C8A26276192ECE6ED3075A1351E97E1537226AEECF988A7D144918C40A8C') { throw 'Unexpected board sound recording' }
 $previousEnergy = -1.0
 foreach ($gain in 0, 50, 100, 200, 400) {
-    $wave = [CodexLan.SpeakerAudio]::BoardChimeWave($gain)
+    $wave = [OfficeChat.BoardSounds]::Wave('fart',$gain)
     $energy = 0.0
     for ($i=44; $i -lt $wave.Length; $i+=2) {
         $sample = [double][BitConverter]::ToInt16($wave,$i)
@@ -39,6 +39,19 @@ foreach ($gain in 0, 50, 100, 200, 400) {
     if (($gain -eq 0 -and $energy -ne 0) -or $energy -le $previousEnergy) { throw "Incorrect gain at $gain%" }
     $previousEnergy = $energy
 }
+$hashes = @{}
+foreach ($id in 'bell','pulse','rise','mute') {
+    $wave = [OfficeChat.BoardSounds]::Wave($id,200)
+    $digest = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($wave))
+    if ($hashes[$digest]) { throw "Duplicate preset $id" }
+    $hashes[$digest] = $true
+    $nonzero = $false
+    for ($i=44; $i -lt $wave.Length; $i+=2) {
+        if ([BitConverter]::ToInt16($wave,$i) -ne 0) { $nonzero=$true; break }
+    }
+    if ($nonzero -ne ($id -ne 'mute') -or $wave.Length -gt 88244) { throw "Unexpected sound preset $id" }
+}
+Assert-Throws { [OfficeChat.BoardSounds]::Wave('unsupported',200) } 'Unknown board sound'
 $devices = [CodexLan.SpeakerAudio]::Devices()
 $missingId = [guid]::NewGuid().ToString()
 $task = Start-SpeakerPlayback -EndpointId $missingId -Path $PSCommandPath

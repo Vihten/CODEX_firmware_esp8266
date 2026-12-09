@@ -22,6 +22,10 @@ try {
     $psDll = Join-Path $env:SystemRoot 'Microsoft.NET/assembly/GAC_MSIL/System.Management.Automation/v4.0_3.0.0.0__31bf3856ad364e35/System.Management.Automation.dll'
     $refs += "/reference:$psDll"
     $files = @('Program.cs','MaterialIcons.cs','Motion.cs','AeroTheme.cs','AeroCaption.cs','Common.cs','Composer.cs','BoardSettings.cs','Typing.cs','EmojiPicker.cs','Journal.cs','InlineImages.cs','Conversation.cs','TransferIndicator.cs','OfficeMap.cs','Avatars.cs','Reactions.cs','Replies.cs','ColorEmojiInput.cs','ClipboardAttachments.cs','ClipboardPreview.cs','Urgent.cs','Effects.cs','UploadAnim.cs','LiquidDrop.cs') | ForEach-Object { (Get-Item -LiteralPath (Join-Path $PSScriptRoot $_)).FullName }
+    . (Join-Path $source 'agent_chat_audio.ps1')
+    $soundSource = Join-Path $temp 'BoardSounds.cs'
+    [IO.File]::WriteAllText($soundSource,(Get-AgentBoardSoundsSource))
+    $files += $soundSource
     $bridge = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'Bridge.ps1'))
     $errors = $null
     [void][Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'Bridge.ps1'),[ref]$null,[ref]$errors)
@@ -50,6 +54,6 @@ try {
     $utf8 = [Text.UTF8Encoding]::new($true)
     Write-AgentDurable (Join-Path $out 'agent_chat_ui.ps1') ([byte[]]($utf8.GetPreamble() + $utf8.GetBytes($wrapper)))
 } finally {
-    foreach ($name in 'office-chat.ico','OfficeChat.exe','OfficeChat.pdb') { [IO.File]::Delete((Join-Path $temp $name)) }
+    foreach ($name in 'office-chat.ico','OfficeChat.exe','OfficeChat.pdb','BoardSounds.cs') { [IO.File]::Delete((Join-Path $temp $name)) }
     [IO.Directory]::Delete($temp)
 }

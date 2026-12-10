@@ -415,6 +415,53 @@ function Sync-ChatTrust($Root,$Context) {
     $Context.Bindings = $bindings
 }
 
+function Update-ChatCertificateContinuity($Root,$Context) {
+    if (!$Context.Peer.PSObject.Methods['Observations']) { return }
+    $changes = @($Context.Peer.Observations() | Where-Object { $_.reason -ceq 'key-changed' -and $_.age_ms -lt 16000 })
+    foreach ($peer in (Get-ChatPeerRoster $Context.Peer)) {
+        $binding = $Context.Bindings[$peer.id]
+        if (!$binding -or $binding.fingerprint -cne $peer.pin) { continue }
+        $newPin = $binding.fingerprint
+        $key = $binding.certificate_key
+        $expires = $binding.certificate_expires
+        if ($peer.online -and $peer.certificate_key -cmatch '\A[0-9a-fA-F]{64}\z' -and !$key) {
+            $key = $peer.certificate_key
+            $expires = $peer.certificate_expires
+        } elseif (!$peer.online -and $key -cmatch '\A[0-9a-fA-F]{64}\z' -and $expires -is [long]) {
+            # Only a signed announcement using the previously authenticated RSA key
+            # can advance the certificate. Ignore older certificates and ambiguity.
+            $offers = @($changes | Where-Object {
+                $_.id -ceq $peer.id -and $_.name -ceq $binding.name -and $_.certificate_key -ceq $key -and
+                $_.certificate_expires -gt $expires -and $_.replacement_pin -cne $Context.Peer.Pin -and
+                (Test-ChatPeerFields $_.id $_.name $_.replacement_pin)
+            } | Group-Object replacement_pin)
+            if ($offers.Count -eq 1) {
+                $offer = $offers[0].Group[0]
+                $newPin = $offer.replacement_pin
+                $expires = $offer.certificate_expires
+            }
+        }
+        if ($newPin -ceq $binding.fingerprint -and $key -ceq $binding.certificate_key) { continue }
+        $stage = Join-Path $Root 'wpf-pending'
+        $lockPath = Join-Path $stage 'writer.lock'
+        $lock = $null
+        try {
+            Assert-AgentPlainPath $lockPath
+            [void][IO.Directory]::CreateDirectory($stage)
+            $lock = [IO.File]::Open($lockPath,'OpenOrCreate','ReadWrite','None')
+            $state = Get-ChatTrustState (Join-Path $Root 'trusted') $Context
+            $current = $state.Bindings[$peer.id]
+            if (!$current -or $current.name -cne $binding.name -or $current.fingerprint -cne $binding.fingerprint -or
+                $current.certificate_key -cne $binding.certificate_key -or $current.certificate_expires -ne $binding.certificate_expires -or
+                ($newPin -cne $current.fingerprint -and $state.Pins.ContainsKey($newPin))) { continue }
+            Write-ChatObject (Join-Path $Root "trusted/$($peer.id).json") @{id=$peer.id;name=$binding.name;
+                fingerprint=$newPin;certificate_key=$key;certificate_expires=$expires}
+        } catch [IO.IOException] {
+            # A local confirmation may hold the writer lock. Retry next cycle.
+        } finally { if ($lock) { $lock.Dispose() } }
+    }
+}
+
 # A stalled telemetry loop must stop advertising work. Only a monotonic deadline
 # crosses runspaces; the transport never reads a session transcript.
 function Set-ChatCometActivity($Session,[bool]$Working) {
@@ -1792,6 +1839,7 @@ function Send-ChatOutbox($Root,$Context) {
 function Invoke-ChatCycle($Root,$EndpointPath,$Context) {
     $Context.Root = $Root
     Sync-ChatTrust $Root $Context
+    Update-ChatCertificateContinuity $Root $Context
     Publish-ChatRoster $Root $Context $EndpointPath
     Send-ChatOutbox $Root $Context
     try { Remove-ChatOrphanAttachments $Root $Context } catch { }

@@ -52,6 +52,8 @@ public sealed class PeerWireV1 : IDisposable {
 
     public sealed class Row {
         public string id, name, pin, address;
+        public string certificate_key;
+        public long certificate_expires;
         public int port;
         public string avatar_style, avatar_palette;
         public string contact_utc, agent_version, last_error;
@@ -61,11 +63,13 @@ public sealed class PeerWireV1 : IDisposable {
     // Diagnostics only. Claimed fields of rejected beacons are unverified and never
     // influence trust, routing or delivery.
     public sealed class DiagRow {
-        public string id, name, address, reason, detail, replacement_pin;
+        public string id, name, address, reason, detail, replacement_pin, certificate_key;
+        public long certificate_expires;
         public long skew_ms, age_ms, count;
     }
     sealed class Observation {
-        public string Id, Name, Address, Reason, Detail, ReplacementPin;
+        public string Id, Name, Address, Reason, Detail, ReplacementPin, CertificateKey;
+        public long CertificateExpires;
         public long SkewMs, Count;
         public readonly Stopwatch Age = Stopwatch.StartNew();
     }
@@ -74,7 +78,8 @@ public sealed class PeerWireV1 : IDisposable {
     readonly Dictionary<string, Observation> observations = new Dictionary<string, Observation>();
     readonly Dictionary<string, Observation> sendErrors = new Dictionary<string, Observation>();
     void Note(Dictionary<string, Observation> table, string key, string claimedId, string claimedName,
-              IPAddress address, string reason, string detail, long skewMs, string replacementPin = null) {
+              IPAddress address, string reason, string detail, long skewMs, string replacementPin = null,
+              string certificateKey = null, long certificateExpires = 0) {
         if (table == sendErrors && reason != "ok") {
             lock (gate) {
                 Binding b;
@@ -95,20 +100,25 @@ public sealed class PeerWireV1 : IDisposable {
             o.Address = address == null ? null : address.ToString();
             o.Reason = reason; o.Detail = detail; o.SkewMs = skewMs;
             o.ReplacementPin = replacementPin;
+            o.CertificateKey = certificateKey;
+            o.CertificateExpires = certificateExpires;
             o.Count++;
             o.Age.Restart();
         }
     }
-    void NoteBeacon(string[] p, IPAddress source, string reason, string detail = null, long skewMs = 0, string replacementPin = null) {
+    void NoteBeacon(string[] p, IPAddress source, string reason, string detail = null, long skewMs = 0,
+                    string replacementPin = null, string certificateKey = null, long certificateExpires = 0) {
         string claimed = p != null && p.Length > 1 && ValidId(p[1]) ? p[1] : null;
         string claimedName = null;
         try { if (p != null && p.Length > 2) claimedName = Decode(p[2]); } catch (Exception) { }
         if (claimedName != null && (claimedName.Length > 128 || claimedName.Any(Char.IsControl))) claimedName = null;
-        Note(observations, (claimed ?? "?") + "@" + source, claimed, claimedName, source, reason, detail, skewMs, replacementPin);
+        Note(observations, (claimed ?? "?") + "@" + source, claimed, claimedName, source, reason, detail, skewMs,
+             replacementPin,certificateKey,certificateExpires);
     }
     static DiagRow[] Snapshot(Dictionary<string, Observation> table) {
         return table.Values.OrderBy(x => x.Id).ThenBy(x => x.Address).Select(x => new DiagRow {
             id=x.Id, name=x.Name, address=x.Address, reason=x.Reason, detail=x.Detail, replacement_pin=x.ReplacementPin,
+            certificate_key=x.CertificateKey, certificate_expires=x.CertificateExpires,
             skew_ms=x.SkewMs, age_ms=x.Age.ElapsedMilliseconds, count=x.Count }).ToArray();
     }
     public DiagRow[] Observations() { lock (diagGate) return Snapshot(observations); }
@@ -130,6 +140,8 @@ public sealed class PeerWireV1 : IDisposable {
     }
     sealed class Location {
         public string Id, Name, Pin;
+        public string CertificateKey;
+        public long CertificateExpires;
         public IPEndPoint Endpoint;
         public long Stamp, AiClockStamp;
         public readonly Stopwatch Age = Stopwatch.StartNew();
@@ -353,12 +365,16 @@ public sealed class PeerWireV1 : IDisposable {
     public void SetAiWorking(bool working) { localAiWorking = working; }
 
     public Row[] Roster() {
-        lock (gate) return trust.Select(x => new Row {id=x.Key, name=x.Value.Name, pin=x.Value.Pin,
+        lock (gate) return trust.Select(x => {
+            Location loc = Find(x.Key,x.Value);
+            return new Row {id=x.Key, name=x.Value.Name, pin=x.Value.Pin,
+            certificate_key=loc == null ? null : loc.CertificateKey, certificate_expires=loc == null ? 0 : loc.CertificateExpires,
             ai_working=x.Value.AiUntil>aiClock.ElapsedMilliseconds,
             avatar_style=x.Value.AvatarStyle, avatar_palette=x.Value.AvatarPalette,
             contact_utc=x.Value.Contact, agent_version=x.Value.Release, file_capable=x.Value.Files, file2_capable=x.Value.Files2, last_error=x.Value.LastError,
             address=x.Value.Route == null ? null : x.Value.Route.ToString(), port=x.Value.RoutePort,
-            online=ReachableEndpoint(x.Key,x.Value)!=null}).ToArray();
+            online=ReachableEndpoint(x.Key,x.Value)!=null};
+        }).ToArray();
     }
     public Row[] Candidates() {
         lock (gate) return locations.Values.Where(Fresh).Where(x => !trust.ContainsKey(x.Id) && locations.Values.Count(y => y.Id == x.Id && Fresh(y)) == 1).Select(x => new Row {
@@ -442,6 +458,9 @@ public sealed class PeerWireV1 : IDisposable {
                     return;
                 }
             }
+            // RSA public-key bytes are independent of the enclosing certificate.
+            string certificateKey = info || avatar || ai ? null : Digest(remote.GetPublicKey());
+            long certificateExpires = remote.NotAfter.ToUniversalTime().Ticks;
             bool reply;
             string rejected = null, detail = null;
             lock (gate) {
@@ -517,11 +536,14 @@ public sealed class PeerWireV1 : IDisposable {
                         }
                     }
                     locations[pin] = new Location {Id=p[1],Name=displayName,Pin=pin,
+                        CertificateKey=certificateKey,CertificateExpires=certificateExpires,
                         Endpoint=new IPEndPoint(source.Address,port),Stamp=stamp,AiClockStamp=aiClockStamp};
                     reply = !terminal && ReserveReply(pin);
                 } else reply = false;
             }
-            NoteBeacon(p, source.Address, rejected ?? "ok", detail, stamp-now,rejected == "key-changed" ? pin : null);
+            bool changedKey = rejected == "key-changed";
+            NoteBeacon(p, source.Address, rejected ?? "ok", detail, stamp-now,changedKey ? pin : null,
+                       changedKey ? certificateKey : null,changedKey ? certificateExpires : 0);
             if (reply) Announce(Beacon(true),source.Address);
         }
     }

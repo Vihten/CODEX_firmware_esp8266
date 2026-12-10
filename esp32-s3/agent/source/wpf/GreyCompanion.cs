@@ -154,6 +154,21 @@ namespace OfficeChat {
             host.Children.Add(layer);
         }
 
+        // Motion is drawn on the display's own frames: a timer asked for 16 ms delivers an uneven 16/31.
+        // The hook keeps WPF rendering continuously, so it is only held while something travels.
+        bool greyFast;
+        void SetGreyFast(bool fast) {
+            if (greyFast==fast) return;
+            greyFast=fast;
+            if (fast) CompositionTarget.Rendering+=GreyFrame; else CompositionTarget.Rendering-=GreyFrame;
+        }
+        void GreyFrame(object sender,EventArgs args) {
+            if (greyTimer==null || !greyTimer.IsEnabled || greyActive==null) return;
+            double seconds=greyTime.Elapsed.TotalSeconds;
+            if (seconds-greyLast<.012) return; // one step per frame, also on faster displays
+            RenderGreyPose(seconds);
+        }
+
         void GreyPreferencesChanged(object sender,PropertyChangedEventArgs args) { SelectGreySurface(); }
 
         void SelectGreySurface() {
@@ -190,6 +205,7 @@ namespace OfficeChat {
             if (best!=null) RenderGreyPose(greyTime.Elapsed.TotalSeconds);
             else if (greyHomePortrait!=null) greyHomePortrait.Visibility=Visibility.Visible;
             if (greyTimer!=null) greyTimer.IsEnabled=greyMotion;
+            if (!greyMotion) SetGreyFast(false);
         }
 
         // Incoming messages wake Grey or send him over to sit on the new bubble.
@@ -273,7 +289,7 @@ namespace OfficeChat {
                 ApplyGreyFrame("rest",.5,false,0,0,0);
                 return;
             }
-            double dt=greyLast<0 ? 0 : GreyClamp(seconds-greyLast,0,.1);
+            double dt=greyLast<0 ? 0 : GreyClamp(seconds-greyLast,0,.15);
             greyLast=seconds;
             greyClock+=dt;
             if (!greyPlaced) { if (greyHeld) greyPlaced=true; else PlaceGrey(); }
@@ -288,14 +304,17 @@ namespace OfficeChat {
             string pose; double phase;
             GreyPoseNow(out pose,out phase);
             ApplyGreyFrame(pose,phase,greyRight,greyLook,greyHearts,greyClock);
-            bool busy=greyMove!=null || greyAct=="swat" || greyAct=="stretch" || greyAct=="catch" || greyAct=="land" || greyHearts>0 || greyPointerIn ||
+            bool busy=greyMove!=null || greyAct=="swat" || greyAct=="stretch" || greyAct=="catch" || greyAct=="land" || greyHearts>0 ||
+                greyPointerIn && (greyPointer-GreyHead()).Length<170 ||
                 greyAct=="eat" || greyAct=="beg" || greyAct=="wiggle" || greyAct=="roll" || greyAct=="peek" || greyAct=="emerge";
             foreach (var snack in greySnacks) if (!snack.Landed) { busy=true; break; }
             // Anything that travels is drawn at display rate; a cat sitting still needs far less.
             double ms=greyHeld || greyHandSnack!=null ? 16 : greyAtDesk ? 250 : busy ? 16 : greyAct=="sleep" || greyAct=="loaf" ? 80 : 33;
             // A chat left in the background still lives, just at a calmer frame rate.
             if (!greyActive.Owner.IsActive && !greyPointerIn) ms=Math.Max(ms,greyMove!=null ? 66 : 125);
-            var interval=TimeSpan.FromMilliseconds(ms);
+            // At display rate the timer only stands by in case frames stop coming.
+            SetGreyFast(ms<=16);
+            var interval=TimeSpan.FromMilliseconds(greyFast ? 100 : ms);
             if (greyTimer.Interval!=interval) greyTimer.Interval=interval;
         }
 
@@ -408,6 +427,8 @@ namespace OfficeChat {
                 if (border==null || !GreySolid(border.Background) || border.CornerRadius.TopLeft+border.CornerRadius.TopRight<=0) continue;
                 var box=GreyBounds(element);
                 if (box.IsEmpty || box.Width<width*.6 || box.Height<14) continue;
+                // Messages scrolled far out of view take no part; a long history must not crowd out the visible ones.
+                if (box.Bottom<stage.Top-240 || box.Top>stage.Bottom+240) continue;
                 if (box.Width*box.Height>stage.Width*stage.Height*.55) continue;
                 boxes.Add(new KeyValuePair<FrameworkElement,Rect>(element,box));
                 if (boxes.Count>160) break;

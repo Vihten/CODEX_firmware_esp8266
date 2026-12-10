@@ -123,8 +123,10 @@ try {
     $receiverBinding = @{id=$receiverId;name='Receiver';fingerprint=$receiver.Pin}
     $clientContext = @{Client=$senderId;Peer=$sender;Bindings=@{$receiverId=$receiverBinding};Online=@{$receiverId=$true}}
     Wait-Fixture { (Get-ChatPeerRoster $sender).online } 'GIF configuration owner was not reachable'
-    Update-ChatSharedGiphy $senderRoot $clientContext
-    Wait-Fixture { Update-ChatSharedGiphy $senderRoot $clientContext; (Read-ChatGiphyConfig $senderRoot).key -ceq $testKey } 'Approved peer did not receive the GIF key'
+    Update-ChatSharedGiphy $senderRoot $clientContext -SkipSearchValidation
+    Wait-Fixture { Update-ChatSharedGiphy $senderRoot $clientContext -SkipSearchValidation; (Read-ChatGiphyConfig $senderRoot).key -ceq $testKey } 'Approved peer did not receive the GIF key'
+    Update-ChatSharedGiphy $senderRoot $clientContext -SkipSearchValidation
+    Wait-Fixture { @($receiver.SharedGiphyStatus() | Where-Object { $_.id -ceq $senderId -and $_.status -ceq 'saved' }).Count -eq 1 } 'The owner did not receive the durable-storage acknowledgement'
     $protected = [IO.File]::ReadAllBytes((Join-Path $senderRoot 'giphy-managed.bin'))
     if ([Text.Encoding]::UTF8.GetString($protected).Contains($testKey)) { throw 'GIF key was stored in clear text' }
     $denied = $false
@@ -136,8 +138,11 @@ try {
     $context.GiphyClock = $null
     $clientContext.GiphyClock = $null
     Update-ChatSharedGiphy $receiverRoot $context
-    Update-ChatSharedGiphy $senderRoot $clientContext
-    Wait-Fixture { Update-ChatSharedGiphy $senderRoot $clientContext; (Read-ChatGiphyConfig $senderRoot).key -ceq '' } 'Approved peer did not clear the shared GIF key'
+    Wait-Fixture {
+        Update-ChatSharedGiphy $senderRoot $clientContext -SkipSearchValidation
+        if (!$clientContext.GiphyTask) { $clientContext.GiphyClock = $null }
+        (Read-ChatGiphyConfig $senderRoot).key -ceq ''
+    } 'Approved peer did not clear the shared GIF key'
     'PASS authorized GIPHY distribution, pinned source, encrypted cache and removal through direct mutual TLS'
 } finally {
     Stop-ChatPeerRuntime $sender

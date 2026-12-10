@@ -43,10 +43,14 @@ public sealed class PeerWireV1 : IDisposable {
     readonly HashSet<TcpClient> active = new HashSet<TcpClient>();
     volatile bool stopped;
     sealed class SharedGiphy {
-        public string Key;
+        public string Key, Revision;
         public HashSet<string> Recipients;
     }
     volatile SharedGiphy sharedGiphy;
+    public sealed class GiphyReceipt {
+        public string id, status, checked_utc;
+    }
+    readonly Dictionary<string,GiphyReceipt> giphyReceipts=new Dictionary<string,GiphyReceipt>();
     public volatile string AgentVersion;
     static bool ValidRelease(string value) { return value != null && Regex.IsMatch(value, @"\A(?:[0-9]{14}|-)\z"); }
     string Release { get { return ValidRelease(AgentVersion) ? AgentVersion : "-"; } }
@@ -1456,14 +1460,22 @@ public sealed class PeerWireV1 : IDisposable {
             var p = ReadFrame(tls);
             Require(p.Length>=4 && p[0]==Version && ValidId(p[2]) && p[3]==id, "Invalid recipient or frame");
             var sender = p[2];
-            if (p[1]=="GIPHY_CONFIG1") {
-                Require(p.Length==6,"Invalid GIF configuration request");
+            if (p[1]=="GIPHY_CONFIG1" || p[1]=="GIPHY_CONFIG2") {
+                bool status=p[1]=="GIPHY_CONFIG2";
+                Require(p.Length==(status ? 8 : 6),"Invalid GIF configuration request");
                 CheckUuid(p[4]);
-                var config=sharedGiphy;
                 string senderPin=Fingerprint(tls.RemoteCertificate);
-                lock (gate) Require(AssertBinding(sender,senderPin)==Decode(p[5]) && config!=null &&
-                    config.Recipients.Contains(sender+"/"+senderPin),"GIF configuration unavailable");
-                Frame(tls,Version,"GIPHY_CONFIG1_ACK",id,sender,p[4],config.Key.Length==0 ? "-" : config.Key);
+                SharedGiphy config;
+                lock (gate) {
+                    config=sharedGiphy;
+                    Require(AssertBinding(sender,senderPin)==Decode(p[5]) && config!=null &&
+                        config.Recipients.Contains(sender+"/"+senderPin),"GIF configuration unavailable");
+                    if (status && p[6]==config.Revision && ValidGiphyStatus(p[7]))
+                        giphyReceipts[sender+"/"+senderPin]=new GiphyReceipt {id=sender,status=p[7],checked_utc=DateTime.UtcNow.ToString("o")};
+                }
+                string key=config.Key.Length==0 ? "-" : config.Key;
+                if (status) Frame(tls,Version,"GIPHY_CONFIG2_ACK",id,sender,p[4],key,config.Revision);
+                else Frame(tls,Version,"GIPHY_CONFIG1_ACK",id,sender,p[4],key);
                 return;
             }
             if (p[1]=="INFO1" || p[1]=="INFO2") {
@@ -1703,15 +1715,65 @@ public sealed class PeerWireV1 : IDisposable {
     static bool ValidGiphyKey(string key) {
         return key!=null && Regex.IsMatch(key,@"\A[A-Za-z0-9_-]{12,128}\z");
     }
-    public void SetSharedGiphy(string key,string[] recipients) {
-        if (key==null) { sharedGiphy=null; return; }
-        Require(key.Length==0 || ValidGiphyKey(key),"Invalid GIF configuration");
-        sharedGiphy=new SharedGiphy {Key=key,Recipients=new HashSet<string>(recipients,StringComparer.Ordinal)};
+    static bool ValidGiphyStatus(string value) {
+        return value=="ready" || value=="api-error" || value=="no-preview" || value=="saved" || value=="off";
+    }
+    static bool ValidGiphyRevision(string value) {
+        return value!=null && Regex.IsMatch(value,@"\A[0-9a-f]{32}\z");
+    }
+    public void SetSharedGiphy(string key,string[] recipients,string revision) {
+        lock (gate) {
+            if (key==null) { sharedGiphy=null; giphyReceipts.Clear(); return; }
+            Require(ValidGiphyRevision(revision) && (key.Length==0 || ValidGiphyKey(key)),"Invalid GIF configuration");
+            if (sharedGiphy==null || sharedGiphy.Revision!=revision) giphyReceipts.Clear();
+            sharedGiphy=new SharedGiphy {Key=key,Revision=revision,Recipients=new HashSet<string>(recipients,StringComparer.Ordinal)};
+        }
+    }
+    public GiphyReceipt[] SharedGiphyStatus() {
+        lock (gate) return sharedGiphy==null ? new GiphyReceipt[0] :
+            giphyReceipts.Where(x=>sharedGiphy.Recipients.Contains(x.Key)).Select(x=>x.Value).OrderBy(x=>x.id).ToArray();
     }
     public Task<string> RequestSharedGiphy(string recipient,string pin) {
         return Task.Run(() => {
             IPAddress target;
             return Exchange(recipient,Guid.NewGuid().ToString(),null,out target,"GIPHY_CONFIG1",null,pin,2000);
+        });
+    }
+    public Task<string> RequestSharedGiphyStatus(string recipient,string pin,string revision,string status) {
+        string feedback=ValidGiphyRevision(revision) && ValidGiphyStatus(status) ? revision+"|"+status : "-|-";
+        return Task.Run(() => {
+            IPAddress target;
+            return Exchange(recipient,Guid.NewGuid().ToString(),feedback,out target,"GIPHY_CONFIG2",null,pin,2500);
+        });
+    }
+    public static Task<string> CheckSharedGiphy(string key) {
+        return Task.Run(() => {
+            if (!ValidGiphyKey(key)) return "api-error";
+            try {
+                ServicePointManager.SecurityProtocol|=SecurityProtocolType.Tls12;
+                var request=(HttpWebRequest)WebRequest.Create("https://api.giphy.com/v1/gifs/search?api_key="+
+                    Uri.EscapeDataString(key)+"&q=cat&limit=1&rating=pg-13&lang=uk&bundle=messaging_non_clips");
+                request.AllowAutoRedirect=false;
+                request.Timeout=6000; request.ReadWriteTimeout=5000;
+                using (var response=request.GetResponse())
+                using (var reader=new StreamReader(response.GetResponseStream(),Utf8)) {
+                    var payload=new JavaScriptSerializer().DeserializeObject(reader.ReadToEnd()) as Dictionary<string,object>;
+                    object records, images, rendition, raw;
+                    if (payload==null || !payload.TryGetValue("data",out records)) return "no-preview";
+                    var gifs=records as object[];
+                    var gif=gifs==null ? null : gifs.FirstOrDefault() as Dictionary<string,object>;
+                    if (gif==null || !gif.TryGetValue("images",out images)) return "no-preview";
+                    var variants=images as Dictionary<string,object>;
+                    foreach (var name in new[]{"fixed_width_small","fixed_width","downsized","original"}) {
+                        if (variants==null || !variants.TryGetValue(name,out rendition)) continue;
+                        var fields=rendition as Dictionary<string,object>;
+                        Uri media;
+                        if (fields!=null && fields.TryGetValue("url",out raw) && Uri.TryCreate(raw as string,UriKind.Absolute,out media) &&
+                            media.Scheme=="https" && media.Host.EndsWith(".giphy.com",StringComparison.OrdinalIgnoreCase)) return "ready";
+                    }
+                    return "no-preview";
+                }
+            } catch (Exception) { return "api-error"; }
         });
     }
     public string SendBoardNotice(string recipient,string pin,string uuid,string body) {
@@ -1782,14 +1844,19 @@ public sealed class PeerWireV1 : IDisposable {
                         string pin = Fingerprint(tls.RemoteCertificate);
                         lock (gate) AssertBinding(recipient,pin);
                         Require(selectedPin==null || selectedPin==pin,"Selected peer certificate changed");
-                        if (op=="GIPHY_CONFIG1") {
+                        if (op=="GIPHY_CONFIG1" || op=="GIPHY_CONFIG2") {
                             Require(selectedPin!=null,"GIF configuration requires a pinned source");
-                            Frame(tls,Version,op,id,recipient,uuid,B64(name));
+                            bool status=op=="GIPHY_CONFIG2";
+                            if (status) {
+                                var feedback=body.Split('|');
+                                Frame(tls,Version,op,id,recipient,uuid,B64(name),feedback[0],feedback[1]);
+                            } else Frame(tls,Version,op,id,recipient,uuid,B64(name));
                             var reply=ReadFrame(tls);
-                            Require(reply.Length==6 && reply[0]==Version && reply[1]=="GIPHY_CONFIG1_ACK" &&
+                            Require(reply.Length==(status ? 7 : 6) && reply[0]==Version && reply[1]==op+"_ACK" &&
                                 reply[2]==recipient && reply[3]==id && reply[4]==uuid &&
-                                (reply[5]=="-" || ValidGiphyKey(reply[5])),"Invalid GIF configuration reply");
+                                (reply[5]=="-" || ValidGiphyKey(reply[5])) && (!status || ValidGiphyRevision(reply[6])),"Invalid GIF configuration reply");
                             lock (gate) AssertBinding(recipient,pin);
+                            if (status) return reply[6]+"|"+(reply[5]=="-" ? "" : reply[5]);
                             return reply[5]=="-" ? "" : reply[5];
                         }
                         if (op=="READ1" || op=="TYPING1" || op=="SIGNAL_INFO1") {

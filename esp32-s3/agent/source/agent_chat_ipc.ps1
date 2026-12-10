@@ -70,40 +70,66 @@ function Read-ChatGiphyConfig($Root) {
     finally { [Array]::Clear($bytes,0,$bytes.Length) }
 }
 
-function Write-ChatGiphyConfig($Root,[string]$Key,[string[]]$Recipients=@(),[switch]$Personal) {
+function Write-ChatGiphyConfig($Root,[string]$Key,[string[]]$Recipients=@(),[switch]$Personal,
+                               [string]$Revision=[guid]::NewGuid().ToString('N')) {
     if ($Key.Length -and !(Test-ChatGiphyKey $Key)) { throw 'Некоректний формат ключа GIPHY.' }
     $path = Join-Path $Root $(if ($Personal) { 'giphy-personal.bin' } else { 'giphy-managed.bin' })
     Assert-AgentPlainPath $path
     Add-Type -AssemblyName System.Security
     $entropy = $chatUtf8.GetBytes('OfficeChat GIPHY LAN v1')
-    $bytes = $chatUtf8.GetBytes((ConvertTo-Json -InputObject @{key=$Key;recipients=$Recipients} -Compress))
+    $bytes = $chatUtf8.GetBytes((ConvertTo-Json -InputObject @{key=$Key;recipients=$Recipients;revision=$Revision} -Compress))
     try {
         Write-AgentDurable $path ([Security.Cryptography.ProtectedData]::Protect($bytes,$entropy,'CurrentUser'))
     } finally { [Array]::Clear($bytes,0,$bytes.Length) }
 }
 
-function Update-ChatSharedGiphy($Root,$Context) {
+function Update-ChatSharedGiphy($Root,$Context,[switch]$SkipSearchValidation) {
     if (!$Context.Peer.PSObject.Methods['SetSharedGiphy']) { return }
     if ($Context.Client -ceq $script:ChatGiphyOwnerId -and $Context.Peer.Pin -ceq $script:ChatGiphyOwnerPin) {
         if ($Context.GiphyClock -and $Context.GiphyClock.Elapsed.TotalSeconds -lt 5) { return }
         $Context.GiphyClock = [Diagnostics.Stopwatch]::StartNew()
         try { $config = Read-ChatGiphyConfig $Root } catch { $config = $null }
         if (!$config -or ($config.key -cne '' -and !(Test-ChatGiphyKey $config.key))) {
-            $Context.Peer.SetSharedGiphy([NullString]::Value,[string[]]@())
+            $Context.Peer.SetSharedGiphy([NullString]::Value,[string[]]@(),'')
             return
         }
         $recipients = [string[]]@($config.recipients | Where-Object { $_ -is [string] -and $_ -cmatch '\A[0-9A-F]{8}/[0-9A-F]{64}\z' })
-        $Context.Peer.SetSharedGiphy([string]$config.key,$recipients)
+        if ($config.revision -cnotmatch '\A[0-9a-f]{32}\z') {
+            $revision = [guid]::NewGuid().ToString('N')
+            Write-ChatGiphyConfig $Root $config.key $recipients -Revision $revision
+        } else { $revision = $config.revision }
+        $Context.Peer.SetSharedGiphy([string]$config.key,$recipients,$revision)
+        $statusJson = ConvertTo-Json -InputObject @{revision=$revision;peers=@($Context.Peer.SharedGiphyStatus())} -Depth 4 -Compress
+        if ($statusJson -cne $Context.GiphyStatusJson) {
+            Write-AgentDurable (Join-Path $Root 'giphy-status.json') ($chatUtf8.GetBytes($statusJson))
+            $Context.GiphyStatusJson = $statusJson
+        }
         return
+    }
+    if ($Context.GiphyTest -and $Context.GiphyTest.IsCompleted) {
+        $Context.GiphyStatus = $Context.GiphyTest.GetAwaiter().GetResult()
+        $Context.GiphyTest = $null
+        $Context.GiphyClock = $null
     }
     if ($Context.GiphyTask) {
         if (!$Context.GiphyTask.IsCompleted) { return }
         try {
-            $key = $Context.GiphyTask.GetAwaiter().GetResult()
+            $reply = $Context.GiphyTask.GetAwaiter().GetResult().Split([char[]]'|',2)
+            $revision = $reply[0]
+            $key = $reply[1]
             $owner = $Context.Bindings[$script:ChatGiphyOwnerId]
-            if ($owner.fingerprint -ceq $script:ChatGiphyOwnerPin -and ($key -ceq '' -or (Test-ChatGiphyKey $key))) {
+            if ($owner.fingerprint -ceq $script:ChatGiphyOwnerPin -and $revision -cmatch '\A[0-9a-f]{32}\z' -and
+                ($key -ceq '' -or (Test-ChatGiphyKey $key))) {
                 try { $current = Read-ChatGiphyConfig $Root } catch { $current = $null }
-                if (!$current -or $current.key -cne $key) { Write-ChatGiphyConfig $Root $key }
+                if (!$current -or $current.key -cne $key -or $current.revision -cne $revision) {
+                    Write-ChatGiphyConfig $Root $key -Revision $revision
+                }
+                if ($Context.GiphyRevision -cne $revision) {
+                    $Context.GiphyRevision = $revision
+                    $Context.GiphyStatus = if (!$key) { 'off' } else { 'saved' }
+                    if ($key -and !$SkipSearchValidation) { $Context.GiphyTest = [CodexLan.PeerWireV1]::CheckSharedGiphy($key) }
+                    else { $Context.GiphyClock = $null }
+                }
             }
         } catch { } finally { $Context.GiphyTask = $null }
         return
@@ -112,7 +138,8 @@ function Update-ChatSharedGiphy($Root,$Context) {
     $owner = $Context.Bindings[$script:ChatGiphyOwnerId]
     if ($owner.fingerprint -cne $script:ChatGiphyOwnerPin -or !$Context.Online[$script:ChatGiphyOwnerId]) { return }
     $Context.GiphyClock = [Diagnostics.Stopwatch]::StartNew()
-    $Context.GiphyTask = $Context.Peer.RequestSharedGiphy($script:ChatGiphyOwnerId,$script:ChatGiphyOwnerPin)
+    $Context.GiphyTask = $Context.Peer.RequestSharedGiphyStatus($script:ChatGiphyOwnerId,$script:ChatGiphyOwnerPin,
+        [string]$Context.GiphyRevision,[string]$Context.GiphyStatus)
 }
 
 function Initialize-ChatMailbox($Root) {

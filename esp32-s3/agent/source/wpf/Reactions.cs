@@ -520,7 +520,9 @@ namespace OfficeChat {
                         object rawImages, rawId, title;
                         if (!gif.TryGetValue("images",out rawImages) || !gif.TryGetValue("id",out rawId)) continue;
                         var images=rawImages as Dictionary<string,object>;
-                        string preview=GiphyUrl(images,"fixed_width_small"), full=GiphyUrl(images,"downsized");
+                        string preview=GiphyUrl(images,"fixed_width_small") ?? GiphyUrl(images,"fixed_width");
+                        string full=GiphyUrl(images,"downsized") ?? GiphyUrl(images,"fixed_width") ?? GiphyUrl(images,"original");
+                        if (preview==null) preview=full;
                         string id=Convert.ToString(rawId);
                         if (preview==null || full==null || !Regex.IsMatch(id,@"\A[A-Za-z0-9]{1,64}\z")) continue;
                         string text=gif.TryGetValue("title",out title) ? Convert.ToString(title) : "GIF";

@@ -489,17 +489,20 @@ function Get-WpfPeers {
     Assert-AgentPlainPath (Join-Path $MailboxRoot 'roster.json')
     $roster = Get-TrustRoster
     $listed = @{}
-    $list = @(foreach ($peer in (@($roster.replacements) + @($roster.candidates) + @($roster.agents))) {
+    $replacements = @($roster.replacements | Where-Object { Test-CanReplacePeer $roster $_ })
+    $list = @(foreach ($peer in ($replacements + @($roster.candidates) + @($roster.agents))) {
         if (!(Test-PeerIdentity $peer) -or $peer.id -ceq $roster.self_id) { continue }
+        $replace = Test-CanReplacePeer $roster $peer
+        if (!$replace -and $replacements.id -ccontains $peer.id) { continue }
         $key = "$($peer.id)/$($peer.fingerprint)"
         if ($listed.ContainsKey($key)) { continue }
         $listed[$key] = $true
-        $replace = Test-CanReplacePeer $roster $peer
         $approve = $replace -or (Test-CanApprovePeer $roster $peer)
         $trusted = (Test-WpfBoundPeer $peer) -and !(Test-CandidateConflict $roster $peer)
         $code = if ($approve -or $trusted) { Get-PeerComparisonCode $roster.self_fingerprint $peer.fingerprint }
-        @{id=$peer.id;name=$peer.name;fingerprint=$peer.fingerprint;code=[string]$code;can_approve=$approve;trusted=$trusted
-          old_fingerprint=$(if ($replace) { $peer.old_fingerprint })}
+        $row = @{id=$peer.id;name=$peer.name;fingerprint=$peer.fingerprint;code=[string]$code;can_approve=$approve;trusted=$trusted}
+        if ($replace) { $row.old_fingerprint = $peer.old_fingerprint }
+        $row
     })
     @{self_id=$roster.self_id;self_fingerprint=$roster.self_fingerprint;candidates=$list}
 }

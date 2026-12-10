@@ -1,5 +1,5 @@
 #requires -Version 5.1
-param([Parameter(Mandatory)][string]$PackageDirectory)
+param([Parameter(Mandatory)][string]$PackageDirectory,[switch]$LiveCommons)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName PresentationFramework,System.Web.Extensions
 $stage=[IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('office-gif-test-'+[guid]::NewGuid()))).FullName
@@ -19,6 +19,22 @@ try {
     $env:OFFICECHAT_GIPHY_KEY=$null
     $items=$type.GetMethod('FindBundledGifs',$flags).Invoke($null,@(''))
     if ($items.Count -ne 15) { throw 'Bundled GIF catalog is incomplete' }
+    $fileInfo=@{mime='image/gif';duration=1.2;size=100000;url='https://upload.wikimedia.org/wikipedia/commons/test.gif';
+        extmetadata=@{LicenseShortName=@{value='CC0'}}}
+    $static=@{}+$fileInfo
+    $static.Remove('duration')
+    $restricted=@{}+$fileInfo
+    $restricted.extmetadata=@{LicenseShortName=@{value='CC BY 4.0'}}
+    $foreign=@{}+$fileInfo
+    $foreign.url='https://example.com/wikipedia/commons/test.gif'
+    $json=@{query=@{pages=@(
+        @{pageid=1;title='File:Valid.gif';imageinfo=@($fileInfo)}
+        @{pageid=2;title='File:Static.gif';imageinfo=@($static)}
+        @{pageid=3;title='File:Byline required.gif';imageinfo=@($restricted)}
+        @{pageid=4;title='File:Foreign.gif';imageinfo=@($foreign)}
+    )}}|ConvertTo-Json -Depth 8 -Compress
+    $parsed=$type.GetMethod('ParseCommonsGifs',$flags).Invoke($null,@($json.psobject.BaseObject))
+    if ($parsed.Count -ne 1 -or $parsed[0].Title -cne 'Valid') { throw 'Commons search accepted an unsupported result' }
     foreach ($item in $items) {
         $preview=$type.GetMethod('PreviewBundledGif',$flags).Invoke($null,@($item))
         if ($preview.Frames.Count -lt 2) { throw "Invalid animation: $($item.Title)" }
@@ -46,21 +62,38 @@ try {
     $tiles=$stack.Children[2].Child.Content
     function Wait-Picker([scriptblock]$condition) {
         $timer=[Diagnostics.Stopwatch]::StartNew()
-        while ($timer.Elapsed.TotalSeconds -lt 8) {
+        while ($timer.Elapsed.TotalSeconds -lt 20) {
             [Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke([Action]{},'Background')
             if (& $condition) { return }
             Start-Sleep -Milliseconds 15
         }
         throw 'GIF picker timed out'
     }
-    Wait-Picker { $tiles.Children.Count -eq 15 -and @($tiles.Children | Where-Object {!$_.IsEnabled}).Count -eq 0 }
+    $labels=@($items | ForEach-Object Title)
+    Wait-Picker {
+        @($tiles.Children | Where-Object {$_.IsEnabled -and [Windows.Automation.AutomationProperties]::GetName($_) -cin $labels}).Count -eq 15
+    }
+    if ($LiveCommons) {
+        Wait-Picker { @($tiles.Children | Where-Object {$_.IsEnabled -and [Windows.Automation.AutomationProperties]::GetName($_) -ceq 'Dog galloping'}).Count -eq 1 }
+        $token=[Threading.CancellationToken]::None
+        $dogQuery=-join [char[]]@(0x441,0x43e,0x431,0x430,0x43a,0x430)
+        $found=$type.GetMethod('SearchCommonsGifs',$flags).Invoke($null,@($dogQuery,$token.psobject.BaseObject))
+        if ($found.Count -lt 1) { throw 'Live Commons search produced no animated GIFs' }
+        $actual=@($found | Where-Object Title -CEQ 'Dog galloping')[0]
+        if (!$actual) { throw 'Live search omitted the test GIF' }
+        $file=$type.GetMethod('SaveCommonsGif',$flags).Invoke($null,@($stage,$actual.psobject.BaseObject))
+        if (!(Test-Path -LiteralPath $file) -or [IO.Path]::GetExtension($file) -ne '.gif') { throw 'Commons GIF was not saved as an attachment' }
+    }
     $stack.Children[0].Child.Children[0].Text='rocket'
-    Wait-Picker { $tiles.Children.Count -eq 1 -and $tiles.Children[0].IsEnabled }
     $matchItem=@($items | Where-Object Id -CEQ 'rocket')[0]
-    if ([Windows.Automation.AutomationProperties]::GetName($tiles.Children[0]) -cne $matchItem.Title) { throw 'Search or keyboard label is wrong' }
+    Wait-Picker {
+        $local=@($tiles.Children | Where-Object {[Windows.Automation.AutomationProperties]::GetName($_) -cin $labels})
+        $local.Count -eq 1 -and $local[0].IsEnabled -and [Windows.Automation.AutomationProperties]::GetName($local[0]) -ceq $matchItem.Title
+    }
     $popup.IsOpen=$false
     Wait-Picker { $tiles.Children.Count -eq 0 }
-    'PASS 15 animated GIFs render without GIPHY, search filters tiles, files decode in history and popup releases previews'
+    'PASS GIF picker, attachment files, animated history and popup cleanup without GIPHY'
+    if ($LiveCommons) { 'PASS live Wikimedia Commons preview, Ukrainian search and GIF download without a key' }
 } finally {
     if ($popup) { $popup.IsOpen=$false }
     if ($window) { $window.Close() }

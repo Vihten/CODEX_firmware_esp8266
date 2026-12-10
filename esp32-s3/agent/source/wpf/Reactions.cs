@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -347,6 +348,9 @@ namespace OfficeChat {
             attribution.Click+=delegate { System.Diagnostics.Process.Start("https://googlefonts.github.io/noto-emoji-files/?view=docs"); };
             footer.Inlines.Add(attribution);
             var poweredByGiphy=new System.Windows.Documents.Run("  ·  Powered by GIPHY");
+            var commonsCredit=new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run("Wikimedia Commons"));
+            commonsCredit.Click+=delegate { System.Diagnostics.Process.Start("https://commons.wikimedia.org/"); };
+            var commonsSeparator=new System.Windows.Documents.Run("  ·  ");
             var stack=new StackPanel(); stack.Children.Add(searchShell); stack.Children.Add(status); stack.Children.Add(tray); stack.Children.Add(giphySettings); stack.Children.Add(footer);
             var layers=new Grid();
             layers.Children.Add(new Border {Height=34,VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(-4,-6,-4,0),CornerRadius=new CornerRadius(18,18,12,12),
@@ -360,7 +364,8 @@ namespace OfficeChat {
             var host=new Grid {Margin=new Thickness(14,12,14,18)}; host.Children.Add(frame);
             var popup=new Popup {Child=host,PlacementTarget=anchor,Placement=PlacementMode.Top,AllowsTransparency=true,StaysOpen=false,HorizontalOffset=-380};
             int generation=0;
-            Action<string,Func<GifFrames>,Func<string>> addTile=delegate(string title,Func<GifFrames> preview,Func<string> attachment) {
+            CancellationTokenSource commonsCancellation=null;
+            Action<string,Func<GifFrames>,Func<string>,int> addTile=delegate(string title,Func<GifFrames> preview,Func<string> attachment,int before) {
                 int mine=generation;
                 var tile=new Image {Height=68,Stretch=Stretch.Uniform,IsHitTestVisible=false};
                 var label=new TextBlock {Text=title,TextTrimming=TextTrimming.CharacterEllipsis,TextAlignment=TextAlignment.Center,FontSize=11,Foreground=Ink};
@@ -369,7 +374,8 @@ namespace OfficeChat {
                 var cell=new Button {Content=contents,Margin=new Thickness(3),Padding=new Thickness(3),Cursor=Cursors.Hand,
                     Background=Brushes.White,BorderBrush=opticalEdge,ToolTip=title,IsEnabled=false};
                 System.Windows.Automation.AutomationProperties.SetName(cell,title);
-                grid.Children.Add(cell);
+                if (before<0) grid.Children.Add(cell);
+                else grid.Children.Insert(before,cell);
                 GifFrames frames=null;
                 Action stop=delegate {
                     var timer=tile.Tag as DispatcherTimer;
@@ -382,8 +388,16 @@ namespace OfficeChat {
                 cell.LostKeyboardFocus+=delegate {if (!cell.IsMouseOver) stop();};
                 cell.Unloaded+=delegate {stop();};
                 Task.Run(preview).ContinueWith(task => {
-                    if (task.IsFaulted) { var error=task.Exception; return; }
-                    if (mine!=generation || !popup.IsOpen || task.Result==null || task.Result.Frames.Count==0) return;
+                    if (task.IsFaulted) { var error=task.Exception; }
+                    if (mine!=generation || !popup.IsOpen) return;
+                    if (task.Status!=TaskStatus.RanToCompletion || task.Result==null || task.Result.Frames.Count==0) {
+                        grid.Children.Remove(cell);
+                        if (grid.Children.Count==0) {
+                            status.Text="Не вдалося завантажити GIF.";
+                            status.Visibility=Visibility.Visible;
+                        }
+                        return;
+                    }
                     frames=task.Result;
                     tile.Source=frames.Frames[0];
                     cell.IsEnabled=true;
@@ -407,17 +421,47 @@ namespace OfficeChat {
             refresh=delegate {
                 string key=GiphyKey();
                 int mine=++generation;
+                if (commonsCancellation!=null) commonsCancellation.Cancel();
+                commonsCancellation=null;
                 giphySettings.Visibility=key.Length==0 ? Visibility.Visible : Visibility.Collapsed;
-                if (key.Length>0 && !footer.Inlines.Contains(poweredByGiphy)) footer.Inlines.Add(poweredByGiphy);
+                footer.Inlines.Remove(poweredByGiphy);
+                footer.Inlines.Remove(commonsCredit);
+                footer.Inlines.Remove(commonsSeparator);
+                if (key.Length>0) footer.Inlines.Add(poweredByGiphy);
+                else { footer.Inlines.Add(commonsSeparator); footer.Inlines.Add(commonsCredit); }
                 grid.Children.Clear();
                 string query=search.Text.Trim();
                 foreach (var gif in FindBundledGifs(query)) {
                     var item=gif;
-                    addTile(item.Title,()=>PreviewBundledGif(item),()=>SaveBundledGif(Root,item));
+                    addTile(item.Title,()=>PreviewBundledGif(item),()=>SaveBundledGif(Root,item),-1);
                 }
                 status.Visibility=grid.Children.Count==0 ? Visibility.Visible : Visibility.Collapsed;
-                status.Text=key.Length==0 ? "Нічого не знайдено в добірці." : "Шукаємо в GIPHY…";
-                if (key.Length==0) return;
+                if (key.Length==0) {
+                    status.Text=query.Length==1 ? "Введіть ще один символ." : "Шукаємо GIF…";
+                    if (query.Length==1) return;
+                    commonsCancellation=new CancellationTokenSource();
+                    var cancellation=commonsCancellation.Token;
+                    Task.Run(()=>SearchCommonsGifs(query,cancellation)).ContinueWith(task => {
+                        if (task.IsFaulted) { var error=task.Exception; }
+                        if (mine!=generation || !popup.IsOpen) return;
+                        if (task.Status!=TaskStatus.RanToCompletion) {
+                            if (grid.Children.Count==0) {
+                                status.Visibility=Visibility.Visible;
+                                status.Text="Пошук GIF недоступний. Спробуйте ще раз.";
+                            }
+                            return;
+                        }
+                        int index=0;
+                        foreach (var gif in task.Result) {
+                            var item=gif;
+                            addTile(item.Title,()=>PreviewCommonsGif(item,cancellation),()=>SaveCommonsGif(Root,item),index++);
+                        }
+                        status.Visibility=grid.Children.Count==0 ? Visibility.Visible : Visibility.Collapsed;
+                        status.Text="Нічого не знайдено. Спробуйте інший запит або англійську назву.";
+                    },TaskScheduler.FromCurrentSynchronizationContext());
+                    return;
+                }
+                status.Text="Шукаємо в GIPHY…";
                 string url=query.Length==0
                     ? "https://api.giphy.com/v1/gifs/trending?api_key="+Uri.EscapeDataString(key)+"&limit=24&rating=pg-13&bundle=messaging_non_clips"
                     : "https://api.giphy.com/v1/gifs/search?api_key="+Uri.EscapeDataString(key)+"&q="+Uri.EscapeDataString(query)+"&limit=24&rating=pg-13&lang=uk&bundle=messaging_non_clips";
@@ -446,7 +490,7 @@ namespace OfficeChat {
                         string text=gif.TryGetValue("title",out title) ? Convert.ToString(title) : "GIF";
                         addTile(String.IsNullOrWhiteSpace(text) ? "GIF" : text,
                             delegate { using (var stream=File.OpenRead(FetchGif(preview,"p-"+id))) return DecodeHistoryGif(stream,112); },
-                            ()=>FetchGif(full,"giphy-"+id));
+                            ()=>FetchGif(full,"giphy-"+id),-1);
                     }
                     status.Visibility=grid.Children.Count==0 ? Visibility.Visible : Visibility.Collapsed;
                     status.Text="Нічого не знайдено.";
@@ -459,7 +503,12 @@ namespace OfficeChat {
                 refresh();
             };
             popup.Opened+=delegate { refresh(); search.Focus(); if (Motion.Enabled) Motion.Appear(frame,0.9,0,12,new Point(0.9,1),Motion.Bubble,true,false); };
-            popup.Closed+=delegate { generation++; debounce.Stop(); grid.Children.Clear(); };
+            popup.Closed+=delegate {
+                generation++;
+                if (commonsCancellation!=null) commonsCancellation.Cancel();
+                commonsCancellation=null;
+                debounce.Stop(); grid.Children.Clear();
+            };
             return popup;
         }
 

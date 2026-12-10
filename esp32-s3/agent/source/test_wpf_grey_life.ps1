@@ -454,6 +454,17 @@ try {
     $null=Invoke-Chat GreyRelease @($far)
     for ($i=0;$i -lt 120;$i++) {Tick; Check ((Act) -cne 'eat') 'A full Grey kept eating'}
     Check ((Snacks).Count -eq 1) 'A full Grey still took the treat'
+    # A long history above must not crowd the visible messages out of his ledges.
+    for ($i=0;$i -lt 200;$i++) {
+        $old=[Windows.Controls.Border]::new()
+        $old.Width=220+($i*37 % 200); $old.Height=44+($i*13 % 40)
+        $old.Margin=[Windows.Thickness]::new(0,8,0,8); $old.HorizontalAlignment=@('Left','Right')[$i % 2]
+        $old.CornerRadius=[Windows.CornerRadius]::new(16); $old.Background=[Windows.Media.Brushes]::LightBlue
+        $feed.Children.Insert(0,$old)
+    }
+    Pump; (Field threadScroll).ScrollToBottom(); Pump
+    Invoke-Chat ScanGreyLedges; Tick
+    Check (@(@(Field greyLedges) | Where-Object Source).Count -ge 2) 'A long history left Grey without ledges on the visible messages'
     'PASS Grey roams bubble ledges within bounds, covers every activity, swats, purrs, wakes, reacts to messages, falls when a bubble goes, rolls, peeks, pounces, can be carried and takes treats from the pouch.'
 } finally {
     if ($window) {Set-Field composerExit $true; $window.Close()}

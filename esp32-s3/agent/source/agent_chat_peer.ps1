@@ -42,6 +42,11 @@ public sealed class PeerWireV1 : IDisposable {
     readonly Thread[] receivers = new Thread[4];
     readonly HashSet<TcpClient> active = new HashSet<TcpClient>();
     volatile bool stopped;
+    sealed class SharedGiphy {
+        public string Key;
+        public HashSet<string> Recipients;
+    }
+    volatile SharedGiphy sharedGiphy;
     public volatile string AgentVersion;
     static bool ValidRelease(string value) { return value != null && Regex.IsMatch(value, @"\A(?:[0-9]{14}|-)\z"); }
     string Release { get { return ValidRelease(AgentVersion) ? AgentVersion : "-"; } }
@@ -1451,6 +1456,16 @@ public sealed class PeerWireV1 : IDisposable {
             var p = ReadFrame(tls);
             Require(p.Length>=4 && p[0]==Version && ValidId(p[2]) && p[3]==id, "Invalid recipient or frame");
             var sender = p[2];
+            if (p[1]=="GIPHY_CONFIG1") {
+                Require(p.Length==6,"Invalid GIF configuration request");
+                CheckUuid(p[4]);
+                var config=sharedGiphy;
+                string senderPin=Fingerprint(tls.RemoteCertificate);
+                lock (gate) Require(AssertBinding(sender,senderPin)==Decode(p[5]) && config!=null &&
+                    config.Recipients.Contains(sender+"/"+senderPin),"GIF configuration unavailable");
+                Frame(tls,Version,"GIPHY_CONFIG1_ACK",id,sender,p[4],config.Key.Length==0 ? "-" : config.Key);
+                return;
+            }
             if (p[1]=="INFO1" || p[1]=="INFO2") {
                 Guid request;
                 Require(p.Length==6 && Guid.TryParseExact(p[4],"D",out request),"Invalid diagnostic query");
@@ -1685,6 +1700,20 @@ public sealed class PeerWireV1 : IDisposable {
         IPAddress target;
         return Exchange(recipient,Guid.NewGuid().ToString(),null,out target,"INFO1",null,pin,1500);
     }
+    static bool ValidGiphyKey(string key) {
+        return key!=null && Regex.IsMatch(key,@"\A[A-Za-z0-9_-]{12,128}\z");
+    }
+    public void SetSharedGiphy(string key,string[] recipients) {
+        if (key==null) { sharedGiphy=null; return; }
+        Require(key.Length==0 || ValidGiphyKey(key),"Invalid GIF configuration");
+        sharedGiphy=new SharedGiphy {Key=key,Recipients=new HashSet<string>(recipients,StringComparer.Ordinal)};
+    }
+    public Task<string> RequestSharedGiphy(string recipient,string pin) {
+        return Task.Run(() => {
+            IPAddress target;
+            return Exchange(recipient,Guid.NewGuid().ToString(),null,out target,"GIPHY_CONFIG1",null,pin,2000);
+        });
+    }
     public string SendBoardNotice(string recipient,string pin,string uuid,string body) {
         IPAddress target;
         return Exchange(recipient,uuid,body,out target,"SEND_BOARD_NOTICE",null,pin);
@@ -1753,6 +1782,16 @@ public sealed class PeerWireV1 : IDisposable {
                         string pin = Fingerprint(tls.RemoteCertificate);
                         lock (gate) AssertBinding(recipient,pin);
                         Require(selectedPin==null || selectedPin==pin,"Selected peer certificate changed");
+                        if (op=="GIPHY_CONFIG1") {
+                            Require(selectedPin!=null,"GIF configuration requires a pinned source");
+                            Frame(tls,Version,op,id,recipient,uuid,B64(name));
+                            var reply=ReadFrame(tls);
+                            Require(reply.Length==6 && reply[0]==Version && reply[1]=="GIPHY_CONFIG1_ACK" &&
+                                reply[2]==recipient && reply[3]==id && reply[4]==uuid &&
+                                (reply[5]=="-" || ValidGiphyKey(reply[5])),"Invalid GIF configuration reply");
+                            lock (gate) AssertBinding(recipient,pin);
+                            return reply[5]=="-" ? "" : reply[5];
+                        }
                         if (op=="READ1" || op=="TYPING1" || op=="SIGNAL_INFO1") {
                             Frame(tls,Version,op,id,recipient,uuid,B64(name));
                             var reply=ReadFrame(tls);

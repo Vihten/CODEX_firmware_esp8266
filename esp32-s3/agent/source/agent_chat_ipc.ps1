@@ -51,6 +51,70 @@ function Write-ChatObject($Path,$Value) {
     Write-AgentDurable $Path ($chatUtf8.GetBytes((ConvertTo-Json -InputObject $Value -Depth 5 -Compress)))
 }
 
+$script:ChatGiphyOwnerId = '5708924E'
+$script:ChatGiphyOwnerPin = '8A142280E4B952A39934B0F131D52BD5F6AE3D4744601DF8CC3990ED3755DDCE'
+
+function Test-ChatGiphyKey($Key) {
+    $Key -is [string] -and $Key -cmatch '\A[A-Za-z0-9_-]{12,128}\z'
+}
+
+function Read-ChatGiphyConfig($Root) {
+    $path = Join-Path $Root 'giphy-managed.bin'
+    Assert-AgentPlainPath $path
+    $file = [IO.FileInfo]::new($path)
+    if (!$file.Exists -or $file.Length -gt 16384) { return }
+    Add-Type -AssemblyName System.Security
+    $entropy = $chatUtf8.GetBytes('OfficeChat GIPHY LAN v1')
+    $bytes = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($path),$entropy,'CurrentUser')
+    try { return ($chatUtf8.GetString($bytes) | ConvertFrom-Json -ErrorAction Stop) }
+    finally { [Array]::Clear($bytes,0,$bytes.Length) }
+}
+
+function Write-ChatGiphyConfig($Root,[string]$Key,[string[]]$Recipients=@(),[switch]$Personal) {
+    if ($Key.Length -and !(Test-ChatGiphyKey $Key)) { throw 'Некоректний формат ключа GIPHY.' }
+    $path = Join-Path $Root $(if ($Personal) { 'giphy-personal.bin' } else { 'giphy-managed.bin' })
+    Assert-AgentPlainPath $path
+    Add-Type -AssemblyName System.Security
+    $entropy = $chatUtf8.GetBytes('OfficeChat GIPHY LAN v1')
+    $bytes = $chatUtf8.GetBytes((ConvertTo-Json -InputObject @{key=$Key;recipients=$Recipients} -Compress))
+    try {
+        Write-AgentDurable $path ([Security.Cryptography.ProtectedData]::Protect($bytes,$entropy,'CurrentUser'))
+    } finally { [Array]::Clear($bytes,0,$bytes.Length) }
+}
+
+function Update-ChatSharedGiphy($Root,$Context) {
+    if (!$Context.Peer.PSObject.Methods['SetSharedGiphy']) { return }
+    if ($Context.Client -ceq $script:ChatGiphyOwnerId -and $Context.Peer.Pin -ceq $script:ChatGiphyOwnerPin) {
+        if ($Context.GiphyClock -and $Context.GiphyClock.Elapsed.TotalSeconds -lt 5) { return }
+        $Context.GiphyClock = [Diagnostics.Stopwatch]::StartNew()
+        try { $config = Read-ChatGiphyConfig $Root } catch { $config = $null }
+        if (!$config -or ($config.key -cne '' -and !(Test-ChatGiphyKey $config.key))) {
+            $Context.Peer.SetSharedGiphy([NullString]::Value,[string[]]@())
+            return
+        }
+        $recipients = [string[]]@($config.recipients | Where-Object { $_ -is [string] -and $_ -cmatch '\A[0-9A-F]{8}/[0-9A-F]{64}\z' })
+        $Context.Peer.SetSharedGiphy([string]$config.key,$recipients)
+        return
+    }
+    if ($Context.GiphyTask) {
+        if (!$Context.GiphyTask.IsCompleted) { return }
+        try {
+            $key = $Context.GiphyTask.GetAwaiter().GetResult()
+            $owner = $Context.Bindings[$script:ChatGiphyOwnerId]
+            if ($owner.fingerprint -ceq $script:ChatGiphyOwnerPin -and ($key -ceq '' -or (Test-ChatGiphyKey $key))) {
+                try { $current = Read-ChatGiphyConfig $Root } catch { $current = $null }
+                if (!$current -or $current.key -cne $key) { Write-ChatGiphyConfig $Root $key }
+            }
+        } catch { } finally { $Context.GiphyTask = $null }
+        return
+    }
+    if ($Context.GiphyClock -and $Context.GiphyClock.Elapsed.TotalSeconds -lt 45) { return }
+    $owner = $Context.Bindings[$script:ChatGiphyOwnerId]
+    if ($owner.fingerprint -cne $script:ChatGiphyOwnerPin -or !$Context.Online[$script:ChatGiphyOwnerId]) { return }
+    $Context.GiphyClock = [Diagnostics.Stopwatch]::StartNew()
+    $Context.GiphyTask = $Context.Peer.RequestSharedGiphy($script:ChatGiphyOwnerId,$script:ChatGiphyOwnerPin)
+}
+
 function Initialize-ChatMailbox($Root) {
     Assert-AgentPlainPath $Root
     [void][IO.Directory]::CreateDirectory($Root)
@@ -1862,6 +1926,7 @@ function Invoke-ChatCycle($Root,$EndpointPath,$Context) {
     Sync-ChatTrust $Root $Context
     Update-ChatCertificateContinuity $Root $Context
     Publish-ChatRoster $Root $Context $EndpointPath
+    try { Update-ChatSharedGiphy $Root $Context } catch { }
     Send-ChatOutbox $Root $Context
     try { Remove-ChatOrphanAttachments $Root $Context } catch { }
     # Diagnostics are advisory and must never interrupt delivery.

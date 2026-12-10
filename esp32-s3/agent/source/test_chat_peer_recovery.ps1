@@ -106,6 +106,39 @@ try {
     $message = [guid]::NewGuid().ToString()
     if ((Send-ChatPeerMessage $receiver $senderId $message 'recovered') -cne $message) { throw 'Recovered peer could not receive a message' }
     'PASS two agents enrolled a recovery key, rejected an unrelated key, and resumed direct delivery after primary key replacement'
+
+    $script:ChatGiphyOwnerId = $receiverId
+    $script:ChatGiphyOwnerPin = $receiver.Pin
+    $testKey = [guid]::NewGuid().ToString('N')
+    Write-ChatGiphyConfig $receiverRoot $testKey
+    Update-ChatSharedGiphy $receiverRoot $context
+    $denied = $false
+    try { [void]$sender.RequestSharedGiphy($receiverId,$receiver.Pin).GetAwaiter().GetResult() }
+    catch { $denied = $true }
+    if (!$denied) { throw 'A mutually trusted peer received a GIF key without being on the recipient list' }
+
+    Write-ChatGiphyConfig $receiverRoot $testKey @("$senderId/$($sender.Pin)")
+    $context.GiphyClock = $null
+    Update-ChatSharedGiphy $receiverRoot $context
+    $receiverBinding = @{id=$receiverId;name='Receiver';fingerprint=$receiver.Pin}
+    $clientContext = @{Client=$senderId;Peer=$sender;Bindings=@{$receiverId=$receiverBinding};Online=@{$receiverId=$true}}
+    Wait-Fixture { (Get-ChatPeerRoster $sender).online } 'GIF configuration owner was not reachable'
+    Update-ChatSharedGiphy $senderRoot $clientContext
+    Wait-Fixture { Update-ChatSharedGiphy $senderRoot $clientContext; (Read-ChatGiphyConfig $senderRoot).key -ceq $testKey } 'Approved peer did not receive the GIF key'
+    $protected = [IO.File]::ReadAllBytes((Join-Path $senderRoot 'giphy-managed.bin'))
+    if ([Text.Encoding]::UTF8.GetString($protected).Contains($testKey)) { throw 'GIF key was stored in clear text' }
+    $denied = $false
+    try { [void]$sender.RequestSharedGiphy($receiverId,('AB'*32)).GetAwaiter().GetResult() }
+    catch { $denied = $true }
+    if (!$denied) { throw 'A GIF key was accepted from the wrong owner fingerprint' }
+
+    Write-ChatGiphyConfig $receiverRoot '' @("$senderId/$($sender.Pin)")
+    $context.GiphyClock = $null
+    $clientContext.GiphyClock = $null
+    Update-ChatSharedGiphy $receiverRoot $context
+    Update-ChatSharedGiphy $senderRoot $clientContext
+    Wait-Fixture { Update-ChatSharedGiphy $senderRoot $clientContext; (Read-ChatGiphyConfig $senderRoot).key -ceq '' } 'Approved peer did not clear the shared GIF key'
+    'PASS authorized GIPHY distribution, pinned source, encrypted cache and removal through direct mutual TLS'
 } finally {
     Stop-ChatPeerRuntime $sender
     Stop-ChatPeerRuntime $receiver

@@ -507,6 +507,51 @@ function Get-WpfPeers {
     @{self_id=$roster.self_id;self_fingerprint=$roster.self_fingerprint;candidates=$list}
 }
 
+function Get-WpfGiphyOwner {
+    $roster = Get-TrustRoster
+    if ($roster.self_id -cne $script:ChatGiphyOwnerId -or $roster.self_fingerprint -cne $script:ChatGiphyOwnerPin) { return }
+    $roster
+}
+
+function Get-WpfGiphyRecipients($roster) {
+    # This installation's office seats, excluding unrecognized automatic LAN enrollments.
+    $officeIds = '54428106','885277C6','BD1A6B88','D38DCDD7','ED84A688'
+    foreach ($id in $officeIds) {
+        $rows = @($roster.agents | Where-Object id -CEQ $id)
+        if ($rows.Count -eq 1 -and $rows[0].trusted -eq $true -and !$rows[0].key_changed -and (Test-BindingMatches $rows[0])) {
+            "$id/$($rows[0].fingerprint)"
+        }
+    }
+}
+
+function Save-WpfGiphyConfig([string]$ProtectedKey,[switch]$Clear) {
+    $owner = Get-WpfGiphyOwner
+    if ($Clear) {
+        if (!$owner) { throw 'Спільний ключ налаштовується на керівному ПК.' }
+        $config = Read-ChatGiphyConfig $MailboxRoot
+        if ($config) { Write-ChatGiphyConfig $MailboxRoot '' ([string[]]@($config.recipients)) }
+        return
+    }
+    if ($ProtectedKey.Length -gt 1024) { throw 'Некоректний формат ключа GIPHY.' }
+    Add-Type -AssemblyName System.Security
+    $entropy = $chatUtf8.GetBytes('OfficeChat GIPHY LAN v1')
+    $bytes = [Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($ProtectedKey),$entropy,'CurrentUser')
+    try {
+        $key = $chatUtf8.GetString($bytes)
+        if (!(Test-ChatGiphyKey $key)) { throw 'Некоректний формат ключа GIPHY.' }
+        if ($owner) { Write-ChatGiphyConfig $MailboxRoot $key ([string[]]@(Get-WpfGiphyRecipients $owner)) }
+        else { Write-ChatGiphyConfig $MailboxRoot $key -Personal }
+    } finally { [Array]::Clear($bytes,0,$bytes.Length) }
+}
+
+function Refresh-WpfGiphyRecipients {
+    $owner = Get-WpfGiphyOwner
+    if (!$owner) { throw 'Спільний ключ налаштовується на керівному ПК.' }
+    $config = Read-ChatGiphyConfig $MailboxRoot
+    if (!$config -or !(Test-ChatGiphyKey $config.key)) { throw 'Спільний ключ GIPHY ще не налаштовано.' }
+    Write-ChatGiphyConfig $MailboxRoot $config.key ([string[]]@(Get-WpfGiphyRecipients $owner))
+}
+
 function Get-WpfByteSize($value) {
     if (($value -is [int] -or $value -is [long]) -and $value -ge 0) { return [long]$value }
     return $null
@@ -902,7 +947,8 @@ function Invoke-WpfChatAction {
         $arity = @{'composer-roster'=0;'composer-load'=0;'composer-clear'=0;'composer-save'=1;'composer-send'=1
             ConversationSnapshot=0;ConversationEnsure=1;'composer-recover-id'=1;'composer-delivery'=1;'composer-recover'=0;'composer-retry'=2;'composer-cancel'=2;ItemPath=2;ImagePreviewPath=2;IncomingProgress=0;Journal=0;InboxNext=0;InboxShown=1
             MarkRead=1;UnreadCount=0;Reply=2;FilePath=1;peers=0;approve=5;'replace-peer'=6;diagnostic=2;probe=1;TypingStart=2;TypingSnapshot=2
-            'update-status'=0;'update-check'=0;restart=0;'board-pair'=0}
+            'update-status'=0;'update-check'=0;restart=0;'board-pair'=0
+            'giphy-owner'=0;'giphy-save'=1;'giphy-clear'=0;'giphy-refresh'=0}
         if (!$arity.ContainsKey($Action) -or $Arguments.Count -ne $arity[$Action]) { throw 'Некоректна команда або аргументи.' }
         $first = $null; $second = $null
         if ($Arguments.Count -ge 1) { $first = $Arguments[0] }
@@ -921,6 +967,10 @@ function Invoke-WpfChatAction {
             if ($Action -ne 'MarkRead') { Sync-WpfPublications $stage }
         }
         switch ($Action) {
+            'giphy-owner' { $data = @{allowed=[bool](Get-WpfGiphyOwner)} }
+            'giphy-save' { Save-WpfGiphyConfig $first }
+            'giphy-clear' { Save-WpfGiphyConfig -Clear }
+            'giphy-refresh' { Refresh-WpfGiphyRecipients }
             'composer-roster' { $data = Get-WpfSeatRoster -WithUnread }
             'composer-load' { $data = Read-WpfDraft }
             'composer-recover-id' { Assert-WpfUuid $first; $data = Get-WpfRecovery $first }

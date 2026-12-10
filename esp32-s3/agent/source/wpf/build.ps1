@@ -16,7 +16,7 @@ try {
     $exe = Join-Path $temp 'OfficeChat.exe'
     $ico = Join-Path $temp 'office-chat.ico'
     [IO.File]::WriteAllBytes($ico,(Get-AgentChatIconBytes))
-    $refs = @('System','System.Core','System.Drawing','System.Windows.Forms','System.Web.Extensions','System.Xaml','System.Xml','System.IO.Compression') |
+    $refs = @('System','System.Core','System.Drawing','System.Windows.Forms','System.Web.Extensions','System.Xaml','System.Xml','System.IO.Compression','System.Security') |
         ForEach-Object { "/reference:$fx/$_" + '.dll' }
     $refs += @('WindowsBase','PresentationCore','PresentationFramework') | ForEach-Object { "/reference:$fx/WPF/$_" + '.dll' }
     $psDll = Join-Path $env:SystemRoot 'Microsoft.NET/assembly/GAC_MSIL/System.Management.Automation/v4.0_3.0.0.0__31bf3856ad364e35/System.Management.Automation.dll'

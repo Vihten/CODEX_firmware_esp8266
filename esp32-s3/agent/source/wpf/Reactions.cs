@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -304,9 +305,32 @@ namespace OfficeChat {
         // ---- GIPHY: search and trending GIFs inside the chat ----
 
         string GiphyKeyPath { get { return Path.Combine(Root,"giphy-key.txt"); } }
+        static readonly byte[] GiphyKeyEntropy=System.Text.Encoding.UTF8.GetBytes("OfficeChat GIPHY LAN v1");
+        string ReadProtectedGiphyKey(string fileName) {
+            var file=new FileInfo(Path.Combine(Root,fileName));
+            if (!file.Exists || file.Length>16384 || (file.Attributes & FileAttributes.ReparsePoint)!=0) return "";
+            byte[] bytes=ProtectedData.Unprotect(File.ReadAllBytes(file.FullName),GiphyKeyEntropy,DataProtectionScope.CurrentUser);
+            try {
+                var data=new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(System.Text.Encoding.UTF8.GetString(bytes)) as Dictionary<string,object>;
+                object value;
+                string key=data!=null && data.TryGetValue("key",out value) ? value as string : null;
+                return key!=null && Regex.IsMatch(key,@"\A[A-Za-z0-9_-]{12,128}\z") ? key : "";
+            } finally { Array.Clear(bytes,0,bytes.Length); }
+        }
         string GiphyKey() {
+            foreach (var fileName in new[]{"giphy-managed.bin","giphy-personal.bin"}) {
+                try { string stored=ReadProtectedGiphyKey(fileName); if (stored.Length>0) return stored; }
+                catch (Exception) { }
+            }
             try { var key=File.Exists(GiphyKeyPath) ? File.ReadAllText(GiphyKeyPath).Trim() : ""; return key.Length>0 ? key : (Environment.GetEnvironmentVariable("OFFICECHAT_GIPHY_KEY") ?? ""); }
             catch (Exception) { return ""; }
+        }
+        void SaveGiphyKey(string key) {
+            if (!Regex.IsMatch(key,@"\A[A-Za-z0-9_-]{12,128}\z")) throw new ArgumentException("Некоректний формат ключа GIPHY.");
+            var bytes=System.Text.Encoding.UTF8.GetBytes(key);
+            try {
+                Call("giphy-save",Convert.ToBase64String(ProtectedData.Protect(bytes,GiphyKeyEntropy,DataProtectionScope.CurrentUser)));
+            } finally { Array.Clear(bytes,0,bytes.Length); }
         }
 
         Popup BuildGifPanel(UIElement anchor) {
@@ -333,15 +357,18 @@ namespace OfficeChat {
             var search=new TextBox();
             var searchShell=capsule("Пошук GIF",search); searchShell.Margin=new Thickness(0,0,0,8);
             var status=new TextBlock {FontSize=13,Foreground=Muted,Margin=new Thickness(6,2,6,8),TextWrapping=TextWrapping.Wrap};
-            var keyBox=new TextBox();
-            var keyShell=capsule("Ключ API GIPHY",keyBox);
-            var keySave=new Border {CornerRadius=new CornerRadius(18),Margin=new Thickness(8,0,0,0),Padding=new Thickness(16,0,16,0),Cursor=Cursors.Hand,
-                BorderThickness=new Thickness(1),BorderBrush=new SolidColorBrush(Color.FromArgb(220,255,255,255)),
-                Background=new LinearGradientBrush(Color.FromRgb(0x4D,0xB2,0xFF),Color.FromRgb(0x0E,0x6C,0xD0),90),
-                Child=new TextBlock {Text="Зберегти",Foreground=Brushes.White,FontWeight=FontWeights.SemiBold,FontSize=13.5,VerticalAlignment=VerticalAlignment.Center}};
+            var keyBox=new PasswordBox {Height=36,Padding=new Thickness(10,0,10,0),VerticalContentAlignment=VerticalAlignment.Center,Foreground=Ink};
+            System.Windows.Automation.AutomationProperties.SetName(keyBox,"Ключ API GIPHY");
+            var keySave=new Button {Content="Зберегти",Margin=new Thickness(8,0,0,0),Padding=new Thickness(12,0,12,0),Cursor=Cursors.Hand};
+            var keyClear=new Button {Content="Вимкнути спільний ключ",Visibility=Visibility.Collapsed,Margin=new Thickness(0,6,0,0),HorizontalAlignment=HorizontalAlignment.Left};
+            var keyRefresh=new Button {Content="Оновити доступ",Visibility=Visibility.Collapsed,Margin=new Thickness(0,6,8,0)};
+            var keyStatus=new TextBlock {Visibility=Visibility.Collapsed,TextWrapping=TextWrapping.Wrap,Foreground=Muted,Margin=new Thickness(0,6,0,0)};
             var keyRow=new DockPanel {Margin=new Thickness(0,6,0,0)};
-            DockPanel.SetDock(keySave,Dock.Right); keyRow.Children.Add(keySave); keyRow.Children.Add(keyShell);
-            var giphySettings=new Expander {Header="Підключити пошук GIPHY",Foreground=Muted,Content=keyRow,Margin=new Thickness(4,6,4,0)};
+            DockPanel.SetDock(keySave,Dock.Right); keyRow.Children.Add(keySave); keyRow.Children.Add(keyBox);
+            var keyActions=new StackPanel {Orientation=Orientation.Horizontal};
+            keyActions.Children.Add(keyRefresh); keyActions.Children.Add(keyClear);
+            var keyControls=new StackPanel(); keyControls.Children.Add(keyRow); keyControls.Children.Add(keyStatus); keyControls.Children.Add(keyActions);
+            var giphySettings=new Expander {Header="Підключити пошук GIPHY",Foreground=Muted,Content=keyControls,Margin=new Thickness(4,6,4,0)};
             var footer=new TextBlock {FontSize=11,Foreground=Muted,HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,6,6,0)};
             var attribution=new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run("Animated Noto Emoji · Google · CC BY 4.0"));
             attribution.ToolTip="Анімації Google, зменшені для чату";
@@ -417,13 +444,18 @@ namespace OfficeChat {
                 };
             };
             var debounce=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(380)};
+            bool giphyOwner=false;
             Action refresh=null;
             refresh=delegate {
                 string key=GiphyKey();
                 int mine=++generation;
                 if (commonsCancellation!=null) commonsCancellation.Cancel();
                 commonsCancellation=null;
-                giphySettings.Visibility=key.Length==0 ? Visibility.Visible : Visibility.Collapsed;
+                giphySettings.Visibility=giphyOwner || key.Length==0 ? Visibility.Visible : Visibility.Collapsed;
+                giphySettings.Header=giphyOwner ? "Спільний ключ GIPHY" : "Підключити пошук GIPHY";
+                keySave.Content=giphyOwner ? "Зберегти для всіх" : "Зберегти";
+                keyClear.Visibility=giphyOwner && key.Length>0 ? Visibility.Visible : Visibility.Collapsed;
+                keyRefresh.Visibility=keyClear.Visibility;
                 footer.Inlines.Remove(poweredByGiphy);
                 footer.Inlines.Remove(commonsCredit);
                 footer.Inlines.Remove(commonsSeparator);
@@ -466,7 +498,11 @@ namespace OfficeChat {
                     ? "https://api.giphy.com/v1/gifs/trending?api_key="+Uri.EscapeDataString(key)+"&limit=24&rating=pg-13&bundle=messaging_non_clips"
                     : "https://api.giphy.com/v1/gifs/search?api_key="+Uri.EscapeDataString(key)+"&q="+Uri.EscapeDataString(query)+"&limit=24&rating=pg-13&lang=uk&bundle=messaging_non_clips";
                 Task.Run(delegate {
-                    using (var web=new System.Net.WebClient()) { web.Encoding=System.Text.Encoding.UTF8; return web.DownloadString(url); }
+                    var request=(System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+                    request.AllowAutoRedirect=false;
+                    request.Timeout=8000; request.ReadWriteTimeout=8000;
+                    using (var response=request.GetResponse())
+                    using (var reader=new StreamReader(response.GetResponseStream(),System.Text.Encoding.UTF8)) return reader.ReadToEnd();
                 }).ContinueWith(task => {
                     if (task.IsFaulted) {
                         var error=task.Exception;
@@ -498,13 +534,40 @@ namespace OfficeChat {
             };
             debounce.Tick+=delegate { debounce.Stop(); refresh(); };
             search.TextChanged+=delegate { debounce.Stop(); debounce.Start(); };
-            keySave.MouseLeftButtonUp+=delegate {
-                try { Directory.CreateDirectory(Path.GetDirectoryName(GiphyKeyPath)); File.WriteAllText(GiphyKeyPath,keyBox.Text.Trim()); } catch (Exception) { }
-                refresh();
+            keySave.Click+=delegate {
+                try {
+                    SaveGiphyKey(keyBox.Password.Trim());
+                    keyStatus.Text=giphyOwner ? "Підключені агенти отримають ключ автоматично." : "Ключ збережено.";
+                    refresh();
+                } catch (Exception) { keyStatus.Text="Не вдалося зберегти ключ GIPHY. Перевірте, чи скопійовано весь ключ."; }
+                finally { keyBox.Clear(); keyStatus.Visibility=Visibility.Visible; }
             };
-            popup.Opened+=delegate { refresh(); search.Focus(); if (Motion.Enabled) Motion.Appear(frame,0.9,0,12,new Point(0.9,1),Motion.Bubble,true,false); };
+            keyClear.Click+=delegate {
+                try {
+                    Call("giphy-clear");
+                    keyStatus.Text="Спільний ключ вимкнено.";
+                    refresh();
+                } catch (Exception) { keyStatus.Text="Не вдалося вимкнути спільний ключ."; }
+                keyBox.Clear();
+                keyStatus.Visibility=Visibility.Visible;
+            };
+            keyRefresh.Click+=delegate {
+                try { Call("giphy-refresh"); keyStatus.Text="Доступ для підтверджених агентів оновлено."; }
+                catch (Exception) { keyStatus.Text="Не вдалося оновити доступ до GIPHY."; }
+                keyStatus.Visibility=Visibility.Visible;
+            };
+            popup.Opened+=delegate {
+                giphyOwner=false;
+                if (backend!=null) {
+                    try { giphyOwner=String.Equals(Detail(Call("giphy-owner"),"allowed"),"True",StringComparison.OrdinalIgnoreCase); }
+                    catch (Exception) { }
+                }
+                refresh(); search.Focus();
+                if (Motion.Enabled) Motion.Appear(frame,0.9,0,12,new Point(0.9,1),Motion.Bubble,true,false);
+            };
             popup.Closed+=delegate {
                 generation++;
+                keyBox.Clear();
                 if (commonsCancellation!=null) commonsCancellation.Cancel();
                 commonsCancellation=null;
                 debounce.Stop(); grid.Children.Clear();

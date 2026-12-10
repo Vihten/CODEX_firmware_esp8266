@@ -360,13 +360,13 @@ namespace OfficeChat {
                 "explorer.exe"),"/select,\""+path+"\"") {UseShellExecute=false});
         }
 
-        FrameworkElement JournalFile(string id,JournalItem item,bool toast,Action<JournalItem> previewReady) {
+        FrameworkElement JournalFile(string id,JournalItem item,bool toast,Action<JournalItem> previewReady,bool urgent) {
             bool inlineImage=HistoryImage(item);
-            bool chatImage=inlineImage && !toast;
-            var caption=chatImage ? JournalId(JournalLabel("Зображення недоступне",Muted),"ImageUnavailable") : JournalItemName(item);
-            var face=inlineImage ? HistoryImageCaption(id,item,caption,toast ? null : threadScroll,toast,previewReady) : caption;
+            bool cleanImage=inlineImage && (!toast || urgent);
+            var caption=cleanImage ? JournalId(JournalLabel("Зображення недоступне",Muted),"ImageUnavailable") : JournalItemName(item);
+            var face=inlineImage ? HistoryImageCaption(id,item,caption,toast ? null : threadScroll,toast,previewReady,urgent) : caption;
             if(!item.Actionable) {
-                if(!chatImage) caption.ToolTip=item.Name;
+                if(!cleanImage) caption.ToolTip=item.Name;
                 caption.SetValue(TextBlock.ForegroundProperty,Ink);
                 caption.SetValue(Panel.BackgroundProperty,JournalFileTint);
                 return face;
@@ -382,7 +382,7 @@ namespace OfficeChat {
                 reveal.ToolTip="Показати в папці";
                 reveal.Content=JournalGlyph(reveal,MaterialIcons.FolderOpen);
                 JournalId(reveal,"RevealAttachment");
-                if(!chatImage) {
+                if(!cleanImage) {
                     DockPanel.SetDock(copy,Dock.Right); row.Children.Add(copy);
                     DockPanel.SetDock(reveal,Dock.Right); row.Children.Add(reveal);
                 }
@@ -396,7 +396,7 @@ namespace OfficeChat {
             open.HorizontalContentAlignment = HorizontalAlignment.Stretch;
             open.Padding=new Thickness(8,0,2,0);
             open.Content=face;
-            if(chatImage) {
+            if(cleanImage) {
                 row.Plain=true;
                 open.Padding=new Thickness(0);
                 if(!SystemParameters.HighContrast) open.Template=ToastImageTemplate.Value;
@@ -417,7 +417,7 @@ namespace OfficeChat {
                 fitRow();
             }
             JournalId(open,"OpenAttachment");
-            if(item.Size.HasValue && !chatImage) AutomationProperties.SetHelpText(open,FormatByteSize(item.Size.Value,"0.##"));
+            if(item.Size.HasValue && !cleanImage) AutomationProperties.SetHelpText(open,FormatByteSize(item.Size.Value,"0.##"));
             Action availability = delegate {
                 try {
                     path();
@@ -457,7 +457,7 @@ namespace OfficeChat {
                 } catch (Exception ex) { open.ToolTip = ex.Message; } finally { journalDragging = false; }
             };
             row.Children.Add(open);
-            if(!chatImage) return row;
+            if(toast || !cleanImage) return row;
             var media=new Grid();
             media.Children.Add(row);
             var actions=JournalId(new StackPanel {Orientation=Orientation.Horizontal,Opacity=0,IsHitTestVisible=false,
@@ -488,11 +488,11 @@ namespace OfficeChat {
             }
         }
 
-        FrameworkElement JournalFiles(JournalEntry msg,bool toast,Action<JournalItem> previewReady=null) {
-            Func<JournalItem,FrameworkElement> make=item=>JournalFile(msg.Id,item,toast,previewReady);
+        FrameworkElement JournalFiles(JournalEntry msg,bool toast,Action<JournalItem> previewReady=null,bool urgent=false) {
+            Func<JournalItem,FrameworkElement> make=item=>JournalFile(msg.Id,item,toast,previewReady,urgent);
             if(msg.Items.Length==1) return make(msg.Items[0]);
             bool images=!toast && msg.Items.Any(HistoryImage);
-            if(images && msg.Items.Length<=12) {
+            if((images || urgent) && msg.Items.Length<=12) {
                 var stack=new StackPanel();
                 foreach(var item in msg.Items) stack.Children.Add(make(item));
                 return stack;

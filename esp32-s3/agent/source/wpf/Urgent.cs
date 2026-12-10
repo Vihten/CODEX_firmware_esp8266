@@ -231,7 +231,8 @@ namespace OfficeChat {
             var area=SystemParameters.WorkArea;
             var window=new Window {WindowStyle=WindowStyle.None,AllowsTransparency=true,Background=Brushes.Transparent,ResizeMode=ResizeMode.NoResize,
                 Topmost=true,ShowInTaskbar=true,Title="ТЕРМІНОВО · "+msg.Sender,SizeToContent=SizeToContent.Height,Width=Math.Min(980,area.Width*0.72),FontFamily=ReadingFace,
-                WindowStartupLocation=WindowStartupLocation.CenterScreen};
+                WindowStartupLocation=WindowStartupLocation.CenterScreen,MaxHeight=area.Height};
+            JournalId(window,"UrgentBanner");
             var root=new Grid {Margin=new Thickness(30)};
             var glow=new DropShadowEffect {Color=Color.FromRgb(230,40,40),BlurRadius=40,ShadowDepth=0,Opacity=0.85};
             var card=new Border {CornerRadius=new CornerRadius(30),BorderThickness=new Thickness(2),Padding=new Thickness(40,30,40,34),Effect=glow,
@@ -247,14 +248,31 @@ namespace OfficeChat {
             if (bang!=null) head.Children.Add(new Image {Source=bang,Width=54,Height=54,Margin=new Thickness(14,0,0,0)});
             stack.Children.Add(head);
             stack.Children.Add(new TextBlock {Text="від: "+msg.Sender,FontSize=20,FontWeight=FontWeights.SemiBold,Foreground=Ink,HorizontalAlignment=HorizontalAlignment.Center,Margin=new Thickness(0,6,0,18)});
-            var body=JournalBody(msg.Text);
-            body.HorizontalAlignment=HorizontalAlignment.Center;
-            body.FontSize=34; body.FontWeight=FontWeights.SemiBold; body.MaxHeight=area.Height*0.45;
-            var bodyBox=body as Control; if (bodyBox!=null) bodyBox.HorizontalContentAlignment=HorizontalAlignment.Center;
-            var flow=body as RichTextBox; if (flow!=null) { flow.Document.FontSize=34; flow.Document.TextAlignment=TextAlignment.Center; foreach (var img in FindImages(flow.Document)) img.Width=img.Height=44; flow.Width=Double.NaN; flow.Document.PageWidth=Double.NaN; }
-            var tb=body as TextBox; if (tb!=null) tb.TextAlignment=TextAlignment.Center;
-            stack.Children.Add(body);
-            var open=ActionButton("Відкрити розмову",delegate { OpenConversation(msg.ConversationKey); window.Close(); });
+            bool attachments=msg.Items.Length>0;
+            double contentBudget=Math.Max(100,area.Height-280);
+            double textHeight=Math.Min(area.Height*0.16,contentBudget*0.30);
+            if(msg.Text.Length>0) {
+                var body=JournalId(JournalBody(msg.Text),"UrgentText");
+                body.HorizontalAlignment=HorizontalAlignment.Center;
+                body.FontSize=34; body.FontWeight=FontWeights.SemiBold; body.MaxHeight=attachments ? textHeight : area.Height*0.45;
+                var bodyBox=body as Control; if (bodyBox!=null) bodyBox.HorizontalContentAlignment=HorizontalAlignment.Center;
+                var flow=body as RichTextBox; if (flow!=null) { flow.Document.FontSize=34; flow.Document.TextAlignment=TextAlignment.Center; foreach (var img in FindImages(flow.Document)) img.Width=img.Height=44; flow.Width=Double.NaN; flow.Document.PageWidth=Double.NaN; }
+                var tb=body as TextBox; if (tb!=null) tb.TextAlignment=TextAlignment.Center;
+                stack.Children.Add(body);
+            }
+            if(attachments) {
+                var media=JournalId(new ScrollViewer {Content=JournalFiles(msg,true,urgent:true),
+                    MaxHeight=Math.Min(area.Height*0.38,contentBudget-(msg.Text.Length>0 ? textHeight : 0)),
+                    VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,
+                    Focusable=false,Margin=new Thickness(0,4,0,0)},"UrgentAttachments");
+                AeroTheme.ApplyScrollbars(media);
+                stack.Children.Add(media);
+                window.SizeChanged+=delegate {
+                    if(window.IsVisible && window.Top+window.ActualHeight>area.Bottom)
+                        window.Top=Math.Max(area.Top,area.Bottom-window.ActualHeight);
+                };
+            }
+            var open=JournalId(ActionButton("Відкрити розмову",delegate { OpenConversation(msg.ConversationKey); window.Close(); }),"UrgentOpenConversation");
             JournalActionFace(open); open.HorizontalAlignment=HorizontalAlignment.Center; open.Margin=new Thickness(0,22,0,0); open.FontSize=16; open.Padding=new Thickness(22,8,22,8);
             stack.Children.Add(open);
             var close=GlassClose(root,window.Close,40);

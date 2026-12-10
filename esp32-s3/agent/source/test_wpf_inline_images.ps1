@@ -277,13 +277,48 @@ try {
         $img=ById $toast 'InlineImagePreview'
         $img -and $img.IsVisible -and $img.Source
     } 'Notification did not render the incoming GIF'
+    $toast.Close()
+    $toast=$null
+    $urgentFlag=([string][char]0x2063)+[char]0x27E6+'u'+[char]0x27E7+[char]0x2063
+    foreach ($row in $incoming,$outgoingGif,$invalidGif) {
+        $urgent=@{}+$row
+        $urgent.text=$urgentFlag+$row.text
+        $data=$serializer.DeserializeObject(($urgent | ConvertTo-Json -Depth 8 -Compress))
+        $entry=[Activator]::CreateInstance($type.GetNestedType('JournalEntry',[Reflection.BindingFlags]::NonPublic),@($data))
+        Check $entry.Urgent 'Urgent wire flag was not recognized'
+        $type.GetMethod('ShowInboxToast',[Reflection.BindingFlags]'Instance,NonPublic').Invoke($app,@($entry))
+        $toast= @([Windows.PresentationSource]::CurrentSources |
+            ForEach-Object { $_.RootVisual } | Where-Object { $_ -and [Windows.Automation.AutomationProperties]::GetAutomationId($_) -eq 'UrgentBanner' })[0]
+        Check (($null -ne (ById $toast 'UrgentText')) -eq ($row.text.Length -gt 0)) 'Urgent caption does not match message text'
+        if ($row -eq $invalidGif) {
+            Wait-For { (ById $toast 'ImageUnavailable').IsVisible } 'Urgent window lost its malformed-image fallback'
+        } else {
+            Wait-For {
+                $img=ById $toast 'InlineImagePreview'
+                $toast.Opacity -eq 1 -and $img -and $img.IsVisible -and $img.Source -and $img.ActualWidth
+            } 'Urgent window did not render the attached image'
+            if ($row -eq $outgoingGif -and $motion) {
+                $img=ById $toast 'InlineImagePreview'
+                $firstFrame=$img.Source
+                Wait-For { ![object]::ReferenceEquals($img.Source,$firstFrame) } 'Urgent GIF frames did not advance'
+            }
+        }
+        Check (!(ById $toast 'AttachmentName') -and !(ById $toast 'AttachmentSize')) 'Urgent media displays file metadata'
+        $open=ById $toast 'UrgentOpenConversation'
+        $openAt=$open.PointToScreen([Windows.Point]::new(0,$open.ActualHeight))
+        $workArea=[Windows.SystemParameters]::WorkArea
+        $dpi=[Windows.Media.VisualTreeHelper]::GetDpi($toast)
+        Check ($open.IsVisible -and $openAt.Y/$dpi.DpiScaleY -le $workArea.Bottom+1) 'Urgent action fell outside the work area'
+        $toast.Close()
+        $toast=$null
+    }
     if ($PreviewPath) {
         $encoder=[Windows.Media.Imaging.PngBitmapEncoder]::new()
         $encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($capture))
         $stream=[IO.File]::Create($PreviewPath)
         try { $encoder.Save($stream) } finally { $stream.Dispose() }
     }
-    'PASS inline PNG pixels, incoming and outgoing GIF, notification, corrupt-file fallback, mixed attachment layout'
+    'PASS inline PNG/GIF, regular and urgent notifications, image-only urgent messages, malformed-image fallback, and mixed attachments'
 } finally {
     if ($toast) { $toast.Close() }
     if ($window) { $window.Close() }

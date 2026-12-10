@@ -88,12 +88,13 @@ namespace OfficeChat {
         // Keep the existing caption and open/drag button. Only visible history rows
         // acquire decoded pixels; retain the measured aspect ratio when evicting them.
         FrameworkElement HistoryImageCaption(string id,JournalItem item,FrameworkElement caption,
-            ScrollViewer scroll,bool toast,Action<JournalItem> previewReady) {
+            ScrollViewer scroll,bool toast,Action<JournalItem> previewReady,bool urgent) {
             bool animated=IsGif(item);
             double maxWidth=animated ? 280 : toast ? 640 : 440;
             double maxHeight=toast ? Math.Min(animated ? 280 : 360,SystemParameters.WorkArea.Height/2.4) : animated ? 280 : 300;
+            if(urgent) maxHeight=Math.Min(maxHeight,SystemParameters.WorkArea.Height*0.34);
             var panel=new StackPanel();
-            caption.Visibility=toast ? Visibility.Visible : Visibility.Collapsed;
+            caption.Visibility=toast && !urgent ? Visibility.Visible : Visibility.Collapsed;
             var image=JournalId(new Image {Stretch=Stretch.Uniform},"InlineImagePreview");
             AutomationProperties.SetName(image,item.Name);
             RenderOptions.SetBitmapScalingMode(image,BitmapScalingMode.HighQuality);

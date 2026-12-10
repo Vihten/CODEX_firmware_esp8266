@@ -197,7 +197,7 @@ namespace OfficeChat {
                 if (!image.IsLoaded || pending!=null || image.Source!=null) return;
                 var request=pending=new System.Threading.CancellationTokenSource();
                 try {
-                    var frames=await LoadHistoryImage(entry.Id,item,DecodeHistoryGif,request.Token);
+                    var frames=await LoadHistoryImage(entry.Id,item,stream=>DecodeHistoryGif(stream),request.Token);
                     if (pending==request && frames!=null && frames.Frames.Count>0) PlayGif(image,frames);
                 } catch (Exception) {
                     if (pending==request && ++attempts<30) retry.Start();
@@ -221,7 +221,7 @@ namespace OfficeChat {
         sealed class GifFrames { public List<BitmapSource> Frames=new List<BitmapSource>(); public List<int> Delays=new List<int>(); }
 
         // GDI+ composes each GIF frame (offsets, disposal) for us; frames are frozen so they cross threads.
-        static GifFrames DecodeHistoryGif(Stream stream) {
+        static GifFrames DecodeHistoryGif(Stream stream,int maxSide=560) {
             // Check the canvas and each image descriptor before asking GDI+ to expand
             // or composite frames. Skip compressed sub-blocks without allocating them.
             var reader=new BinaryReader(stream);
@@ -238,7 +238,7 @@ namespace OfficeChat {
                 if (marker==0x3b) {
                     if (count==0) return null;
                     stream.Position=0;
-                    return DecodeGif(stream);
+                    return DecodeGif(stream,maxSide);
                 }
                 if (marker==0x21) reader.ReadByte(); // extension label
                 else if (marker==0x2c) {
@@ -256,17 +256,14 @@ namespace OfficeChat {
             return null;
         }
 
-        static GifFrames DecodeGif(string path) {
-            using (var stream=File.OpenRead(path)) return DecodeGif(stream);
-        }
-        static GifFrames DecodeGif(Stream stream) {
+        static GifFrames DecodeGif(Stream stream,int maxSide=560) {
             var result=new GifFrames();
             using (var bitmap=new System.Drawing.Bitmap(stream)) {
                 var dimension=new System.Drawing.Imaging.FrameDimension(bitmap.FrameDimensionsList[0]);
                 int count=Math.Min(240,bitmap.GetFrameCount(dimension));
                 byte[] delays=null;
                 try { delays=bitmap.GetPropertyItem(0x5100).Value; } catch (Exception) { }
-                double scale=Math.Min(1,560.0/Math.Max(bitmap.Width,bitmap.Height));
+                double scale=Math.Min(1,(double)maxSide/Math.Max(bitmap.Width,bitmap.Height));
                 scale=Math.Min(scale,Math.Sqrt(8000000.0/(Math.Max(1,count)*(double)bitmap.Width*bitmap.Height)));
                 int w=Math.Max(1,(int)(bitmap.Width*scale)), h=Math.Max(1,(int)(bitmap.Height*scale));
                 for (int i=0;i<count;i++) {
@@ -305,8 +302,8 @@ namespace OfficeChat {
     
         // ---- GIPHY: search and trending GIFs inside the chat ----
 
-        static string GiphyKeyPath { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"CodexLanAgent","chat","giphy-key.txt"); } }
-        static string GiphyKey() {
+        string GiphyKeyPath { get { return Path.Combine(Root,"giphy-key.txt"); } }
+        string GiphyKey() {
             try { var key=File.Exists(GiphyKeyPath) ? File.ReadAllText(GiphyKeyPath).Trim() : ""; return key.Length>0 ? key : (Environment.GetEnvironmentVariable("OFFICECHAT_GIPHY_KEY") ?? ""); }
             catch (Exception) { return ""; }
         }
@@ -341,10 +338,16 @@ namespace OfficeChat {
                 BorderThickness=new Thickness(1),BorderBrush=new SolidColorBrush(Color.FromArgb(220,255,255,255)),
                 Background=new LinearGradientBrush(Color.FromRgb(0x4D,0xB2,0xFF),Color.FromRgb(0x0E,0x6C,0xD0),90),
                 Child=new TextBlock {Text="Зберегти",Foreground=Brushes.White,FontWeight=FontWeights.SemiBold,FontSize=13.5,VerticalAlignment=VerticalAlignment.Center}};
-            var keyRow=new DockPanel {Margin=new Thickness(0,0,0,8)};
+            var keyRow=new DockPanel {Margin=new Thickness(0,6,0,0)};
             DockPanel.SetDock(keySave,Dock.Right); keyRow.Children.Add(keySave); keyRow.Children.Add(keyShell);
-            var footer=new TextBlock {Text="Powered by GIPHY",FontSize=11,FontWeight=FontWeights.SemiBold,Foreground=Muted,HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,6,6,0)};
-            var stack=new StackPanel(); stack.Children.Add(searchShell); stack.Children.Add(keyRow); stack.Children.Add(status); stack.Children.Add(tray); stack.Children.Add(footer);
+            var giphySettings=new Expander {Header="Підключити пошук GIPHY",Foreground=Muted,Content=keyRow,Margin=new Thickness(4,6,4,0)};
+            var footer=new TextBlock {FontSize=11,Foreground=Muted,HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,6,6,0)};
+            var attribution=new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run("Animated Noto Emoji · Google · CC BY 4.0"));
+            attribution.ToolTip="Анімації Google, зменшені для чату";
+            attribution.Click+=delegate { System.Diagnostics.Process.Start("https://googlefonts.github.io/noto-emoji-files/?view=docs"); };
+            footer.Inlines.Add(attribution);
+            var poweredByGiphy=new System.Windows.Documents.Run("  ·  Powered by GIPHY");
+            var stack=new StackPanel(); stack.Children.Add(searchShell); stack.Children.Add(status); stack.Children.Add(tray); stack.Children.Add(giphySettings); stack.Children.Add(footer);
             var layers=new Grid();
             layers.Children.Add(new Border {Height=34,VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(-4,-6,-4,0),CornerRadius=new CornerRadius(18,18,12,12),
                 IsHitTestVisible=false,Background=new LinearGradientBrush(Color.FromArgb(150,255,255,255),Color.FromArgb(0,255,255,255),90)});
@@ -356,61 +359,97 @@ namespace OfficeChat {
                 Effect=new System.Windows.Media.Effects.DropShadowEffect {Color=Color.FromRgb(3,40,96),BlurRadius=22,ShadowDepth=4,Direction=270,Opacity=.35}};
             var host=new Grid {Margin=new Thickness(14,12,14,18)}; host.Children.Add(frame);
             var popup=new Popup {Child=host,PlacementTarget=anchor,Placement=PlacementMode.Top,AllowsTransparency=true,StaysOpen=false,HorizontalOffset=-380};
-            // Before results arrive the tray shows glass placeholder tiles that breathe, never a blank box.
-            Action skeleton=delegate {
-                grid.Children.Clear();
-                for (int i=0;i<9;i++) {
-                    var tile=new Border {Height=90,Margin=new Thickness(3),CornerRadius=new CornerRadius(10),
-                        Background=new LinearGradientBrush(Color.FromArgb(150,0xDD,0xEE,0xFB),Color.FromArgb(90,0xB8,0xDA,0xF4),45)};
-                    tile.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(0.45,1,TimeSpan.FromMilliseconds(700)) {AutoReverse=true,RepeatBehavior=new RepeatBehavior(4),BeginTime=TimeSpan.FromMilliseconds(60*i)});
-                    grid.Children.Add(tile);
-                }
-            };
             int generation=0;
+            Action<string,Func<GifFrames>,Func<string>> addTile=delegate(string title,Func<GifFrames> preview,Func<string> attachment) {
+                int mine=generation;
+                var tile=new Image {Height=68,Stretch=Stretch.Uniform,IsHitTestVisible=false};
+                var label=new TextBlock {Text=title,TextTrimming=TextTrimming.CharacterEllipsis,TextAlignment=TextAlignment.Center,FontSize=11,Foreground=Ink};
+                var contents=new StackPanel();
+                contents.Children.Add(tile); contents.Children.Add(label);
+                var cell=new Button {Content=contents,Margin=new Thickness(3),Padding=new Thickness(3),Cursor=Cursors.Hand,
+                    Background=Brushes.White,BorderBrush=opticalEdge,ToolTip=title,IsEnabled=false};
+                System.Windows.Automation.AutomationProperties.SetName(cell,title);
+                grid.Children.Add(cell);
+                GifFrames frames=null;
+                Action stop=delegate {
+                    var timer=tile.Tag as DispatcherTimer;
+                    if (timer!=null) { timer.Stop(); tile.Tag=null; }
+                };
+                Action play=delegate { if (frames!=null && Motion.Enabled && tile.Tag==null) PlayGif(tile,frames); };
+                cell.MouseEnter+=delegate {play();};
+                cell.GotKeyboardFocus+=delegate {play();};
+                cell.MouseLeave+=delegate {if (!cell.IsKeyboardFocusWithin) stop();};
+                cell.LostKeyboardFocus+=delegate {if (!cell.IsMouseOver) stop();};
+                cell.Unloaded+=delegate {stop();};
+                Task.Run(preview).ContinueWith(task => {
+                    if (task.IsFaulted) { var error=task.Exception; return; }
+                    if (mine!=generation || !popup.IsOpen || task.Result==null || task.Result.Frames.Count==0) return;
+                    frames=task.Result;
+                    tile.Source=frames.Frames[0];
+                    cell.IsEnabled=true;
+                    if (cell.IsMouseOver || cell.IsKeyboardFocusWithin) play();
+                },TaskScheduler.FromCurrentSynchronizationContext());
+                cell.Click+=async delegate {
+                    string conversation=ConversationId;
+                    var recipients=composerSelection.ToArray();
+                    popup.IsOpen=false;
+                    try {
+                        var path=await Task.Run(attachment);
+                        if (conversation==ConversationId && recipients.Length==composerSelection.Count &&
+                            recipients.All(pair=>composerSelection.Contains(pair))) ChooseComposerSources(new[]{path});
+                    } catch (Exception) {
+                        if (conversation==ConversationId) composerStatus.Text="Не вдалося додати GIF. Спробуйте ще раз.";
+                    }
+                };
+            };
             var debounce=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(380)};
             Action refresh=null;
             refresh=delegate {
                 string key=GiphyKey();
-                keyRow.Visibility=key.Length==0 ? Visibility.Visible : Visibility.Collapsed;
-                skeleton();
-                if (key.Length==0) { status.Text="Щоб шукати гіфки, вставте безкоштовний ключ з developers.giphy.com"; status.Visibility=Visibility.Visible; return; }
-                status.Visibility=Visibility.Collapsed;
                 int mine=++generation;
+                giphySettings.Visibility=key.Length==0 ? Visibility.Visible : Visibility.Collapsed;
+                if (key.Length>0 && !footer.Inlines.Contains(poweredByGiphy)) footer.Inlines.Add(poweredByGiphy);
+                grid.Children.Clear();
                 string query=search.Text.Trim();
+                foreach (var gif in FindBundledGifs(query)) {
+                    var item=gif;
+                    addTile(item.Title,()=>PreviewBundledGif(item),()=>SaveBundledGif(Root,item));
+                }
+                status.Visibility=grid.Children.Count==0 ? Visibility.Visible : Visibility.Collapsed;
+                status.Text=key.Length==0 ? "Нічого не знайдено в добірці." : "Шукаємо в GIPHY…";
+                if (key.Length==0) return;
                 string url=query.Length==0
                     ? "https://api.giphy.com/v1/gifs/trending?api_key="+Uri.EscapeDataString(key)+"&limit=24&rating=pg-13&bundle=messaging_non_clips"
                     : "https://api.giphy.com/v1/gifs/search?api_key="+Uri.EscapeDataString(key)+"&q="+Uri.EscapeDataString(query)+"&limit=24&rating=pg-13&lang=uk&bundle=messaging_non_clips";
                 Task.Run(delegate {
                     using (var web=new System.Net.WebClient()) { web.Encoding=System.Text.Encoding.UTF8; return web.DownloadString(url); }
                 }).ContinueWith(task => {
-                    if (mine!=generation) return;
-                    if (task.IsFaulted) { grid.Children.Clear(); status.Visibility=Visibility.Visible; status.Text="GIPHY недоступний: "+task.Exception.GetBaseException().Message; return; }
-                    var data=new System.Web.Script.Serialization.JavaScriptSerializer {MaxJsonLength=Int32.MaxValue}.DeserializeObject(task.Result) as Dictionary<string,object>;
-                    var items=data!=null && data.ContainsKey("data") ? data["data"] as object[] : null;
-                    if (items==null || items.Length==0) { grid.Children.Clear(); status.Visibility=Visibility.Visible; status.Text="Нічого не знайдено"; return; }
-                    status.Visibility=Visibility.Collapsed;
-                    grid.Children.Clear();
-                    foreach (var raw in items) {
-                        var gif=raw as Dictionary<string,object>; if (gif==null) continue;
-                        var images=gif["images"] as Dictionary<string,object>;
-                        string preview=GiphyUrl(images,"fixed_width_small"), full=GiphyUrl(images,"downsized");
-                        if (preview==null || full==null) continue;
-                        string id=Convert.ToString(gif["id"]);
-                        var tile=new Image {Height=90,Stretch=Stretch.UniformToFill,Margin=new Thickness(3),Cursor=Cursors.Hand};
-                        var cell=new Border {Child=tile,CornerRadius=new CornerRadius(10),Margin=new Thickness(2),Background=new SolidColorBrush(Color.FromArgb(90,255,255,255)),ClipToBounds=true};
-                        tile.SizeChanged+=delegate { tile.Clip=new RectangleGeometry(new Rect(tile.RenderSize),10,10); };
-                        tile.Unloaded+=delegate { var t=tile.Tag as DispatcherTimer; if (t!=null) t.Stop(); };
-                        grid.Children.Add(cell);
-                        LoadRemoteGif(preview,"p-"+id).ContinueWith(frames => { if (!frames.IsFaulted && frames.Result!=null && frames.Result.Frames.Count>0) PlayGif(tile,frames.Result); },
-                            TaskScheduler.FromCurrentSynchronizationContext());
-                        string fullUrl=full, gifId=id;
-                        tile.MouseLeftButtonUp+=delegate {
-                            popup.IsOpen=false;
-                            Task.Run(delegate { return FetchGif(fullUrl,"giphy-"+gifId); }).ContinueWith(file => {
-                                if (!file.IsFaulted) ChooseComposerSources(new[] {file.Result});
-                            },TaskScheduler.FromCurrentSynchronizationContext());
-                        };
+                    if (task.IsFaulted) {
+                        var error=task.Exception;
+                        if (mine==generation && popup.IsOpen && grid.Children.Count==0) { status.Visibility=Visibility.Visible; status.Text="Пошук GIPHY недоступний."; }
+                        return;
                     }
+                    if (mine!=generation || !popup.IsOpen) return;
+                    Dictionary<string,object> data;
+                    try { data=new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(task.Result) as Dictionary<string,object>; }
+                    catch (ArgumentException) { data=null; }
+                    catch (InvalidOperationException) { data=null; }
+                    var items=data!=null && data.ContainsKey("data") ? data["data"] as object[] : null;
+                    foreach (var raw in items ?? new object[0]) {
+                        var gif=raw as Dictionary<string,object>; if (gif==null) continue;
+                        object rawImages, rawId, title;
+                        if (!gif.TryGetValue("images",out rawImages) || !gif.TryGetValue("id",out rawId)) continue;
+                        var images=rawImages as Dictionary<string,object>;
+                        string preview=GiphyUrl(images,"fixed_width_small"), full=GiphyUrl(images,"downsized");
+                        string id=Convert.ToString(rawId);
+                        if (preview==null || full==null || !Regex.IsMatch(id,@"\A[A-Za-z0-9]{1,64}\z")) continue;
+                        string text=gif.TryGetValue("title",out title) ? Convert.ToString(title) : "GIF";
+                        addTile(String.IsNullOrWhiteSpace(text) ? "GIF" : text,
+                            delegate { using (var stream=File.OpenRead(FetchGif(preview,"p-"+id))) return DecodeHistoryGif(stream,112); },
+                            ()=>FetchGif(full,"giphy-"+id));
+                    }
+                    status.Visibility=grid.Children.Count==0 ? Visibility.Visible : Visibility.Collapsed;
+                    status.Text="Нічого не знайдено.";
                 },TaskScheduler.FromCurrentSynchronizationContext());
             };
             debounce.Tick+=delegate { debounce.Stop(); refresh(); };
@@ -420,13 +459,17 @@ namespace OfficeChat {
                 refresh();
             };
             popup.Opened+=delegate { refresh(); search.Focus(); if (Motion.Enabled) Motion.Appear(frame,0.9,0,12,new Point(0.9,1),Motion.Bubble,true,false); };
+            popup.Closed+=delegate { generation++; debounce.Stop(); grid.Children.Clear(); };
             return popup;
         }
 
         static string GiphyUrl(Dictionary<string,object> images,string kind) {
             object value; if (images==null || !images.TryGetValue(kind,out value)) return null;
             var entry=value as Dictionary<string,object>; object url;
-            return entry!=null && entry.TryGetValue("url",out url) ? Convert.ToString(url) : null;
+            Uri media;
+            return entry!=null && entry.TryGetValue("url",out url) &&
+                Uri.TryCreate(Convert.ToString(url),UriKind.Absolute,out media) && media.Scheme=="https" &&
+                media.Host.EndsWith(".giphy.com",StringComparison.OrdinalIgnoreCase) ? media.AbsoluteUri : null;
         }
 
         static string FetchGif(string url,string name) {
@@ -437,8 +480,5 @@ namespace OfficeChat {
             return path;
         }
 
-        static Task<GifFrames> LoadRemoteGif(string url,string name) {
-            return Task.Run(delegate { return DecodeGif(FetchGif(url,name)); });
-        }
     }
 }

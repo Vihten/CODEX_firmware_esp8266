@@ -176,48 +176,10 @@ namespace OfficeChat {
             }
         }
 
-        // ---- GIF: animated inline preview for a single attached .gif ----
+        // ---- GIF decoding and playback ----
 
         static bool IsGif(JournalItem item) {
             return item!=null && !item.Directory && item.Name.EndsWith(".gif",StringComparison.OrdinalIgnoreCase);
-        }
-
-        FrameworkElement GifPreview(JournalEntry entry) {
-            if (entry.Items.Length!=1 || !IsGif(entry.Items[0])) return null;
-            var item=entry.Items[0];
-            var image=new Image {MaxWidth=280,MaxHeight=280,Stretch=Stretch.Uniform,HorizontalAlignment=HorizontalAlignment.Left,Margin=new Thickness(0,4,0,4),Cursor=Cursors.Hand};
-            image.SizeChanged+=delegate { image.Clip=new RectangleGeometry(new Rect(image.RenderSize),12,12); };
-            if (item.Actionable) image.MouseLeftButtonUp+=delegate {
-                try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(JournalFilePath(entry.Id,item)) {UseShellExecute=true}); }
-                catch (Exception ex) {image.ToolTip=ex.GetBaseException().Message;}
-            };
-            int attempts=0;
-            var retry=new DispatcherTimer {Interval=TimeSpan.FromSeconds(2)};
-            System.Threading.CancellationTokenSource pending=null;
-            Action load=async delegate {
-                retry.Stop();
-                if (!image.IsLoaded || pending!=null || image.Source!=null) return;
-                var request=pending=new System.Threading.CancellationTokenSource();
-                try {
-                    var frames=await LoadHistoryImage(entry.Id,item,stream=>DecodeHistoryGif(stream),request.Token);
-                    if (pending==request && frames!=null && frames.Frames.Count>0) PlayGif(image,frames);
-                } catch (Exception) {
-                    if (pending==request && ++attempts<30) retry.Start();
-                } finally {
-                    if (pending==request) pending=null;
-                    request.Dispose();
-                }
-            };
-            retry.Tick+=delegate {load();};
-            image.Loaded+=delegate {load();};
-            image.Unloaded+=delegate {
-                retry.Stop(); attempts=0;
-                if (pending!=null) {pending.Cancel(); pending=null;}
-                var playback=image.Tag as DispatcherTimer;
-                if (playback!=null) playback.Stop();
-                image.Tag=null; image.Source=null;
-            };
-            return image;
         }
 
         sealed class GifFrames { public List<BitmapSource> Frames=new List<BitmapSource>(); public List<int> Delays=new List<int>(); }
@@ -528,7 +490,7 @@ namespace OfficeChat {
                         string text=gif.TryGetValue("title",out title) ? Convert.ToString(title) : "GIF";
                         addTile(String.IsNullOrWhiteSpace(text) ? "GIF" : text,
                             delegate { using (var stream=File.OpenRead(FetchGif(preview,"p-"+id))) return DecodeHistoryGif(stream,112); },
-                            ()=>FetchGif(full,"giphy-"+id),-1);
+                            ()=>SaveGiphyGif(Root,id,full,preview),-1);
                     }
                     status.Visibility=grid.Children.Count==0 ? Visibility.Visible : Visibility.Collapsed;
                     status.Text="Нічого не знайдено.";
@@ -586,11 +548,58 @@ namespace OfficeChat {
                 media.Host.EndsWith(".giphy.com",StringComparison.OrdinalIgnoreCase) ? media.AbsoluteUri : null;
         }
 
+        static string SaveGiphyGif(string root,string id,string full,string preview) {
+            var folder=Path.Combine(root,"clipboard-images");
+            Directory.CreateDirectory(folder);
+            var target=Path.Combine(folder,"giphy-"+id+".gif");
+            if (File.Exists(target)) return target;
+            foreach (var rendition in new[]{full,preview}.Distinct()) {
+                try {
+                    string cached=FetchGif(rendition,(rendition==full ? "full-" : "p-")+id);
+                    using (var stream=File.OpenRead(cached)) {
+                        var frames=DecodeHistoryGif(stream,112);
+                        if (frames==null || frames.Frames.Count<2) continue;
+                    }
+                    string temporary=Path.Combine(folder,Guid.NewGuid().ToString("N")+".tmp");
+                    try {
+                        File.Copy(cached,temporary);
+                        try {File.Move(temporary,target);}
+                        catch (IOException) {if (!File.Exists(target)) throw;}
+                    } finally {File.Delete(temporary);}
+                    return target;
+                } catch (System.Net.WebException) { }
+                catch (ArgumentException) { }
+                catch (EndOfStreamException) { }
+                catch (InvalidDataException) { }
+            }
+            throw new IOException("Не вдалося завантажити анімований GIF.");
+        }
+
         static string FetchGif(string url,string name) {
             string folder=Path.Combine(Path.GetTempPath(),"OfficeChatGif");
             Directory.CreateDirectory(folder);
             string path=Path.Combine(folder,name+".gif");
-            if (!File.Exists(path)) using (var web=new System.Net.WebClient()) web.DownloadFile(url,path);
+            if (File.Exists(path)) return path;
+            string temporary=Path.Combine(folder,Guid.NewGuid().ToString("N")+".tmp");
+            var request=(System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+            request.AllowAutoRedirect=false;
+            request.Timeout=8000;
+            request.ReadWriteTimeout=8000;
+            try {
+                using (var response=request.GetResponse())
+                using (var input=response.GetResponseStream())
+                using (var output=File.Create(temporary)) {
+                    if (response.ContentLength>PreviewByteLimit) throw new InvalidDataException();
+                    var buffer=new byte[16384];
+                    int count;
+                    while ((count=input.Read(buffer,0,buffer.Length))>0) {
+                        if (output.Length+count>PreviewByteLimit) throw new InvalidDataException();
+                        output.Write(buffer,0,count);
+                    }
+                }
+                try {File.Move(temporary,path);}
+                catch (IOException) {if (!File.Exists(path)) throw;}
+            } finally {File.Delete(temporary);}
             return path;
         }
 

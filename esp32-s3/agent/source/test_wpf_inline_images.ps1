@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-param([string]$PreviewPath,[string]$Fixture)
+param([string]$PreviewPath,[string]$Fixture,[string]$GifFixture)
 
 $ErrorActionPreference='Stop'
 if (!$Fixture) {
@@ -12,13 +12,14 @@ if (!$Fixture) {
         [IO.File]::WriteAllBytes((Join-Path $stage 'OfficeChat.exe'),[Convert]::FromBase64String($encoded))
         $options=@()
         if ($PreviewPath) { $options=@('-PreviewPath',[IO.Path]::GetFullPath($PreviewPath)) }
+        if ($GifFixture) { $options+=@('-GifFixture',[IO.Path]::GetFullPath($GifFixture)) }
         & powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File $PSCommandPath -Fixture $stage @options
         if ($LASTEXITCODE) { throw "Inline PNG fixture failed ($LASTEXITCODE)" }
     } finally { [IO.Directory]::Delete($stage,$true) }
     return
 }
 
-Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase,System.Drawing
+Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase,System.Drawing,System.Web.Extensions
 $dispatcher=[Windows.Threading.Dispatcher]::CurrentDispatcher
 [Threading.SynchronizationContext]::SetSynchronizationContext([Windows.Threading.DispatcherSynchronizationContext]::new($dispatcher))
 function Wait-For([scriptblock]$condition,$message) {
@@ -86,11 +87,16 @@ $invalid=New-Row 'invalid.png' $fallback $true 2 ''
 $document=New-Row 'notes.txt' $fallback $false 3 ''
 $mixed=New-Row 'morning.png' '11223344' $true 1 ''
 $mixed.items+=@(@{name='notes.txt';key='1';kind='file'},@{name='evening.png';key='2';kind='file'})
-$rows=@($incoming,$outgoing,$missing,$invalid,$document,$mixed)
+$incomingGif=New-Row 'giphy-regression.gif' '23456789' $false 1 ''
+$incomingGif.items+=@{name='notes.txt';key='1';kind='file'}
+$outgoingGif=New-Row 'giphy-regression.gif' '23456789' $true 2 ''
+$invalidGif=New-Row 'invalid.gif' $fallback $false 4 ''
+$rows=@($incoming,$outgoing,$missing,$invalid,$document,$mixed,$incomingGif,$outgoingGif,$invalidGif)
 New-Swatch 'morning.png' '#1E8279' '#F3BC65'
 New-Swatch 'evening.png' '#665AA5' '#D87773'
 [IO.File]::WriteAllBytes((Join-Path $Fixture 'invalid.png'),[byte[]](137,80,78,71,13,10,26,10))
 [IO.File]::WriteAllText((Join-Path $Fixture 'notes.txt'),'Plain text fixture')
+[IO.File]::WriteAllBytes((Join-Path $Fixture 'invalid.gif'),[byte[]](71,73,70,56,57,97))
 # Clipboard imports use content-addressed PNG names. Keep a valid and a corrupt example.
 foreach ($row in $incoming,$invalid) {
     $original=Join-Path $Fixture $row.items[0].name
@@ -127,6 +133,14 @@ try {
         },$false).Invoke()
     } finally { $init.Dispose() }
     $type=[Reflection.Assembly]::LoadFrom((Join-Path $Fixture 'OfficeChat.exe')).GetType('OfficeChat.ChatApp',$true)
+    if (!$GifFixture) {
+        $flags=[Reflection.BindingFlags]'Static,NonPublic'
+        $gif=$type.GetMethod('FindBundledGifs',$flags).Invoke($null,@('rocket'))[0]
+        $GifFixture=$type.GetMethod('SaveBundledGif',$flags).Invoke($null,@($Fixture,$gif))
+    }
+    [IO.File]::Copy($GifFixture,(Join-Path $Fixture 'giphy-regression.gif'))
+    $workers=$type.GetField('previewWorkers',[Reflection.BindingFlags]'Static,NonPublic').GetValue($null)
+    $capacity=$workers.CurrentCount
     $app=[Activator]::CreateInstance($type,$true)
     $app.Root=$Fixture
     $type.GetField('backend','Instance,NonPublic').SetValue($app,$rs)
@@ -171,12 +185,13 @@ try {
     Check-Pixels $capture (ById (ById $pane $outgoing.id) 'InlineImagePreview') '#665AA5' '#D87773'
     $select.Invoke($app,@($fallback))
     $app.RefreshConversation()
-    Wait-For { $calls.ContainsKey("$($missing.id)/0") -and $calls.ContainsKey("$($invalid.id)/0") -and (ById $pane $document.id) } 'Fallback attachment rows did not load'
+    Wait-For { $calls.ContainsKey("$($missing.id)/0") -and $calls.ContainsKey("$($invalid.id)/0") -and
+        $calls.ContainsKey("$($invalidGif.id)/0") -and (ById $pane $document.id) } 'Fallback attachment rows did not load'
     # Wait for decode and then drain UI continuations before inspecting fallback.
     Wait-For { $workers.CurrentCount -eq $capacity } 'Preview workers did not finish'
     Wait-For { $true } 'Dispatcher did not drain'
     Check (!$calls.ContainsKey("$($document.id)/0")) 'Non-image attachment requested image decoding'
-    foreach ($row in $missing,$invalid,$document) {
+    foreach ($row in $missing,$invalid,$document,$invalidGif) {
         $bubble=ById $pane $row.id
         $preview=ById $bubble 'InlineImagePreview'
         $name=ById $bubble 'AttachmentName'
@@ -217,14 +232,49 @@ try {
         if ($i -eq 0) { Check-Pixels $narrow $image '#1E8279' '#F3BC65' }
         else { Check-Pixels $narrow $image '#665AA5' '#D87773' }
     }
+    $window.Width=640
+    $window.Height=850
+    $select.Invoke($app,@($incomingGif.conversation_id))
+    $app.RefreshConversation()
+    Wait-For {
+        foreach ($row in $incomingGif,$outgoingGif) {
+            $img=ById (ById $pane $row.id) 'InlineImagePreview'
+            if (!$img -or !$img.IsVisible -or !$img.Source) { return $false }
+        }
+        return $true
+    } 'Incoming and outgoing GIF did not render'
+    foreach ($row in $incomingGif,$outgoingGif) {
+        $bubble=ById $pane $row.id
+        $label=ById $bubble 'AttachmentName'
+        Check (!$label.IsVisible) 'GIF filename is still visible alongside the preview'
+    }
+    $incomingCard=ById $pane $incomingGif.id
+    Check (@(ById $incomingCard 'AttachmentName' -All | Where-Object IsVisible).Count -eq 1) 'Mixed GIF message lost the ordinary attachment'
+    $animatedImage=ById (ById $pane $outgoingGif.id) 'InlineImagePreview'
+    $motion=$type.Assembly.GetType('OfficeChat.Motion',$true).GetProperty('Enabled').GetValue($null)
+    if ($motion) {
+        $firstFrame=$animatedImage.Source
+        Wait-For { ![object]::ReferenceEquals($animatedImage.Source,$firstFrame) } 'GIF frames did not advance'
+    }
+    $serializer=[Web.Script.Serialization.JavaScriptSerializer]::new()
+    $toastRow=$serializer.DeserializeObject(($incomingGif | ConvertTo-Json -Depth 8 -Compress))
+    $entry=[Activator]::CreateInstance($type.GetNestedType('JournalEntry',[Reflection.BindingFlags]::NonPublic),@($toastRow))
+    $type.GetMethod('ShowInboxToast',[Reflection.BindingFlags]'Instance,NonPublic').Invoke($app,@($entry))
+    $toast= @([Windows.PresentationSource]::CurrentSources |
+        ForEach-Object { $_.RootVisual } | Where-Object { $_ -and [Windows.Automation.AutomationProperties]::GetAutomationId($_) -eq 'IncomingToast' })[0]
+    Wait-For {
+        $img=ById $toast 'InlineImagePreview'
+        $img -and $img.IsVisible -and $img.Source
+    } 'Notification did not render the incoming GIF'
     if ($PreviewPath) {
         $encoder=[Windows.Media.Imaging.PngBitmapEncoder]::new()
         $encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($capture))
         $stream=[IO.File]::Create($PreviewPath)
         try { $encoder.Save($stream) } finally { $stream.Dispose() }
     }
-    'PASS rendered incoming and outgoing PNG pixels, missing/corrupt/non-image fallback, narrow mixed attachment layout'
+    'PASS inline PNG pixels, incoming and outgoing GIF, notification, corrupt-file fallback, mixed attachment layout'
 } finally {
+    if ($toast) { $toast.Close() }
     if ($window) { $window.Close() }
     $rs.Dispose()
 }

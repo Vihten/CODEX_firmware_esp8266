@@ -361,7 +361,7 @@ namespace OfficeChat {
         }
 
         FrameworkElement JournalFile(string id,JournalItem item,bool toast,Action<JournalItem> previewReady) {
-            bool inlineImage=HistoryRaster(item);
+            bool inlineImage=HistoryImage(item);
             var caption=JournalItemName(item);
             var face=inlineImage ? HistoryImageCaption(id,item,caption,toast ? null : threadScroll,toast,previewReady) : caption;
             if(!item.Actionable) {
@@ -422,10 +422,10 @@ namespace OfficeChat {
             };
             // Automatic image rendering uses only the local preview resolver.
             // Keep the interactive resolver on the actual buttons for images.
-            if (!inlineImage && !IsGif(item))
+            if (!inlineImage)
                 row.MouseEnter+=delegate {if(!journalDragging) availability();};
             open.PreviewKeyDown+=delegate {dragged=false;};
-            if(item.Legacy && !inlineImage && !IsGif(item)) availability();
+            if(item.Legacy && !inlineImage) availability();
             Point? down = null;
             open.PreviewMouseLeftButtonDown += delegate(object sender,MouseButtonEventArgs e) {
                 down = e.GetPosition(open); dragged = false;
@@ -465,7 +465,7 @@ namespace OfficeChat {
         FrameworkElement JournalFiles(JournalEntry msg,bool toast,Action<JournalItem> previewReady=null) {
             Func<JournalItem,FrameworkElement> make=item=>JournalFile(msg.Id,item,toast,previewReady);
             if(msg.Items.Length==1) return make(msg.Items[0]);
-            bool images=!toast && msg.Items.Any(HistoryRaster);
+            bool images=!toast && msg.Items.Any(HistoryImage);
             if(images && msg.Items.Length<=12) {
                 var stack=new StackPanel();
                 foreach(var item in msg.Items) stack.Children.Add(make(item));
@@ -961,7 +961,7 @@ namespace OfficeChat {
             layout.Children.Add(railShell);
             // A picture runs under the floating rail. Text and file rows keep a gutter for it,
             // so the actions never cover words when they appear.
-            bool picture=msg.Items.Any(HistoryRaster);
+            bool picture=msg.Items.Any(HistoryImage);
             if(!picture) content.Margin=new Thickness(0,0,38,0);
             window.Content=ToastFrame(layout,window);
             // The reply key floats at the bottom-right like the rail: over the picture's corner,

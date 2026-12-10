@@ -16,8 +16,8 @@ namespace OfficeChat {
         const long PreviewPixelLimit=16000000;
         static readonly SemaphoreSlim previewWorkers=new SemaphoreSlim(2);
 
-        static bool HistoryRaster(JournalItem item) {
-            return !item.Directory && IsPreviewImage(item.Name) && !IsGif(item) &&
+        static bool HistoryImage(JournalItem item) {
+            return !item.Directory && IsPreviewImage(item.Name) &&
                 (!item.Size.HasValue || item.Size.Value<=PreviewByteLimit);
         }
 
@@ -91,8 +91,9 @@ namespace OfficeChat {
         // acquire decoded pixels; retain the measured aspect ratio when evicting them.
         FrameworkElement HistoryImageCaption(string id,JournalItem item,FrameworkElement caption,
             ScrollViewer scroll,bool toast,Action<JournalItem> previewReady) {
-            double maxWidth=toast ? 640 : 440;
-            double maxHeight=toast ? Math.Min(360,SystemParameters.WorkArea.Height/2.4) : 300;
+            bool animated=IsGif(item);
+            double maxWidth=animated ? 280 : toast ? 640 : 440;
+            double maxHeight=toast ? Math.Min(animated ? 280 : 360,SystemParameters.WorkArea.Height/2.4) : animated ? 280 : 300;
             bool clipboardImage=Regex.IsMatch(item.Name,@"\AЗображення-[0-9a-fA-F]{64}\.png\z",RegexOptions.CultureInvariant);
             var panel=new StackPanel {ToolTip=item.Name};
             var image=JournalId(new Image {Stretch=Stretch.Uniform},"InlineImagePreview");
@@ -119,6 +120,8 @@ namespace OfficeChat {
             Action release=delegate {
                 if (pending!=null) {pending.Cancel(); pending=null;}
                 if (retry!=null) {retry.Stop(); retry=null;}
+                var playback=image.Tag as DispatcherTimer;
+                if (playback!=null) {playback.Stop(); image.Tag=null;}
                 image.Source=null;
             };
             Action refresh=null;
@@ -144,7 +147,12 @@ namespace OfficeChat {
                 if (failed || pending!=null || retry!=null || image.Source!=null) return;
                 var request=pending=new CancellationTokenSource();
                 try {
-                    var pixels=await LoadHistoryImage(id,item,s=>DecodeHistoryRaster(s,item.Name),request.Token);
+                    GifFrames frames=null;
+                    BitmapSource pixels;
+                    if (animated) {
+                        frames=await LoadHistoryImage(id,item,s=>DecodeHistoryGif(s),request.Token);
+                        pixels=frames!=null && frames.Frames.Count>0 ? frames.Frames[0] : null;
+                    } else pixels=await LoadHistoryImage(id,item,s=>DecodeHistoryRaster(s,item.Name),request.Token);
                     if (pending!=request) return;
                     if (pixels==null) {giveUp(); return;}
                     double scale=Math.Min(maxWidth/pixels.PixelWidth,maxHeight/pixels.PixelHeight);
@@ -153,6 +161,7 @@ namespace OfficeChat {
                     // Small pictures grow at most to twice their size so they stay sharp.
                     if (toast) fit.MaxWidth=Math.Min(maxWidth,pixels.PixelWidth*2);
                     image.Source=pixels;
+                    if (frames!=null && Motion.Enabled) PlayGif(image,frames);
                     fit.Visibility=Visibility.Visible;
                     if (toast && Motion.Enabled) {
                         // The card grows with the picture instead of jumping to its new height.
@@ -163,7 +172,7 @@ namespace OfficeChat {
                         fit.BeginAnimation(UIElement.OpacityProperty,new System.Windows.Media.Animation.DoubleAnimation(0,1,span) {
                             EasingFunction=ease,FillBehavior=System.Windows.Media.Animation.FillBehavior.Stop});
                     }
-                    if (toast || clipboardImage) caption.Visibility=Visibility.Collapsed;
+                    if (toast || clipboardImage || animated) caption.Visibility=Visibility.Collapsed;
                     if (previewReady!=null) previewReady(item);
                 } catch (Exception) {
                     if (pending==request) {pending=null; giveUp();}

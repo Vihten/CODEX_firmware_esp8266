@@ -533,8 +533,6 @@ namespace OfficeChat {
                 body.Foreground=ThreadInk(message.Outgoing);
                 body.Margin=new Thickness(0,4,0,2); stack.Children.Add(body);
             }
-            var gif=GifPreview(entry);
-            if(gif!=null) stack.Children.Add(gif);
             if(entry.Items.Length>0) {
                 stack.Children.Add(JournalFiles(entry,false));
             }

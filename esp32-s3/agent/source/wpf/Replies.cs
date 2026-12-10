@@ -43,7 +43,7 @@ namespace OfficeChat {
             int line=text.IndexOf('\n');
             if (line>=0) text=text.Substring(0,line).TrimEnd()+" …";
             if (text.Length==0) {
-                if (entry.Items.Length>0) text=(HistoryRaster(entry.Items[0]) ? "🖼 " : "📎 ")+entry.Items[0].Name;
+                if (entry.Items.Length>0) text=(HistoryImage(entry.Items[0]) ? "🖼 " : "📎 ")+entry.Items[0].Name;
                 else if (entry.File.Length>0) text="📎 "+entry.File;
                 else text="Повідомлення";
             }

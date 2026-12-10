@@ -76,10 +76,10 @@ $port = $reservation.Client.LocalEndPoint.Port
 $reservation.Close()
 # Reusable election fixtures include arbitrary test identities.
 function Send-FixtureChime($Peer,$Device,$Id) { $Peer.SendBoardChime($Device,$Id,$null) }
-function Start-Fixture($Index,$Id,$Name,$Target=$addresses[1-$Index]) {
+function Start-Fixture($Index,$Id,$Name,$Target=$addresses[1-$Index],$DiscoveryPort=$port) {
     $dir = Join-Path $root $Id
     foreach ($sub in 'inbox','seen') { [void][IO.Directory]::CreateDirectory((Join-Path $dir $sub)) }
-    Start-ChatPeerRuntime $dir $Id $Name -BindAddress $addresses[$Index] -DiscoveryAddress $Target -DiscoveryPort $port -TcpPort 0
+    Start-ChatPeerRuntime $dir $Id $Name -BindAddress $addresses[$Index] -DiscoveryAddress $Target -DiscoveryPort $DiscoveryPort -TcpPort 0
 }
 function Test-BeaconReplies($ReceiverPin,$SenderPort,$ReceiverPeerPin) {
     # The legacy announcer transmits from an ephemeral port and listens on the discovery port.
@@ -713,6 +713,36 @@ try {
     'PASS: validated board journal, eligible local and trusted remote selection, durable chime claims and restart.'
     $recovered = [guid]::NewGuid().ToString()
     Check ((Send-ChatPeerMessage $a $bId $recovered 'after restart') -ceq $recovered) 'Reconnected route did not deliver'
+    Stop-ChatPeerRuntime $a
+    Stop-ChatPeerRuntime $b
+    # Different discovery ports model a network that drops all UDP between these hosts.
+    $portPicker = [Net.Sockets.UdpClient]::new(0)
+    try {
+        $otherPort = $portPicker.Client.LocalEndPoint.Port
+        if ($otherPort -eq $port) {
+            $secondPicker = [Net.Sockets.UdpClient]::new(0)
+            try { $otherPort = $secondPicker.Client.LocalEndPoint.Port } finally { $secondPicker.Close() }
+        }
+    } finally { $portPicker.Close() }
+    $a = Start-Fixture 0 $aId 'Fixture A' '127.0.0.4'
+    $b = Start-Fixture 1 $bId 'Fixture B' '127.0.0.4' $otherPort
+    Set-ChatPeerTrust $a $bId 'Fixture B' $b.Pin
+    Set-ChatPeerTrust $b $aId 'Fixture A' $a.Pin
+    $a.RestoreRoute($bId,$b.Pin,[string]$addresses[1],$b.TcpPort)
+    $clock.Restart()
+    while (-not (Get-ChatPeerRoster $a).online) {
+        Check ($clock.Elapsed.TotalSeconds -lt 8) 'Pinned TCP did not recover without UDP'
+        Start-Sleep -Milliseconds 100
+    }
+    Check (-not (Get-ChatPeerRoster $b).online) 'UDP unexpectedly reached the isolated fixture'
+    $recovered = [guid]::NewGuid().ToString()
+    Check ((Send-ChatPeerMessage $a $bId $recovered 'without UDP') -ceq $recovered) 'Authenticated fallback did not deliver'
+    $wrongPin = 'AA' * 32
+    Set-ChatPeerTrust $a $bId 'Fixture B' $wrongPin
+    $a.RestoreRoute($bId,$wrongPin,[string]$addresses[1],$b.TcpPort)
+    Start-Sleep -Seconds 3
+    Check (-not (Get-ChatPeerRoster $a).online) 'Saved address accepted the wrong certificate'
+    'PASS: authenticated TCP restored a pinned route and delivered a message without UDP.'
     'PASS: one-way discovery kept unpaired candidates and approved peers visible past TTL; delivery required bilateral approval.'
     'PASS: loopback UDP discovery, bilateral TLS pins, sender ID/name checks, validated receipt, durable deduplication, bounded text, reverse delivery and restart.'
 } finally {

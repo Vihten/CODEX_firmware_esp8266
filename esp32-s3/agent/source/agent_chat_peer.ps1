@@ -52,6 +52,7 @@ public sealed class PeerWireV1 : IDisposable {
 
     public sealed class Row {
         public string id, name, pin, address;
+        public int port;
         public string avatar_style, avatar_palette;
         public string contact_utc, agent_version, last_error;
         public bool? file_capable, file2_capable;
@@ -135,6 +136,8 @@ public sealed class PeerWireV1 : IDisposable {
     sealed class Binding {
         public string Name, Pin;
         public IPAddress Route;
+        public int RoutePort = 4215;
+        public long NextReconnect, ReconnectedUntil;
         public string Contact, Release, LastError;
         public bool? Files, Files2;
         public bool SignalsSupported;
@@ -146,7 +149,9 @@ public sealed class PeerWireV1 : IDisposable {
     readonly Dictionary<string, Binding> trust = new Dictionary<string, Binding>();
     readonly Dictionary<string, Location> locations = new Dictionary<string, Location>();
     // Discovery thread only. Refresh once per announcement, never per incoming datagram.
-    UnicastIPAddressInformation[] lanLinks = new UnicastIPAddressInformation[0];
+    volatile UnicastIPAddressInformation[] lanLinks = new UnicastIPAddressInformation[0];
+    static readonly IPAddress discoveryGroup = IPAddress.Parse("239.255.42.14");
+    readonly HashSet<IPAddress> multicastLinks = new HashSet<IPAddress>();
     // Discovery-thread only. Charge attempts even if the socket send fails.
     readonly Stopwatch replyClock = Stopwatch.StartNew();
     readonly Dictionary<string,long> lastReply = new Dictionary<string,long>();
@@ -298,6 +303,7 @@ public sealed class PeerWireV1 : IDisposable {
             Location seen;
             if (locations.TryGetValue(pin,out seen) && seen.Id == peer && seen.Name == displayName) {
                 binding.Route = seen.Endpoint.Address;
+                binding.RoutePort = seen.Endpoint.Port;
                 binding.Contact = DateTime.UtcNow.Subtract(seen.Age.Elapsed).ToString("o");
             }
             trust[peer] = binding;
@@ -305,11 +311,17 @@ public sealed class PeerWireV1 : IDisposable {
     }
     public void Remove(string peer) { lock (gate) trust.Remove(peer); }
     public void RestoreRoute(string peer, string pin, string address) {
+        RestoreRoute(peer,pin,address,4215);
+    }
+    public void RestoreRoute(string peer, string pin, string address, int port) {
         IPAddress ip;
-        if (!IPAddress.TryParse(address,out ip) || ip.AddressFamily != AddressFamily.InterNetwork) return;
+        if (!IPAddress.TryParse(address,out ip) || ip.AddressFamily != AddressFamily.InterNetwork || port<1 || port>65535) return;
         lock (gate) {
             Binding b;
-            if (trust.TryGetValue(peer,out b) && b.Pin == pin && b.Route == null) b.Route = ip;
+            if (trust.TryGetValue(peer,out b) && b.Pin == pin && b.Route == null) {
+                b.Route = ip;
+                b.RoutePort = port;
+            }
         }
     }
     public void RefreshAdapters(string[] adapterIds) {
@@ -327,6 +339,15 @@ public sealed class PeerWireV1 : IDisposable {
     }
     const int AiLifetimeMs = 12000;
     readonly Stopwatch aiClock = Stopwatch.StartNew();
+    Task reconnect;
+    long nextReconnectCheck;
+    IPEndPoint ReachableEndpoint(string peer, Binding b) {
+        Location loc = Find(peer,b);
+        if (loc != null && LocalPeer(loc.Endpoint.Address)) return loc.Endpoint;
+        if (b.Route != null && b.ReconnectedUntil > aiClock.ElapsedMilliseconds && LocalPeer(b.Route))
+            return new IPEndPoint(b.Route,b.RoutePort);
+        return null;
+    }
     volatile bool localAiWorking;
     public void SetAiWorking(bool working) { localAiWorking = working; }
 
@@ -335,7 +356,8 @@ public sealed class PeerWireV1 : IDisposable {
             ai_working=x.Value.AiUntil>aiClock.ElapsedMilliseconds,
             avatar_style=x.Value.AvatarStyle, avatar_palette=x.Value.AvatarPalette,
             contact_utc=x.Value.Contact, agent_version=x.Value.Release, file_capable=x.Value.Files, file2_capable=x.Value.Files2, last_error=x.Value.LastError,
-            address=x.Value.Route == null ? null : x.Value.Route.ToString(), online=Find(x.Key,x.Value)!=null}).ToArray();
+            address=x.Value.Route == null ? null : x.Value.Route.ToString(), port=x.Value.RoutePort,
+            online=ReachableEndpoint(x.Key,x.Value)!=null}).ToArray();
     }
     public Row[] Candidates() {
         lock (gate) return locations.Values.Where(Fresh).Where(x => !trust.ContainsKey(x.Id) && locations.Values.Count(y => y.Id == x.Id && Fresh(y)) == 1).Select(x => new Row {
@@ -465,7 +487,12 @@ public sealed class PeerWireV1 : IDisposable {
                     rejected = "name-changed"; detail = "trusted as '" + b.Name + "'";
                 }
                 if (rejected == null) {
-                    if (b != null) { b.Route = source.Address; b.Contact = DateTime.UtcNow.ToString("o"); }
+                    if (b != null) {
+                        if (!source.Address.Equals(b.Route) || port != b.RoutePort) b.ReconnectedUntil = 0;
+                        b.Route = source.Address;
+                        b.RoutePort = port;
+                        b.Contact = DateTime.UtcNow.ToString("o");
+                    }
                     foreach (var k in locations.Where(x=>!Fresh(x.Value) &&
                         (!Bound(x.Value) || x.Value.Age.ElapsedMilliseconds >= 300000)).Select(x=>x.Key).ToArray())
                         locations.Remove(k);
@@ -552,6 +579,31 @@ public sealed class PeerWireV1 : IDisposable {
             } catch (SocketException) { }
         }
     }
+    void AnnounceMulticast(params byte[][] packets) {
+        if (discoveryAddress != null || IPAddress.IsLoopback(bind)) return;
+        var addresses = lanLinks.Select(link=>link.Address).Distinct().ToArray();
+        foreach (var address in multicastLinks.Except(addresses).ToArray()) {
+            try { udp.Client.SetSocketOption(SocketOptionLevel.IP,SocketOptionName.DropMembership,
+                                            new MulticastOption(discoveryGroup,address)); }
+            catch (SocketException) { }
+            multicastLinks.Remove(address);
+        }
+        foreach (var address in addresses) {
+            try {
+                if (!multicastLinks.Contains(address)) {
+                    udp.JoinMulticastGroup(discoveryGroup,address);
+                    multicastLinks.Add(address);
+                }
+                using (var outbound = new UdpClient(new IPEndPoint(address,0))) {
+                    outbound.Ttl = 1;
+                    outbound.Client.SetSocketOption(SocketOptionLevel.IP,SocketOptionName.MulticastTimeToLive,1);
+                    outbound.Client.SetSocketOption(SocketOptionLevel.IP,SocketOptionName.MulticastInterface,address.GetAddressBytes());
+                    foreach (var packet in packets)
+                        outbound.Send(packet,packet.Length,new IPEndPoint(discoveryGroup,discoveryPort));
+                }
+            } catch (SocketException) { }
+        }
+    }
     void Discover() {
         var clock = Stopwatch.StartNew();
         long next = 0, nextDirect = 0, nextAi = 0, earliestAi = 0;
@@ -561,7 +613,6 @@ public sealed class PeerWireV1 : IDisposable {
             try {
                 if (clock.ElapsedMilliseconds >= next) {
                     next = clock.ElapsedMilliseconds + 4000;
-                    lanLinks = new UnicastIPAddressInformation[0];
                     if (!IPAddress.IsLoopback(bind)) lanLinks = ActiveLanLinks().ToArray();
                     diagLinks = lanLinks;
                     linksKnown = true;
@@ -571,6 +622,7 @@ public sealed class PeerWireV1 : IDisposable {
                     Announce(info);
                     var avatar = Beacon(false,false,true);
                     Announce(avatar);
+                    AnnounceMulticast(packet,info,avatar);
                     if (clock.ElapsedMilliseconds >= nextDirect) {
                         nextDirect = clock.ElapsedMilliseconds + 12000;
                         IPAddress[] targets;
@@ -582,6 +634,7 @@ public sealed class PeerWireV1 : IDisposable {
                         foreach (var target in targets) { Announce(packet,target); Announce(info,target); Announce(avatar,target); }
                     }
                 }
+                TryReconnect();
                 bool working = localAiWorking;
                 long elapsed = clock.ElapsedMilliseconds;
                 if (elapsed >= nextAi || (working != lastAiWorking && elapsed >= earliestAi)) {
@@ -602,6 +655,40 @@ public sealed class PeerWireV1 : IDisposable {
             } catch (Exception) { if (stopped) break; }
             Thread.Sleep(15);
         }
+    }
+    void TryReconnect() {
+        if (reconnect != null && !reconnect.IsCompleted) return;
+        string peer, pin;
+        Binding binding;
+        IPEndPoint endpoint;
+        long now = aiClock.ElapsedMilliseconds;
+        if (now < nextReconnectCheck) return;
+        nextReconnectCheck = now + 1000;
+        lock (gate) {
+            var candidate = trust.Where(x => {
+                if (x.Value.Route == null || x.Value.NextReconnect > now || !LocalPeer(x.Value.Route)) return false;
+                Location loc = Find(x.Key,x.Value);
+                return loc == null || !Fresh(loc);
+            })
+                .OrderBy(x=>x.Value.NextReconnect).FirstOrDefault();
+            if (candidate.Value == null) return;
+            peer = candidate.Key;
+            binding = candidate.Value;
+            pin = binding.Pin;
+            endpoint = new IPEndPoint(binding.Route,binding.RoutePort);
+            binding.NextReconnect = now + 12000;
+        }
+        reconnect = Task.Run(() => {
+            try {
+                IPAddress target;
+                ExchangeCore(peer,Guid.NewGuid().ToString(),null,out target,"INFO1",null,pin,1500,null,null,
+                    reconnectEndpoint:endpoint,reconnectBinding:binding);
+            } catch (IOException) { }
+              catch (SocketException) { }
+              catch (AuthenticationException) { }
+              catch (ObjectDisposedException) { }
+              catch (InvalidDataException) { }
+        });
     }
     static byte[] Exact(Stream stream, int n) {
         var data = new byte[n];
@@ -1446,7 +1533,7 @@ public sealed class PeerWireV1 : IDisposable {
     bool SignalReady(string peer,string pin) {
         lock (gate) {
             Binding b;
-            if (!trust.TryGetValue(peer,out b) || b.Pin!=pin || Find(peer,b)==null) return false;
+            if (!trust.TryGetValue(peer,out b) || b.Pin!=pin || ReachableEndpoint(peer,b)==null) return false;
             if (b.SignalsSupported) return true;
             if (b.NextSignalProbe>DateTime.UtcNow) return false;
             b.NextSignalProbe=DateTime.UtcNow.AddMinutes(10);
@@ -1571,7 +1658,8 @@ public sealed class PeerWireV1 : IDisposable {
         return ExchangeCore(recipient,uuid,body,out target,op,device,selectedPin,timeoutMs,null,null);
     }
     string ExchangeCore(string recipient,string uuid,string body,out IPAddress target,string op,string device,string selectedPin,
-                        int timeoutMs,FileStream source,FileOffer offer,Action<string,long> progress=null,BatchTransfer transfer=null,bool preDiagnostics=false) {
+                        int timeoutMs,FileStream source,FileOffer offer,Action<string,long> progress=null,BatchTransfer transfer=null,
+                        bool preDiagnostics=false,IPEndPoint reconnectEndpoint=null,Binding reconnectBinding=null) {
         target = null;
         if (op=="SEND" || op=="SEND_BOARD_NOTICE") CheckMessage(uuid,body);
         Binding b;
@@ -1581,9 +1669,11 @@ public sealed class PeerWireV1 : IDisposable {
                 Require(!stopped && recipient != id && trust.ContainsKey(recipient), "Untrusted recipient");
                 b = trust[recipient];
                 Require(selectedPin==null || selectedPin==b.Pin,"Selected peer binding changed");
-                Location loc = Find(recipient,b);
-                Require(loc != null,"Peer offline");
-                endpoint = loc.Endpoint;
+                if (reconnectEndpoint != null)
+                    Require(b == reconnectBinding && reconnectEndpoint.Address.Equals(b.Route) && reconnectEndpoint.Port == b.RoutePort &&
+                        LocalPeer(reconnectEndpoint.Address),"Saved peer route changed");
+                endpoint = reconnectEndpoint ?? ReachableEndpoint(recipient,b);
+                Require(endpoint != null,"Peer offline");
                 target = endpoint.Address;
                 if (transfer!=null) { transfer.Check(); transfer.Client=client; }
                 active.Add(client);
@@ -1619,6 +1709,9 @@ public sealed class PeerWireV1 : IDisposable {
                                 b.Files = info[6]!="NONE";
                                 if (op=="INFO2") b.Files2=true;
                                 b.Contact = DateTime.UtcNow.ToString("o");
+                                if (reconnectEndpoint != null && b == reconnectBinding && endpoint.Address.Equals(b.Route) &&
+                                    endpoint.Port == b.RoutePort && LocalPeer(endpoint.Address))
+                                    b.ReconnectedUntil = aiClock.ElapsedMilliseconds + 40000;
                             }
                             return info[5];
                         }
@@ -2363,6 +2456,7 @@ public sealed class PeerWireV1 : IDisposable {
         if (typingWorker!=null && typingWorker.IsAlive) typingWorker.Join();
         if (readWorker!=null && readWorker.IsAlive) readWorker.Join();
         if (discovery != null && discovery.IsAlive) discovery.Join();
+        if (reconnect != null) reconnect.GetAwaiter().GetResult();
     }
 }
 }

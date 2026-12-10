@@ -402,8 +402,11 @@ function Sync-ChatTrust($Root,$Context) {
                 try {
                     $hint = Read-ChatObject (Join-Path $Root "routes/$id.json")
                     if ($hint.pin -ceq $row.fingerprint) {
-                        $Context.Peer.RestoreRoute($id,$row.fingerprint,[string]$hint.address)
+                        $port = 4215
+                        if ($hint.port -is [int] -and $hint.port -ge 1 -and $hint.port -le 65535) { $port = $hint.port }
+                        $Context.Peer.RestoreRoute($id,$row.fingerprint,[string]$hint.address,$port)
                         $row | Add-Member NoteProperty savedRoute $hint.address -Force
+                        $row | Add-Member NoteProperty savedPort $port -Force
                     }
                 } catch { }
             }
@@ -445,10 +448,11 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
         foreach ($peer in (Get-ChatPeerRoster $Context.Peer | Sort-Object id)) {
             $binding = $Context.Applied[$peer.id]
             if ($binding) {
-                if ($peer.address -and $peer.online -and $binding.savedRoute -cne $peer.address) {
+                if ($peer.address -and $peer.online -and ($binding.savedRoute -cne $peer.address -or $binding.savedPort -ne $peer.port)) {
                     try {
-                        Write-ChatObject (Join-Path $Root "routes/$($peer.id).json") @{pin=$binding.fingerprint;address=$peer.address}
+                        Write-ChatObject (Join-Path $Root "routes/$($peer.id).json") @{pin=$binding.fingerprint;address=$peer.address;port=$peer.port}
                         $binding | Add-Member NoteProperty savedRoute $peer.address -Force
+                        $binding | Add-Member NoteProperty savedPort $peer.port -Force
                     } catch { }
                 }
                 if ($peer.online) { $Context.Online[$peer.id] = $true }

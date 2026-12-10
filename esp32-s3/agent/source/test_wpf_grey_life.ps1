@@ -148,15 +148,43 @@ try {
     Check (!$rim.IsEmpty -and [Math]::Abs((Field greyFloor).Y-($rim.Top+2)) -lt .5) "Grey's floor is not the composer rim: floor=$((Field greyFloor).Y) rim=$($rim.Top)"
 
     # Switching conversations: Grey climbs out from behind one of the messages on screen.
-    for ($attempt=0;$attempt -lt 3;$attempt++) {
+    $last=''; $ways=@{}
+    for ($attempt=0;$attempt -lt 12;$attempt++) {
         Invoke-Chat GreyEnterThread
         Tick
-        Check ((Act) -ceq 'emerge' -and (Field greyOn).Source -and $cards -contains (Field greyOn).Source) "A conversation switch did not bring Grey out of a message (act=$(Act))"
+        $way=Field greyEntry; $ways[$way]=1
+        Check ((Act) -ceq 'emerge' -and $way -cne $last) "A conversation switch did not bring Grey in, or the same way twice (act=$(Act), $last then $way)"
+        $last=$way
+        if ($way -ceq 'walk') {Check ([object]::ReferenceEquals((Field greyOn),(Field greyFloor))) 'Walking in does not follow the floor'}
+        else {Check ((Field greyOn).Source -and $cards -contains (Field greyOn).Source) "A conversation switch did not bring Grey out of a message ($way)"}
         $sprite=Field greySprite
-        Check ($null -ne $sprite.Clip -and $sprite.Clip.Bounds.Bottom -lt 45) 'Emerging Grey is not hidden behind the message edge'
-        for ($i=0;$i -lt 30;$i++) {Tick}
-        Check ((Act) -cne 'emerge' -and $null -eq $sprite.Clip) 'Grey stayed half hidden after emerging'
+        $hidden=$false; $x=Field greyX
+        $was=(Field greyPosition).X; $from=$was; $peak=0.0
+        for ($i=0;$i -lt 400 -and (Act) -ceq 'emerge';$i++) {
+            Tick .016
+            if ((Act) -cne 'emerge') {break}
+            $at=(Field greyPosition)
+            Check ([Math]::Abs($at.X-$was) -lt 12) "Grey jumped sideways while entering ($way)"
+            $was=$at.X
+            $peak=[Math]::Max($peak,(Field greyFeet)-45*(Field greyScale).ScaleX-$at.Y)
+            # The first frame shows at most a sliver of him.
+            if ($i -eq 0) {
+                $cut=if ($sprite.Clip) {$sprite.Clip.Bounds} else {$null}
+                $hidden=switch ($way) {
+                    'clamber' {$sprite.Action -ceq 'clamber'}
+                    'pop' {$cut -and $cut.Bottom -lt 15}
+                    'walk' {$cut -and ($cut.Left -gt 55 -or $cut.Right -lt 13)}
+                }
+            }
+        }
+        Check $hidden "Grey was in plain view before he came in ($way)"
+        Check ([Math]::Abs((Field greyPosition).X-$x) -lt 2) "The entrance ended away from his place ($way)"
+        if ($way -ceq 'pop') {Check ($peak -gt 25) "Springing out he never left the ledge ($peak)"}
+        if ($way -ceq 'walk') {Check ([Math]::Abs($from-$x) -gt 60) 'Walking in covered no ground'}
+        for ($i=0;$i -lt 10;$i++) {Tick}
+        Check ((Act) -cne 'emerge' -and $null -eq $sprite.Clip) "Grey stayed half hidden after entering ($way)"
     }
+    Check ($ways.Count -eq 3) "Only these entrances were seen: $($ways.Keys -join ',')"
 
     $all=@{}
     $script:climbs=0; $script:leaps=0; $script:lastLeg=$null

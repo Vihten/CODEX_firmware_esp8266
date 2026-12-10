@@ -131,6 +131,47 @@ namespace OfficeChat {
             });
         }
         static readonly Drawing NearFore=Foreleg(Coat), FarFore=Foreleg(Deep), NearHind=Hindleg(Coat), FarHind=Hindleg(Deep);
+        // A forepaw hooked over an edge, seen from the front.
+        static readonly Drawing Mitt=GreyArt.Art(dc=>{
+            GreyArt.Path(dc,Coat,Edge,"M-4.1 1.2 C-4.6 -2.6 -2.6 -4.2 0 -4.2 C2.6 -4.2 4.6 -2.6 4.1 1.2 Q3.4 2.6 0 2.6 Q-3.4 2.6 -4.1 1.2 Z");
+            GreyArt.Path(dc,null,Toe,"M-1.5 2.1 L-1.4 .5 M1.5 2.1 L1.4 .5");
+        });
+        static readonly Pen ArmEdge=GreyArt.Line(Slate,7.6), ArmFill=GreyArt.Line(Coat,5.9);
+        // The desk portrait: the very same cat, lying as a loaf. Its moving parts hang on the
+        // caller's transforms, which animate on their own clocks.
+        public static readonly Rect PortraitArea=new Rect(4,4,60,53);
+        public static DrawingGroup Portrait(Transform breath,Transform tail,Transform nod,Transform squint,Transform blink,Transform jaw) {
+            var picture=new DrawingGroup();
+            var curl=GreyArt.Frozen(Geometry.Parse("M11.6 40 C7 41.8 7.8 44.4 15 44.4 C24 44.4 31 44.6 36.6 42.6"));
+            using (var dc=picture.Open()) {
+                dc.DrawRectangle(Brushes.Transparent,null,PortraitArea);
+                dc.DrawEllipse(GreyArt.Ink("#363E3E3E"),null,new Point(33,45.4),26,2.2);
+                dc.PushTransform(breath);
+                dc.DrawDrawing(LoafBody);
+                dc.PushTransform(tail);
+                dc.DrawGeometry(null,TailEdge,curl);
+                dc.DrawGeometry(null,TailFill,curl);
+                dc.DrawGeometry(null,TailShine,curl);
+                dc.Pop();
+                dc.DrawDrawing(Paws);
+                dc.PushTransform(GreyArt.Frozen(new TranslateTransform(49.8,27.2)));
+                dc.PushTransform(nod);
+                dc.DrawDrawing(Head);
+                dc.PushTransform(jaw);
+                dc.DrawDrawing(OpenMouth);
+                dc.Pop();
+                dc.PushTransform(squint);
+                dc.PushTransform(blink);
+                dc.DrawDrawing(Eyes);
+                dc.Pop();
+                dc.Pop();
+                dc.DrawDrawing(Grump);
+                dc.Pop();
+                dc.Pop();
+                dc.Pop();
+            }
+            return picture;
+        }
         static readonly Drawing Fly=GreyArt.Art(dc=>{
             var halo=new RadialGradientBrush();
             halo.GradientStops.Add(new GradientStop(Color.FromArgb(185,255,221,91),0));
@@ -160,6 +201,15 @@ namespace OfficeChat {
         double lastPhase, lastLook, lastHearts, lastClock, hearts, clock;
         bool right, asleep, hunting, content, meow, wide, eating;
         Point crown, lips;
+        bool hauling; // climbing out from behind an edge: the art's floor line hides what is below
+        Point mittNear, mittFar, shoulderNear, shoulderFar;
+        static readonly Geometry AboveRim=GreyArt.Frozen(new RectangleGeometry(new Rect(-60,-90,190,90+Floor+.4)));
+        static readonly Geometry OverRim=GreyArt.Frozen(new RectangleGeometry(new Rect(-60,-90,190,90+Floor+2.8)));
+        // Smooth 0..1 between two moments.
+        static double Ease(double at,double from,double to) {
+            double k=Unit((at-from)/(to-from));
+            return k*k*(3-2*k);
+        }
 
         public GreyCompanionSprite() {
             IsHitTestVisible=false;
@@ -235,6 +285,7 @@ namespace OfficeChat {
             double[] angle={0,0,0,0}, stretch={1,1,1,1};
             double headX=51.6, headY=18.4, headTurn=6*look, reach=0;
             tailInFront=false;
+            hauling=false;
             for (int i=0;i<4;i++) showLeg[i]=true;
             switch (action) {
                 case "walk":
@@ -249,6 +300,26 @@ namespace OfficeChat {
                     headY+=.6*Math.Sin(2*t);
                     tailCurve=run ? TailCurve(13,26.6, 8.6,27, 4,25.6, .6,23+sway, -2.4,21.6, -3.2,18.6, -1.2,17+flick*.6)
                                   : TailCurve(13,26.6, 7.6,28, 3.8,22.6, 5,16.6+sway, 5.8,12.2, 8.4,9.8, 10.8,11.2+flick*.5);
+                    break;
+                }
+                case "clamber": {
+                    // Out from behind an edge: paws over the rim, a look around, two heaves, up.
+                    shape=Shape.Stand;
+                    double peek=Ease(phase,.1,.27), one=Ease(phase,.45,.58), slip=Ease(phase,.58,.65), two=Ease(phase,.66,.84), stand=Ease(phase,.84,1);
+                    double tilt=-60+14*one+38*two+8*stand;
+                    double sink=41-18*peek-13*one+3.4*slip-13.4*two;
+                    body.RotateAt(tilt,44,34);
+                    body.Translate(-tilt*.2,sink);
+                    headTurn=-tilt*.92+8*Math.Sin((phase-.27)*36)*Ease(phase,.27,.31)*(1-Ease(phase,.41,.46))-9*one*(1-two);
+                    wide=phase<.46;
+                    angle[0]=34*(1-stand); angle[2]=48*(1-stand);
+                    hauling=phase<.93;
+                    showLeg[1]=showLeg[3]=!hauling;
+                    double near=Ease(phase,0,.07), far=Ease(phase,.05,.12), close=Ease(phase,.5,.86);
+                    mittNear=new Point(60.5-13.4*close,Floor+8-8*near);
+                    mittFar=new Point(31.5+11*close,Floor+8-8*far);
+                    shoulderNear=body.Transform(new Point(45,35)); shoulderFar=body.Transform(new Point(41,35));
+                    tailCurve=TailCurve(13,26.6, 8,25, 5.4,19, 6.4,14+sway, 6.8,10, 9,8, 11,9.6+flick);
                     break;
                 }
                 case "climb": {
@@ -441,8 +512,21 @@ namespace OfficeChat {
             dc.DrawGeometry(null,TailFill,tailCurve);
             dc.DrawGeometry(null,TailShine,tailCurve);
         }
+        static void DrawArm(DrawingContext dc,Point from,Point to) {
+            dc.DrawLine(ArmEdge,from,to);
+            dc.DrawLine(ArmFill,from,to);
+        }
+        static void DrawMitt(DrawingContext dc,Point at) {
+            dc.PushTransform(new TranslateTransform(at.X,at.Y));
+            dc.DrawDrawing(Mitt);
+            dc.Pop();
+        }
         protected override void OnRender(DrawingContext dc) {
             dc.PushTransform(facing);
+            if (hauling) {
+                dc.PushClip(AboveRim);
+                DrawArm(dc,shoulderFar,mittFar);
+            }
             dc.PushTransform(posture);
             DrawLeg(dc,0,FarHind);
             DrawLeg(dc,1,FarFore);
@@ -465,6 +549,15 @@ namespace OfficeChat {
             dc.Pop();
             DrawLeg(dc,3,NearFore);
             dc.Pop();
+            if (hauling) {
+                // The near arm reaches across the chest once the head is clear of the rim.
+                if (shoulderNear.Y<Floor) DrawArm(dc,shoulderNear,mittNear);
+                dc.Pop();
+                dc.PushClip(OverRim);
+                DrawMitt(dc,mittFar);
+                DrawMitt(dc,mittNear);
+                dc.Pop();
+            }
             if (hunting) {
                 dc.PushTransform(insect);
                 dc.DrawDrawing(Fly);

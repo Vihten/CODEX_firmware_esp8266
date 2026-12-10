@@ -51,6 +51,11 @@ function Check-Surface($surface) {
     Check ($surface.IsAncestorOf($sprite)) 'Companion is on the wrong surface'
     Check (!(Field greyHomePortrait).IsVisible) 'Home portrait duplicates the roaming companion'
     Check (!$sprite.IsHitTestVisible -and !$sprite.Focusable) 'Sprite intercepts clicks or keyboard focus'
+    if ((Field greyAct) -ceq 'emerge') {
+        # Strolling in he starts beyond the edge, clipped; his place on the surface is what counts here.
+        Invoke-Chat StartGreyAct @('sit',[double]30)
+        Invoke-Chat RenderGreyPose @([double](Field greyTime).Elapsed.TotalSeconds)
+    }
     $point=$sprite.TranslatePoint([Windows.Point]::new($sprite.ActualWidth/2,$sprite.ActualHeight/2),$surface)
     Check (([Windows.Rect]::new($surface.RenderSize)).Contains($point)) 'Companion is outside its host'
     $target=$surface.InputHitTest($point)

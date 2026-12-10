@@ -148,15 +148,43 @@ try {
     Check (!$rim.IsEmpty -and [Math]::Abs((Field greyFloor).Y-($rim.Top+2)) -lt .5) "Grey's floor is not the composer rim: floor=$((Field greyFloor).Y) rim=$($rim.Top)"
 
     # Switching conversations: Grey climbs out from behind one of the messages on screen.
-    for ($attempt=0;$attempt -lt 3;$attempt++) {
+    $last=''; $ways=@{}
+    for ($attempt=0;$attempt -lt 12;$attempt++) {
         Invoke-Chat GreyEnterThread
         Tick
-        Check ((Act) -ceq 'emerge' -and (Field greyOn).Source -and $cards -contains (Field greyOn).Source) "A conversation switch did not bring Grey out of a message (act=$(Act))"
+        $way=Field greyEntry; $ways[$way]=1
+        Check ((Act) -ceq 'emerge' -and $way -cne $last) "A conversation switch did not bring Grey in, or the same way twice (act=$(Act), $last then $way)"
+        $last=$way
+        if ($way -ceq 'walk') {Check ([object]::ReferenceEquals((Field greyOn),(Field greyFloor))) 'Walking in does not follow the floor'}
+        else {Check ((Field greyOn).Source -and $cards -contains (Field greyOn).Source) "A conversation switch did not bring Grey out of a message ($way)"}
         $sprite=Field greySprite
-        Check ($null -ne $sprite.Clip -and $sprite.Clip.Bounds.Bottom -lt 45) 'Emerging Grey is not hidden behind the message edge'
-        for ($i=0;$i -lt 30;$i++) {Tick}
-        Check ((Act) -cne 'emerge' -and $null -eq $sprite.Clip) 'Grey stayed half hidden after emerging'
+        $hidden=$false; $x=Field greyX
+        $was=(Field greyPosition).X; $from=$was; $peak=0.0
+        for ($i=0;$i -lt 400 -and (Act) -ceq 'emerge';$i++) {
+            Tick .016
+            if ((Act) -cne 'emerge') {break}
+            $at=(Field greyPosition)
+            Check ([Math]::Abs($at.X-$was) -lt 12) "Grey jumped sideways while entering ($way)"
+            $was=$at.X
+            $peak=[Math]::Max($peak,(Field greyFeet)-45*(Field greyScale).ScaleX-$at.Y)
+            # The first frame shows at most a sliver of him.
+            if ($i -eq 0) {
+                $cut=if ($sprite.Clip) {$sprite.Clip.Bounds} else {$null}
+                $hidden=switch ($way) {
+                    'clamber' {$sprite.Action -ceq 'clamber'}
+                    'pop' {$cut -and $cut.Bottom -lt 15}
+                    'walk' {$cut -and ($cut.Left -gt 55 -or $cut.Right -lt 13)}
+                }
+            }
+        }
+        Check $hidden "Grey was in plain view before he came in ($way)"
+        Check ([Math]::Abs((Field greyPosition).X-$x) -lt 2) "The entrance ended away from his place ($way)"
+        if ($way -ceq 'pop') {Check ($peak -gt 25) "Springing out he never left the ledge ($peak)"}
+        if ($way -ceq 'walk') {Check ([Math]::Abs($from-$x) -gt 60) 'Walking in covered no ground'}
+        for ($i=0;$i -lt 10;$i++) {Tick}
+        Check ((Act) -cne 'emerge' -and $null -eq $sprite.Clip) "Grey stayed half hidden after entering ($way)"
     }
+    Check ($ways.Count -eq 3) "Only these entrances were seen: $($ways.Keys -join ',')"
 
     $all=@{}
     $script:climbs=0; $script:leaps=0; $script:lastLeg=$null
@@ -377,6 +405,68 @@ try {
         $scroller.ScrollToBottom(); Pump; Tick
     } else {'NOTE the fixture conversation does not scroll; the scroll check was skipped'}
 
+    # Weight: he gathers speed, brakes before the goal and runs his speed out before turning back.
+    Seat
+    $scale=(Field greyScale).ScaleX
+    $base=Field greyFloor
+    Check ($base.Right-$base.Left -gt 320) 'Fixture floor is too short for a run'
+    $goal=[double]$base.Left+230
+    $null=Invoke-Chat GoGrey @($base,$goal,'run'); Set-Field greyNext 'sit'
+    $speeds=@(); $leaned=0.0; $at=Field greyX
+    for ($i=0;$i -lt 400 -and (Moving);$i++) {Tick .016; $speeds+=((Field greyX)-$at)/.016; $at=Field greyX; $leaned=[Math]::Max($leaned,[Math]::Abs((Field greySkew).AngleX))}
+    $top=($speeds | Measure-Object -Maximum).Maximum
+    Check ($top -gt 100 -and $speeds[2] -lt $top*.3 -and $speeds[-4] -lt $top*.5) "A run starts or stops dead (first $($speeds[2]), top $top, last $($speeds[-4]))"
+    Check ($leaned -gt 2 -and $leaned -lt 14) "The body does not lag behind the feet (lean $leaned)"
+    Check ([Math]::Abs((Field greyX)-$goal) -lt 1) "The run missed its goal by $((Field greyX)-$goal)"
+    Seat
+    $null=Invoke-Chat GoGrey @($base,$goal,'run')
+    for ($i=0;$i -lt 45;$i++) {Tick .016}
+    $turn=Field greyX
+    $null=Invoke-Chat GoGrey @($base,([double]$base.Left+10),'run'); Set-Field greyNext 'sit'
+    for ($i=0;$i -lt 6;$i++) {Tick .016}
+    Check ((Field greyX) -gt $turn+4 -and (Field greyRight)) 'Turning back mid-run stopped him dead'
+    for ($i=0;$i -lt 400 -and (Moving);$i++) {Tick .016}
+    Check ([Math]::Abs((Field greyX)-$base.Left-10) -lt 1) 'He never came back after turning'
+
+    # Held, he swings on after the hand stops; let go at rest he just drops, let go in motion he flies.
+    function Lift {
+        Seat
+        $script:grip=[Windows.Point]::new((Field greyX)+34*$scale,(Field greyFeet)-22*$scale)
+        $null=Invoke-Chat GreyPress @($script:grip)
+        for ($k=1;$k -le 20;$k++) {$script:hand=[Windows.Point]::new($script:grip.X+10+6*$k,$script:grip.Y-50-$k); $null=Invoke-Chat GreyDrag @($script:hand); Tick .016}
+    }
+    Lift
+    $trail=Field greySwing; $forward=0.0
+    for ($i=0;$i -lt 40;$i++) {Tick .016; $forward=[Math]::Min($forward,(Field greySwing))}
+    Check ($trail -gt 8 -and $forward -lt -5) "A carried Grey does not swing (trailing $trail, forward $forward)"
+    for ($i=0;$i -lt 200;$i++) {Tick .016}
+    Check ([Math]::Abs((Field greySwing)) -lt 1) 'A carried Grey never hangs still'
+    $null=Invoke-Chat GreyRelease @($hand)
+    Check (!(Field greyMove) -or (Field greyMove).Kind -cne 'toss') 'Letting go with a still hand threw him'
+    Lift
+    $from=Field greyX
+    $null=Invoke-Chat GreyRelease @($hand)
+    Check ((Field greyMove).Kind -ceq 'toss') 'Letting go in mid-swing did not throw him'
+    $sunk=0.0
+    for ($i=0;$i -lt 400 -and (Moving);$i++) {
+        Tick .016
+        $sunk=[Math]::Max($sunk,(Field greySquash))
+        $st=Field greyStage
+        Check ((Field greyX) -ge $st.Left-.5 -and (Field greyX)+68*$scale -le $st.Right+.5) 'The throw carried him off the stage'
+    }
+    Check ((Field greyX) -gt $from+40) "The throw had no momentum ($from to $(Field greyX))"
+    Check ((Field greyOn) -and [Math]::Abs((Field greyFeet)-(Field greyOn).Y) -lt .5) 'A thrown Grey did not land on a ledge'
+    Check ($sunk -gt .03) "Landing has no weight (sank $sunk)"
+    # Thrown hard at the edge of the stage he glances off it and still lands.
+    Lift
+    Set-Field greyHandSpeed ([Windows.Vector]::new(2400,-2400))
+    $null=Invoke-Chat GreyRelease @($hand)
+    for ($i=0;$i -lt 600 -and (Moving);$i++) {Tick .05; $st=Field greyStage; Check ((Field greyX) -ge $st.Left-.5 -and (Field greyX)+68*$scale -le $st.Right+.5 -and (Field greyFeet)-45*$scale -ge $st.Top-.5) 'A hard throw left the stage'}
+    Check (!(Moving) -and (Field greyOn) -and [Math]::Abs((Field greyFeet)-(Field greyOn).Y) -lt .5) 'A hard throw never came down'
+    # Every spring comes to rest, so a sitting cat costs no more than before.
+    Invoke-Chat StartGreyAct @('sit',[double]60)
+    for ($i=0;$i -lt 300;$i++) {Tick .016}
+    Check (!(Invoke-Chat GreySwaying)) 'Body and tail never settle'
     # Mischief, each started on purpose: which ones a short random run draws is down to luck.
     Seat
     Invoke-Chat StartGreyAct @('roll',[double]2); Tick
@@ -386,9 +476,10 @@ try {
     $ducked=$false
     for ($i=0;$i -lt 60 -and !$ducked;$i++) {Tick; $clip=(Field greySprite).Clip; $ducked=$clip -and $clip.Bounds.Bottom -lt 40}
     Check $ducked 'Peeking Grey did not duck behind his ledge'
-    for ($i=0;$i -lt 300 -and (Act) -ceq 'peek';$i++) {Tick}
+    for ($i=0;$i -lt 300 -and (Act) -ceq 'peek' -and !(Moving);$i++) {Tick}
     Tick
-    Check ((Act) -cne 'peek' -and !(Field greySprite).Clip) 'Grey stayed hidden after peeking'
+    # Setting off straight from the hiding place keeps the act's name until he arrives.
+    Check (((Act) -cne 'peek' -or (Moving)) -and !(Field greySprite).Clip) 'Grey stayed hidden after peeking'
     Seat
     $from=Field greyX
     Invoke-Chat StartGreyAct @('wiggle',[double]1); Tick

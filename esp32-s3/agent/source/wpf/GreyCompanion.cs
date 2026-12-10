@@ -28,7 +28,7 @@ namespace OfficeChat {
         sealed class GreyMove {
             public string Kind;
             public Point From, To;
-            public double Length, Time;
+            public double Length, Time, Carry;
             public int Face; // on a wall (the climb and the leap that grabs it): +1 faces right, -1 faces left
             public GreyLedge Onto;
 
@@ -82,6 +82,21 @@ namespace OfficeChat {
         double greyWallOffset;
         double greyClimbBias=.5; // how often a bubble within a leap is scaled by its side instead
         Point greyPress, greyCarry, greyCarryLast;
+        // Weight: ground speed outlives a step, and body and tail trail behind whatever the feet do.
+        double greySpeed, greyGait;          // px/s along the ledge; strides walked so far
+        double greyTossX, greyTossY;         // flight speed after being thrown
+        Vector greyHandSpeed;
+        double greyLean, greyLeanSpeed, greySquash, greySquashSpeed;
+        Vector greyTail, greyTailSpeed, greyWas;
+        Point greySeen;
+        double greySeenFor;
+        // How he comes into view, and for walking in, how far he still has to come at the start.
+        string greyEntry="";
+        double greyEntryRun, greyHomeZoom=1;
+        const double GreyStroll=66, GreyCrouch=.52;
+        bool greySeenReady;
+        readonly ScaleTransform greyGive=new ScaleTransform(1,1,34,GreyCompanionSprite.Floor);
+        readonly SkewTransform greySkew=new SkewTransform(0,0,34,GreyCompanionSprite.Floor);
         double greySwing, greySwingSpeed, greyFull, greyFollowReady, greyPouchLift;
 
         FrameworkElement WithGreySurface(FrameworkElement content,Window owner,int priority) {
@@ -189,6 +204,8 @@ namespace OfficeChat {
                 if (best!=null) {
                     if (greySprite==null) {
                         var transform=new TransformGroup();
+                        transform.Children.Add(greyGive);
+                        transform.Children.Add(greySkew);
                         transform.Children.Add(greyScale);
                         transform.Children.Add(greyPosition);
                         greySprite=new GreyCompanionSprite {Width=68,Height=54,Focusable=false,IsHitTestVisible=false,RenderTransform=transform};
@@ -270,9 +287,13 @@ namespace OfficeChat {
             greyDeskInView=false;
             if (greyOnMap && greyHomePortrait.ActualWidth>0) {
                 try {
-                    var center=greyHomePortrait.TranslatePoint(new Point(greyHomePortrait.ActualWidth/2,greyHomePortrait.ActualHeight*.62),layer);
+                    // The portrait's own floor line, so he gets up exactly where he lay.
+                    var area=GreyCompanionSprite.PortraitArea;
+                    double paws=greyHomePortrait.ActualHeight*(GreyCompanionSprite.Floor-area.Top)/area.Height;
+                    var center=greyHomePortrait.TranslatePoint(new Point(greyHomePortrait.ActualWidth/2,paws),layer);
+                    greyHomeZoom=(greyHomePortrait.TranslatePoint(new Point(greyHomePortrait.ActualWidth,paws),layer).X-center.X)*2/area.Width/scale;
                     greyDeskInView=new Rect(officeMap.RenderSize).Contains(layer.TranslatePoint(center,officeMap));
-                    greyHome=new Point(GreyClamp(center.X-width/2,stage.Left,stage.Right-width),GreyClamp(center.Y+feet*.35,stage.Top+feet,greyFloor.Y));
+                    greyHome=new Point(GreyClamp(center.X-width/2,stage.Left,stage.Right-width),GreyClamp(center.Y,stage.Top+feet,greyFloor.Y));
                 } catch (InvalidOperationException) {}
             }
             if (!greyMotion) {
@@ -286,6 +307,7 @@ namespace OfficeChat {
                 greyPouch=Rect.Empty;
                 greyTreats.PouchShown=false;
                 greyTreats.Refresh();
+                SettleGreyBody();
                 ApplyGreyFrame("rest",.5,false,0,0,0);
                 return;
             }
@@ -301,10 +323,11 @@ namespace OfficeChat {
             greyX=GreyClamp(greyX,stage.Left,stage.Right-width);
             greyFeet=GreyClamp(greyFeet,stage.Top+feet,greyFloor.Y);
             greyRelX=stage.Width>width ? (greyX-stage.Left)/(stage.Width-width) : .5;
+            StepGreyBody(dt);
             string pose; double phase;
             GreyPoseNow(out pose,out phase);
             ApplyGreyFrame(pose,phase,greyRight,greyLook,greyHearts,greyClock);
-            bool busy=greyMove!=null || greyAct=="swat" || greyAct=="stretch" || greyAct=="catch" || greyAct=="land" || greyHearts>0 ||
+            bool busy=greyMove!=null || greyAct=="swat" || greyAct=="stretch" || greyAct=="catch" || greyAct=="land" || greyHearts>0 || GreySwaying() ||
                 greyPointerIn && (greyPointer-GreyHead()).Length<170 ||
                 greyAct=="eat" || greyAct=="beg" || greyAct=="wiggle" || greyAct=="roll" || greyAct=="peek" || greyAct=="emerge";
             foreach (var snack in greySnacks) if (!snack.Landed) { busy=true; break; }
@@ -325,15 +348,24 @@ namespace OfficeChat {
             if (greyHomePortrait!=null)
                 greyHomePortrait.Visibility=greyAtDesk || greyActive.Priority==1 && !greyOnMap ? Visibility.Visible : Visibility.Hidden;
             greySprite.Visibility=greyAtDesk ? Visibility.Hidden : Visibility.Visible;
-            if (greyAtDesk) return;
+            if (greyAtDesk) { greyRight=true; return; } // the portrait looks right
+            greySprite.Trail=new Vector(right ? greyTail.X : -greyTail.X,greyTail.Y);
             greySprite.Pose(pose,phase,right,look,hearts,clock);
             greySprite.Opacity=greyFade;
-            if (greyMotion && greyMove==null && (greyAct=="emerge" || greyAct=="peek")) {
-                // Rising from behind the element: everything below its top edge stays hidden.
-                double a=Math.Min(1,greyActTime/greyActLength), eased=1-(1-a)*(1-a)*(1-a);
-                double sink=(1-eased)*GreyHeight();
-                // Peeking is the reverse game: duck down until only ears and eyes show, then pop back up.
-                if (greyAct=="peek") sink=.5*GreyHeight()*GreyClamp(Math.Min(greyActTime/.45,(greyActLength-greyActTime)/.3),0,1);
+            if (greyMotion && greyMove==null && greyAct=="emerge") {
+                var shift=GreyEntryShift();
+                greyPosition.X+=shift.X;
+                greyPosition.Y+=shift.Y;
+                if (greyEntry=="walk") {
+                    // He comes round the edge of the pane: whatever is still beyond it stays hidden.
+                    double left=(greyStage.Left-greyPosition.X)/greyScale.ScaleX, edge=(greyStage.Right-greyPosition.X)/greyScale.ScaleX;
+                    greySprite.Clip=left>-25 || edge<93 ? new RectangleGeometry(new Rect(new Point(left,-80),new Point(Math.Max(left,edge),80))) : null;
+                } else if (greyEntry=="pop" && shift.Y>0)
+                    greySprite.Clip=new RectangleGeometry(new Rect(-40,-80,150,80+GreyCompanionSprite.Floor-shift.Y/(greyScale.ScaleX*greyGive.ScaleY)+1));
+                else greySprite.Clip=null; // clambering hides his lower half by itself
+            } else if (greyMotion && greyMove==null && greyAct=="peek") {
+                // Duck down until only ears and eyes show over the ledge, then pop back up.
+                double sink=.5*GreyHeight()*GreyClamp(Math.Min(greyActTime/.45,(greyActLength-greyActTime)/.3),0,1);
                 greyPosition.Y+=sink;
                 greySprite.Clip=new RectangleGeometry(new Rect(-40,-60,150,60+GreyCompanionSprite.Floor-sink/greyScale.ScaleX+1));
             } else if (greySprite.Clip!=null) greySprite.Clip=null;
@@ -341,6 +373,7 @@ namespace OfficeChat {
 
         void PlaceGrey() {
             greyPlaced=true;
+            SettleGreyBody();
             greyPath.Clear();
             greyMove=null;
             greyAtDesk=false;
@@ -363,15 +396,81 @@ namespace OfficeChat {
                 greyFeet=perch.Y;
                 greyX=GreyRandom(perch.Left,Math.Max(perch.Left,perch.Right-width));
                 greyRight=greyX+width/2<(greyStage.Left+greyStage.Right)/2;
-                StartGreyAct("emerge",.9);
-                greyNext="perk";
+                StartGreyEntry(PickGreyEntry());
                 return;
             }
             greyOn=greyFloor;
             greyFeet=greyFloor.Y;
             greyX=GreyClamp(greyStage.Left+GreyClamp(greyRelX,0,1)*Math.Max(0,greyStage.Width-width),greyFloor.Left,greyFloor.Right-width);
-            StartGreyAct("emerge",.9);
+            StartGreyEntry(PickGreyEntry());
+        }
+
+        // Never the same entrance twice in a row; walking in needs a floor that reaches an edge.
+        string PickGreyEntry() {
+            var ways=new List<string>();
+            foreach (var way in new[] {"clamber","pop","walk"})
+                if (way!=greyEntry && (way!="walk" || GreyEntrySide()!=0)) ways.Add(way);
+            return ways[greyRandom.Next(ways.Count)];
+        }
+
+        // The side of the pane he can walk in from along the floor: -1 left, 1 right, 0 neither.
+        int GreyEntrySide() {
+            if (!greyFloorOpen || greyFloor.Right-greyFloor.Left<GreyWidth()*2.2) return 0;
+            bool left=greyFloor.Left<=greyStage.Left+30, right=greyFloor.Right>=greyStage.Right-30;
+            if (left && right) return greyX+GreyWidth()/2<(greyStage.Left+greyStage.Right)/2 ? -1 : 1;
+            return left ? -1 : right ? 1 : 0;
+        }
+
+        // Three ways into view: he hauls himself up over the edge of his ledge, springs out from
+        // behind it, or strolls in round the side of the pane.
+        void StartGreyEntry(string way) {
+            int side=way=="walk" ? GreyEntrySide() : 0;
+            if (way=="walk" && side==0) way="clamber";
+            greyEntry=way;
+            greyEntryRun=0;
+            double width=GreyWidth();
+            if (way=="walk") {
+                greyOn=greyFloor;
+                greyFeet=greyFloor.Y;
+                double inside=GreyRandom(40,150);
+                greyX=GreyClamp(side<0 ? greyFloor.Left+inside : greyFloor.Right-width-inside,greyFloor.Left,greyFloor.Right-width);
+                greyRight=side<0;
+                greyEntryRun=side<0 ? greyStage.Left-width-6-greyX : greyStage.Right+6-greyX;
+                StartGreyAct("emerge",Math.Abs(greyEntryRun)/GreyStroll+.2);
+            } else if (way=="pop") {
+                // A little sideways flight, starting from behind the same ledge.
+                var on=greyOn ?? greyFloor;
+                greyEntryRun=GreyClamp(greyX+(greyRight ? -26 : 26),on.Left,Math.Max(on.Left,on.Right-width))-greyX;
+                double rise=GreyLeapSpeed();
+                StartGreyAct("emerge",GreyCrouch+rise/1500+Math.Sqrt(2*34.0/1500));
+            } else StartGreyAct("emerge",2.5);
             greyNext="perk";
+            SettleGreyBody();
+            greySeen=new Point(greyX,greyFeet)+GreyEntryShift();
+            greyWas=new Vector(way=="walk" ? -Math.Sign(greyEntryRun)*GreyStroll : 0,0);
+            greySeenReady=true;
+        }
+
+        // Take-off speed that carries him from fully hidden to 34 px above the edge.
+        double GreyLeapSpeed() { return Math.Sqrt(2*1500*(GreyHeight()+34)); }
+
+        // Where he is drawn during an entrance, relative to the spot he is heading for.
+        Vector GreyEntryShift() {
+            double t=Math.Min(greyActTime,greyActLength), tall=GreyHeight();
+            if (greyEntry=="walk") {
+                // A steady stroll that brakes over the last .4 s.
+                double rest=greyActLength-t, left=rest>=.4 ? GreyStroll*(rest-.2) : GreyStroll*rest*rest/.8;
+                return new Vector(Math.Sign(greyEntryRun)*Math.Min(Math.Abs(greyEntryRun),left),0);
+            }
+            if (greyEntry!="pop") return new Vector();
+            if (t<GreyCrouch) {
+                // Ears and eyes come up, hold, and duck again to gather for the spring.
+                double up=GreyClamp(t/.16,0,1), down=GreyClamp((t-.36)/.14,0,1);
+                up=up*up*(3-2*up); down=down*down*(3-2*down);
+                return new Vector(greyEntryRun,tall*(1-.46*(up-down)));
+            }
+            double air=t-GreyCrouch, flight=greyActLength-GreyCrouch;
+            return new Vector(greyEntryRun*(1-air/flight),tall-GreyLeapSpeed()*air+750*air*air);
         }
 
         // A conversation switch: Grey reappears from one of the new conversation's messages.
@@ -565,7 +664,9 @@ namespace OfficeChat {
                     }
                 }
             }
-            if (greyNoticePending) ReactGreyToMessage();
+            if (greyMove==null && greyPath.Count==0) SlideGrey(dt);
+            // News waits until he is all there.
+            if (greyNoticePending && greyAct!="emerge") ReactGreyToMessage();
             // Order of interest: a treat beats petting, which beats pointer games.
             if (!ReactGreyToSnacks(dt)) ReactGreyToPointer(dt);
             if (greyMove!=null || greyPath.Count>0) { AdvanceGreyMove(dt); }
@@ -644,6 +745,10 @@ namespace OfficeChat {
             string next=greyNext;
             greyNext=null;
             if (greyAct=="desk") { SettleGreyAtDesk(); greyAtDesk=false; StartGreyAct("stretch",1.6); greyNext="sit"; return; }
+            if (greyAct=="emerge" && greyEntry!="walk") {
+                GreyThump(greyEntry=="pop" ? 420 : 150);
+                if (greyEntry=="pop") { StartGreyAct("land",.3); greyNext=next ?? "perk"; return; }
+            }
             if (greyAct=="eat") { FinishGreyMeal(); return; }
             if (greyAct=="cling") { LeaveGreyWall(); return; }
             if (greyAct=="wiggle") {
@@ -931,7 +1036,11 @@ namespace OfficeChat {
             greyMove=null;
             greyOn=null;
             var here=new Point(greyX,greyFeet);
-            QueueGrey("fall",here,new Point(greyX,below.Y),below);
+            // Momentum carries him on a little, as long as he still comes down on the same spot.
+            double drift=GreyClamp(greyX+greySpeed*.35,greyStage.Left,greyStage.Right-width);
+            if (drift+width/2<below.Left || drift+width/2>below.Right) drift=greyX;
+            greySpeed=0;
+            QueueGrey("fall",here,new Point(drift,below.Y),below);
             if (greyPath.Count==0) greyOn=below;
             greyNext="land";
             greyAtDesk=false;
@@ -948,25 +1057,49 @@ namespace OfficeChat {
                 fresh=true;
             }
             var move=greyMove;
+            if (move.Kind=="toss") { FlyGrey(dt); return; }
+            bool ground=move.Kind=="walk" || move.Kind=="run";
             if (move.Onto!=null && move.Onto!=greyFloor && move.Onto.Source!=null) {
                 if (TrackGreyLedge(move.Onto)) move.To=new Point(GreyClamp(move.To.X,move.Onto.Left,move.Onto.Right-GreyWidth()),move.Onto.Y);
                 else if (move.Kind!="fall") { FallGrey(); return; }
             } else if (move.Onto==greyFloor) move.To=new Point(move.To.X,greyFloor.Y);
-            if (fresh) move.Length=GreyMoveLength(move.Kind,move.From,move.To);
+            if (fresh) {
+                move.Length=GreyMoveLength(move.Kind,move.From,move.To);
+                // A run-up slides on into the crouch before the leap.
+                if (move.Kind=="jump" && move.Face==0 && greySpeed*(move.To.X-move.From.X)>0) move.Carry=greySpeed*move.Length*.09;
+                if (!ground) greySpeed=0;
+            }
             move.Time+=dt;
             double a=Math.Min(1,move.Time/move.Length);
+            bool done=a>=1;
             switch (move.Kind) {
                 case "jump": {
                     double air=GreyClamp((a-.18)/.64,0,1);
                     // The leap that grabs a wall rises straight to the hold; an arc would overshoot it.
                     double arc=move.Face!=0 ? 0 : 16+Math.Max(0,move.From.Y-move.To.Y)*.45;
-                    greyX=move.From.X+(move.To.X-move.From.X)*air;
+                    double off=move.From.X+move.Carry*Math.Min(1,a/.18);
+                    greyX=off+(move.To.X-off)*air;
                     greyFeet=move.From.Y+(move.To.Y-move.From.Y)*air-arc*4*air*(1-air);
+                    // Touchdown ends the leap; the landing crouch belongs to whatever comes next.
+                    done=air>=1;
+                    if (done && move.Face==0) {
+                        double span=.64*move.Length;
+                        greySpeed=GreyClamp((move.To.X-off)/span*.4,-130,130);
+                        GreyThump((move.To.Y-move.From.Y+4*arc)/span);
+                    }
                     break;
                 }
                 case "fall":
                     greyX=move.From.X+(move.To.X-move.From.X)*a;
                     greyFeet=move.From.Y+(move.To.Y-move.From.Y)*a*a;
+                    if (done) {
+                        greySpeed=GreyClamp((move.To.X-move.From.X)/move.Length*.4,-130,130);
+                        GreyThump(2*(move.To.Y-move.From.Y)/move.Length);
+                    }
+                    break;
+                case "walk":
+                case "run":
+                    done=TreadGrey(move,dt);
                     break;
                 default: {
                     double eased=GreyTravel(a);
@@ -975,9 +1108,11 @@ namespace OfficeChat {
                     break;
                 }
             }
-            if (Math.Abs(move.To.X-move.From.X)>2) greyRight=move.To.X>move.From.X;
+            // While he still slides the old way he also faces it; he turns once the speed is gone.
+            if (ground && Math.Abs(greySpeed)>8) greyRight=greySpeed>0;
+            else if (Math.Abs(move.To.X-move.From.X)>2) greyRight=move.To.X>move.From.X;
             if (move.Face!=0) greyRight=move.Face>0;
-            if (a<1) return;
+            if (!done) return;
             greyX=move.To.X;
             greyFeet=move.To.Y;
             greyOn=move.Onto;
@@ -998,6 +1133,166 @@ namespace OfficeChat {
             if (next=="ascend") { if (!AscendGrey()) StartGreyAct("sit",GreyRandom(2,4)); return; }
             if (next!=null && next!="land") { StartGreyAct(next,next=="perk" ? GreyRandom(1.6,2.8) : next=="loaf" ? GreyRandom(6,14) : GreyRandom(2.5,6)); return; }
             ChooseGreyAct();
+        }
+
+        // ---- Weight ---------------------------------------------------------------------
+        // One step along a ledge: he picks up speed, brakes ahead of the goal, and when he has to
+        // turn round first runs out the speed he had. True on arrival.
+        bool TreadGrey(GreyMove move,double dt) {
+            bool run=move.Kind=="run";
+            double top=run ? 135 : 48, push=run ? 270 : 95, brake=run ? 230 : 85;
+            double low=Math.Min(move.From.X,move.To.X), high=Math.Max(move.From.X,move.To.X);
+            if (move.Onto!=null) { low=Math.Min(low,move.Onto.Left); high=Math.Max(high,move.Onto.Right-GreyWidth()); }
+            // Into a leap the same way he does not stop first.
+            double exit=0;
+            if (greyPath.Count>0) {
+                var next=greyPath.Peek();
+                double ahead=next.To.X-move.To.X;
+                if (next.Kind=="jump" && next.Face==0 && Math.Abs(ahead)>24 && ahead*(move.To.X-move.From.X)>0) exit=top*.6;
+            }
+            int steps=Math.Max(1,(int)Math.Ceiling(dt/.0167));
+            double h=dt/steps;
+            bool there=false;
+            for (int i=0;i<steps && !there;i++) {
+                double left=move.To.X-greyX, way=left<0 ? -1 : 1;
+                double want=way*Math.Min(top,Math.Sqrt(exit*exit+2*brake*.8*Math.Abs(left)));
+                bool slowing=greySpeed*way<0 || Math.Abs(greySpeed)>Math.Abs(want);
+                double limit=(slowing ? brake*1.5 : push)*h;
+                greySpeed+=GreyClamp(want-greySpeed,-limit,limit);
+                double x=GreyClamp(greyX+greySpeed*h,low,high);
+                if (x==low && greySpeed<0 || x==high && greySpeed>0) { if (Math.Abs(move.To.X-x)>.5) greySpeed=0; }
+                greyGait+=Math.Abs(x-greyX)/((run ? 34 : 25)*greyScale.ScaleX);
+                there=Math.Abs(move.To.X-x)<.5 && Math.Abs(greySpeed)<60+exit || (move.To.X-x)*left<=0 && Math.Abs(greySpeed)<60+exit;
+                greyX=x;
+            }
+            double whole=Math.Abs(move.To.X-move.From.X);
+            greyFeet=move.To.Y+(move.From.Y-move.To.Y)*(whole<1 ? 0 : GreyClamp(Math.Abs(move.To.X-greyX)/whole,0,1));
+            if (there && exit==0) greySpeed=0;
+            return there;
+        }
+
+        // Speed left over from a landing or an interrupted step runs out against the ledge.
+        void SlideGrey(double dt) {
+            if (greySpeed==0) return;
+            var on=greyOn;
+            if (on==null || greyAtDesk || greyAct=="cling" || greyAct=="emerge" || greyAct=="eat") { greySpeed=0; return; }
+            double after=Math.Max(0,Math.Abs(greySpeed)-420*dt)*Math.Sign(greySpeed);
+            double x=greyX+(greySpeed+after)/2*dt;
+            double end=greySpeed>0 ? Math.Max(greyX,on.Right-GreyWidth()) : Math.Min(greyX,on.Left);
+            if (greySpeed>0 ? x>=end : x<=end) { x=end; after=0; }
+            greyX=x;
+            greySpeed=after;
+        }
+
+        // Thrown: he flies the way the hand was going, glances off the edges of the stage and comes
+        // down on the first ledge under his feet, where he runs the rest of the speed out.
+        void FlyGrey(double dt) {
+            double width=GreyWidth(), roof=greyStage.Top+GreyFeetOffset();
+            int steps=Math.Max(1,(int)Math.Ceiling(dt/.0167));
+            double h=dt/steps;
+            greyMove.Time+=dt;
+            for (int i=0;i<steps;i++) {
+                double was=greyFeet;
+                greyTossY=Math.Min(1100,greyTossY+1500*h);
+                greyX+=greyTossX*h;
+                greyFeet+=greyTossY*h;
+                if (greyX<greyStage.Left || greyX>greyStage.Right-width) {
+                    greyX=GreyClamp(greyX,greyStage.Left,greyStage.Right-width);
+                    greyTossX*=-.3;
+                }
+                if (greyFeet<roof) { greyFeet=roof; greyTossY=Math.Max(0,greyTossY); }
+                if (Math.Abs(greyTossX)>30) greyRight=greyTossX>0;
+                if (greyTossY<=0) continue;
+                double middle=greyX+width/2;
+                GreyLedge hit=null;
+                foreach (var ledge in greyLedges) {
+                    if (ledge==greyFloor || !TrackGreyLedge(ledge)) continue;
+                    if (was<=ledge.Y+1 && greyFeet>=ledge.Y && ledge.Left<=middle && middle<=ledge.Right && (hit==null || ledge.Y<hit.Y)) hit=ledge;
+                }
+                if (hit==null && greyFeet>=greyFloor.Y) hit=greyFloor;
+                if (hit==null) continue;
+                greyFeet=hit.Y;
+                greyOn=hit;
+                greyMove=null;
+                GreyThump(greyTossY);
+                greySpeed=GreyClamp(greyTossX*.5,-230,230);
+                greyTossX=greyTossY=0;
+                double stop=GreyClamp(greyX+Math.Sign(greySpeed)*greySpeed*greySpeed/620,hit.Left,Math.Max(hit.Left,hit.Right-width));
+                StartGreyAct("land",.3);
+                QueueGrey(Math.Abs(greySpeed)>60 ? "run" : "walk",new Point(greyX,hit.Y),new Point(stop,hit.Y),hit);
+                greyNext="groom";
+                return;
+            }
+        }
+
+        // The ground stops his feet at this speed; the rest of him still has to come down.
+        void GreyThump(double speed) { greySquashSpeed+=GreyClamp(speed,0,900)*.011; }
+
+        void SettleGreyBody() {
+            greySpeed=greyLean=greyLeanSpeed=greySquash=greySquashSpeed=0;
+            greyTail=greyTailSpeed=greyWas=new Vector();
+            greySeenReady=false;
+            greySeenFor=0;
+            ShowGreyBody();
+        }
+
+        bool GreySwaying() {
+            return Math.Abs(greySpeed)>1 || Math.Abs(greyLean)>.3 || Math.Abs(greyLeanSpeed)>3 || Math.Abs(greySquash)>.006 || Math.Abs(greySquashSpeed)>.08 ||
+                greyTail.Length>.4 || greyTailSpeed.Length>4;
+        }
+
+        // Body and tail are loose weights on springs: every change of speed at the feet reaches
+        // them late, so he leans back setting off, pitches forward stopping and sinks on landing.
+        void StepGreyBody(double dt) {
+            greySeenFor+=dt;
+            if (greySeenFor<.004) return;
+            dt=greySeenFor;
+            greySeenFor=0;
+            var now=new Point(greyX,greyFeet);
+            bool entering=greyAct=="emerge" && greyMove==null;
+            if (entering) now+=GreyEntryShift();
+            var speed=greySeenReady ? (now-greySeen)/dt : new Vector();
+            // A change of place is no movement.
+            if (speed.Length>2500) speed=greyWas=new Vector();
+            var kick=speed-greyWas;
+            greySeen=now;
+            greyWas=speed;
+            greySeenReady=true;
+            string kind=greyMove==null ? "" : greyMove.Kind;
+            bool air=kind=="jump" || kind=="fall" || kind=="toss" || entering && greyEntry=="pop" && greyActTime>GreyCrouch, wall=kind=="climb" || greyAct=="cling";
+            if (greyHeld || wall || greyAtDesk) kick.X=0;
+            // Scrolling moves the ground under him; only his own flight counts as vertical motion.
+            if (!air && !greyHeld) { kick.Y=0; speed.Y=0; }
+            greyLeanSpeed-=GreyClamp(kick.X,-160,160)*(air ? .9 : 2.2);
+            if (greyHeld) greySquashSpeed+=GreyClamp(kick.Y,-500,500)*.004;
+            greyTailSpeed-=new Vector(GreyClamp(kick.X,-200,200)*.9,GreyClamp(kick.Y,-260,260)*.5);
+            double rest=air ? -Math.Min(.07,Math.Abs(speed.Y)*.00016) : 0;
+            int steps=Math.Max(1,(int)Math.Ceiling(dt/.0084));
+            double h=dt/steps;
+            for (int i=0;i<steps;i++) {
+                greyLeanSpeed+=(-greyLean*90-greyLeanSpeed*8)*h;
+                greyLean+=greyLeanSpeed*h;
+                greySquashSpeed+=((rest-greySquash)*270-greySquashSpeed*14)*h;
+                greySquash=GreyClamp(greySquash+greySquashSpeed*h,-.16,.24);
+                greyTailSpeed+=(greyTail*-60-greyTailSpeed*5)*h;
+                greyTail+=greyTailSpeed*h;
+            }
+            if (greyTail.Length>10) greyTail*=10/greyTail.Length;
+            ShowGreyBody();
+        }
+
+        void ShowGreyBody() {
+            // In the hand he stretches from the scruff; on his feet he gives above them.
+            greyGive.CenterX=greyHeld ? (greyRight ? GreyCompanionSprite.Scruff.X : 68-GreyCompanionSprite.Scruff.X) : 34;
+            greyGive.CenterY=greyHeld ? GreyCompanionSprite.Scruff.Y : GreyCompanionSprite.Floor;
+            // Near his desk he grows into the size of his portrait there, so the two swap unnoticed.
+            double zoom=1;
+            if (greyOnMap && greyDeskInView && greyHomeZoom>1)
+                zoom+=(greyHomeZoom-1)*GreyClamp(1.15-(new Point(greyX,greyFeet)-greyHome).Length/90,0,1);
+            greyGive.ScaleY=(1-greySquash)*zoom;
+            greyGive.ScaleX=(1+greySquash*.6)*zoom;
+            // lean is the sideways lag of the body in px; a soft limit keeps him on his feet.
+            greySkew.AngleX=-13*Math.Tanh(greyLean/11);
         }
 
         // ---- Carrying -------------------------------------------------------------------
@@ -1034,6 +1329,8 @@ namespace OfficeChat {
             greyAtDesk=false;
             greyCarryLast=point;
             greySwing=greySwingSpeed=0;
+            greySpeed=greyTossX=greyTossY=0;
+            greyHandSpeed=new Vector();
             greyHearts=0;
             greyFade=1;
             StartGreyAct("held",1e9);
@@ -1057,7 +1354,19 @@ namespace OfficeChat {
                 greyX=GreyClamp(greyX,greyStage.Left,greyStage.Right-width);
                 greyFeet=GreyClamp(greyFeet,greyStage.Top+GreyFeetOffset(),greyFloor.Y);
                 // Set against the side of a bubble he digs his claws in and hangs there.
+                greySpeed=0;
                 if (GreyGrabWall(point)) return mine;
+                // Let go in mid-swing he flies on; he is a heavy cat, so not far.
+                if (greyHandSpeed.Length>170) {
+                    greyTossX=GreyClamp(greyHandSpeed.X*.7,-620,620);
+                    greyTossY=GreyClamp(greyHandSpeed.Y*.7,-560,500);
+                    greyPath.Clear();
+                    greyOn=null;
+                    greyNext=null;
+                    StartGreyAct("land",.3);
+                    greyMove=new GreyMove {Kind="toss",From=new Point(greyX,greyFeet),To=new Point(greyX,greyFloor.Y),Length=1};
+                    return mine;
+                }
                 StartGreyAct("land",.3);
                 FallGrey();
                 // He steps clear of whatever he was dropped against, then washes the indignity off.
@@ -1159,10 +1468,19 @@ namespace OfficeChat {
             greyFeet=greyCarry.Y+(GreyCompanionSprite.Floor-GreyCompanionSprite.Scruff.Y)*scale;
             if (dt>0) {
                 // He swings from the hand like a furry pendulum.
-                double speed=(greyCarry.X-greyCarryLast.X)/dt*(greyRight ? 1 : -1);
-                double want=GreyClamp(speed*.06,-26,26);
-                greySwingSpeed+=((want-greySwing)*70-greySwingSpeed*7)*dt;
-                greySwing=GreyClamp(greySwing+greySwingSpeed*dt,-28,28);
+                // His weight lags behind every change of the hand's speed and swings on after it stops.
+                var before=greyHandSpeed;
+                greyHandSpeed+=((greyCarry-greyCarryLast)/dt-greyHandSpeed)*(1-Math.Exp(-dt*18));
+                double side=greyRight ? 1 : -1;
+                greySwingSpeed+=GreyClamp((greyHandSpeed.X-before.X)*side,-900,900)*.45;
+                double want=GreyClamp(greyHandSpeed.X*side*.03,-20,20);
+                int steps=Math.Max(1,(int)Math.Ceiling(dt/.0084));
+                double h=dt/steps;
+                for (int i=0;i<steps;i++) {
+                    greySwingSpeed+=((want-greySwing)*62-greySwingSpeed*3.2)*h;
+                    greySwing+=greySwingSpeed*h;
+                    if (Math.Abs(greySwing)>44) { greySwing=44*Math.Sign(greySwing); greySwingSpeed*=-.2; }
+                }
                 greyCarryLast=greyCarry;
             }
             greyActTime+=dt;
@@ -1241,6 +1559,7 @@ namespace OfficeChat {
             greyNext=null;
             greyPath.Clear();
             greyMove=null;
+            greySpeed=0;
             StartGreyAct("eat",1.8);
         }
 
@@ -1425,11 +1744,12 @@ namespace OfficeChat {
                         // The leap that grabs a bubble's side goes up paws first, already upright.
                         if (move.Face!=0) { pose="climb"; phase=.5; return; }
                         pose="jump"; phase=a; return;
+                    case "toss":
                     case "fall": pose="fall"; phase=(move.Time*2.2)%1; return;
                     case "climb": pose="climb"; phase=(GreyTravel(a)*distance/(18*greyScale.ScaleX))%1; return;
                     default:
                         pose=move.Kind;
-                        phase=(GreyTravel(a)*distance/((move.Kind=="run" ? 34 : 25)*greyScale.ScaleX))%1;
+                        phase=greyGait%1;
                         return;
                 }
             }
@@ -1443,14 +1763,19 @@ namespace OfficeChat {
                 case "sleep": pose="sleep"; phase=(t/4.2)%1; return;
                 case "loaf": pose="rest"; phase=(t/3.4)%1; return;
                 case "perk": pose="perk"; phase=Math.Min(1,t/length); return;
-                case "emerge": pose="sit"; phase=0; return;
+                case "emerge":
+                    if (greyEntry=="clamber") { pose="clamber"; phase=Math.Min(1,t/length); }
+                    else if (greyEntry=="walk") { pose="walk"; phase=(Math.Abs(greyEntryRun-GreyEntryShift().X)/(25*greyScale.ScaleX))%1; }
+                    else if (t<GreyCrouch) { pose="perk"; phase=0; }
+                    else { pose="jump"; phase=.2+.6*GreyClamp((t-GreyCrouch)/(length-GreyCrouch),0,1); }
+                    return;
                 case "peek": pose="perk"; phase=0; return;
                 case "eat": pose="eat"; phase=(t/1.3)%1; return;
                 case "beg": pose="beg"; phase=(t/.7)%1; return;
                 case "wiggle": pose="wiggle"; phase=(t/1.1)%1; return;
                 case "roll": pose="roll"; phase=(t/1.7)%1; return;
                 case "cling": pose="climb"; phase=.5; return;
-                case "held": pose="held"; phase=GreyClamp(.5+greySwing/56,0,1); return;
+                case "held": pose="held"; phase=GreyClamp(.5+greySwing/96,0,1); return;
                 case "desk": pose="rest"; phase=.5; return;
                 default: pose="sit"; phase=(t/3)%1; return;
             }

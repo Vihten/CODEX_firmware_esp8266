@@ -47,11 +47,12 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
         $bound = $false
         if ($peer.id -ceq $roster.self_id) { $status = 'Ви' }
         elseif (@($rows | Where-Object id -ceq $peer.id).Count -ne 1) { $status = 'Неоднозначний ID' }
+        elseif ($peer.key_changed -is [bool] -and $peer.key_changed) { $status = 'Ключ змінено' }
         elseif (Test-CandidateConflict $roster $peer) { $status = 'Ключ змінено' }
         else {
             $bound = $ready -and $peer.trusted -is [bool] -and $peer.trusted -and
                 $peer.online -is [bool] -and $peer.fingerprint -cne $roster.self_fingerprint -and (Test-WpfBoundPeer $peer)
-            $status = if (!$bound) { 'Не перевірено' } elseif ($peer.online) { 'У мережі' } else { 'Не на роботі' }
+            $status = if (!$bound) { 'Не перевірено' } elseif ($peer.online) { 'У мережі' } else { 'Поза мережею' }
         }
         $seat = [ordered]@{name=$peer.name;id=$peer.id;fingerprint=[string]$peer.fingerprint;enabled=[bool]$bound;status=$status}
         $seat.typing_expires_ms = if ($bound -and $peer.online) {

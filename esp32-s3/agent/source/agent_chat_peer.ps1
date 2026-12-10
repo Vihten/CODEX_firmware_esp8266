@@ -2369,21 +2369,38 @@ public sealed class PeerWireV1 : IDisposable {
 '@ -ErrorAction Stop
 }
 
-function Get-ChatPeerCertificate([string]$Client) {
+function Get-ChatPeerCertificate([string]$Client,[switch]$PreserveIdentity) {
     if ($Client -cnotmatch '\A[0-9A-F]{8}\z') { throw 'Invalid peer client ID' }
     Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
     $subject = "CN=Codex-LAN-Peer-v1-$Client"
     $mutex = [Threading.Mutex]::new($false,"Local\CodexLanPeerCertificate-$Client")
     $held = $false
+    $reserved = $null
     try {
         try { $held = $mutex.WaitOne(10000) } catch [Threading.AbandonedMutexException] { $held = $true }
         if (-not $held) { throw 'Peer certificate initialization busy' }
         $found = @(Get-ChildItem Cert:\CurrentUser\My -ErrorAction Stop | Where-Object { $_.Subject -ceq $subject })
         if ($found.Count -gt 1) { throw 'Ambiguous local peer certificate' }
-        if ($found.Count) { return $found[0] }
-        Import-Module (Join-Path $PSHOME 'Modules/PKI/PKI.psd1') -ErrorAction Stop
-        New-SelfSignedCertificate -Subject $subject -CertStoreLocation Cert:\CurrentUser\My -Type Custom -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy NonExportable -KeyUsage DigitalSignature,KeyEncipherment -TextExtension '2.5.29.37={text}1.3.6.1.5.5.7.3.1,1.3.6.1.5.5.7.3.2' -NotAfter ([datetime]::Now.AddYears(3)) -ErrorAction Stop
+        if ($PreserveIdentity) {
+            # Keep a second reference to the same Windows-managed, non-exportable key.
+            $reserved = [Security.Cryptography.X509Certificates.X509Store]::new('CodexLanPeer', 'CurrentUser')
+            $reserved.Open('ReadWrite')
+            $saved = @($reserved.Certificates | Where-Object Subject -CEQ $subject)
+            if ($saved.Count -gt 1) { throw 'Ambiguous saved peer certificate' }
+            if ($saved.Count) {
+                if (-not $saved[0].HasPrivateKey) { throw 'Saved peer certificate has no private key' }
+                return $saved[0]
+            }
+        }
+        if ($found.Count) { $certificate = $found[0] }
+        else {
+            Import-Module (Join-Path $PSHOME 'Modules/PKI/PKI.psd1') -ErrorAction Stop
+            $certificate = New-SelfSignedCertificate -Subject $subject -CertStoreLocation Cert:\CurrentUser\My -Type Custom -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy NonExportable -KeyUsage DigitalSignature,KeyEncipherment -TextExtension '2.5.29.37={text}1.3.6.1.5.5.7.3.1,1.3.6.1.5.5.7.3.2' -NotAfter ([datetime]::Now.AddYears(3)) -ErrorAction Stop
+        }
+        if ($reserved) { $reserved.Add($certificate) }
+        return $certificate
     } finally {
+        if ($reserved) { $reserved.Close() }
         if ($held) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
     }
@@ -2394,7 +2411,7 @@ function Start-ChatPeerRuntime {
           [ipaddress]$DiscoveryAddress,[ValidateRange(1,65535)][int]$DiscoveryPort=4214,
           [ValidateRange(0,65535)][int]$TcpPort=4215,[string]$DownloadsDirectory)
     Initialize-ChatPeerWire
-    $certificate = Get-ChatPeerCertificate $Client
+    $certificate = Get-ChatPeerCertificate $Client -PreserveIdentity
     $adapterIds = @()
     if (-not $DiscoveryAddress) {
         Import-Module (Join-Path $PSHOME 'Modules/NetAdapter/NetAdapter.psd1') -ErrorAction Stop

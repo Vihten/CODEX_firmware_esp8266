@@ -434,6 +434,14 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
                 $Context.Peer.SetAvatar($profile.style,$profile.palette)
             } else { $Context.Peer.SetAvatar('','') }
         }
+        $changedKeys = @{}
+        if ($Context.Peer.PSObject.Methods['Observations']) {
+            foreach ($observation in $Context.Peer.Observations()) {
+                if ($observation.reason -ceq 'key-changed' -and $observation.age_ms -lt 60000) {
+                    $changedKeys[$observation.id] = $true
+                }
+            }
+        }
         foreach ($peer in (Get-ChatPeerRoster $Context.Peer | Sort-Object id)) {
             $binding = $Context.Applied[$peer.id]
             if ($binding) {
@@ -445,6 +453,7 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
                 }
                 if ($peer.online) { $Context.Online[$peer.id] = $true }
                 $row = [ordered]@{id=$peer.id;name=$binding.name;online=[bool]$peer.online;trusted=$true;fingerprint=$binding.fingerprint}
+                if (!$peer.online -and $changedKeys.ContainsKey($peer.id)) { $row.key_changed = $true }
                 $sameIdentity = $peer.pin -ceq $binding.fingerprint -and $peer.name -ceq $binding.name
                 $row.ai_working = $sameIdentity -and $peer.online -is [bool] -and $peer.online -and
                     $peer.ai_working -is [bool] -and $peer.ai_working

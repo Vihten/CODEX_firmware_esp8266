@@ -924,18 +924,37 @@ function Test-CanApprovePeer($snapshot,$peer) {
     return -not (Test-Path -LiteralPath (Get-TrustBindingPath $peer.id) -ErrorAction Stop)
 }
 
+function Test-CanReplacePeer($snapshot,$peer) {
+    if (!(Test-PeerIdentity $peer) -or !(Test-PeerFingerprint $peer.old_fingerprint) -or
+        $peer.fingerprint -ceq $peer.old_fingerprint -or $peer.id -ceq $snapshot.self_id -or
+        $peer.fingerprint -ceq $snapshot.self_fingerprint -or !(Test-PeerFingerprint $snapshot.self_fingerprint)) { return $false }
+    $offers = @($snapshot.replacements | Where-Object id -CEQ $peer.id)
+    if ($offers.Count -ne 1 -or $offers[0].old_fingerprint -cne $peer.old_fingerprint -or
+        $offers[0].fingerprint -cne $peer.fingerprint -or $offers[0].name -cne $peer.name) { return $false }
+    $conflicts = @($snapshot.agents | Where-Object { ($_.id -ceq $peer.id -and $_.online) -or $_.fingerprint -ceq $peer.fingerprint })
+    if ($conflicts.Count) { return $false }
+    return (Test-BindingMatches @{id=$peer.id;name=$peer.name;fingerprint=$peer.old_fingerprint})
+}
+
 function Save-VerifiedPeer($peer,$displayedRoster) {
     $snapshot = Get-TrustRoster
+    $replace = $null -ne $peer.old_fingerprint
     if ($displayedRoster.self_id -cne $snapshot.self_id -or
-        $displayedRoster.self_fingerprint -cne $snapshot.self_fingerprint -or
-        -not (Test-CanApprovePeer $snapshot $peer)) { throw 'Identity changed' }
+        $displayedRoster.self_fingerprint -cne $snapshot.self_fingerprint) { throw 'Identity changed' }
+    $allowed = if ($replace) { Test-CanReplacePeer $snapshot $peer } else { Test-CanApprovePeer $snapshot $peer }
+    if (!$allowed) { throw 'Ключ або стан підключення змінився. Оновіть список і звірте відбиток ще раз.' }
     $path = Get-TrustBindingPath $peer.id
     $directory = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
     $temporary = Join-Path $directory.FullName ([guid]::NewGuid().ToString() + '.tmp')
     try {
         $binding = [ordered]@{id=$peer.id;name=$peer.name;fingerprint=$peer.fingerprint}
         [IO.File]::WriteAllText($temporary,($binding | ConvertTo-Json -Compress))
-        [IO.File]::Move($temporary,$path)
+        if ($replace) {
+            $backup = Join-Path $directory.FullName ($peer.id+'.previous')
+            Assert-AgentPlainPath $backup
+            [IO.File]::Replace($temporary,$path,$backup)
+        }
+        else { [IO.File]::Move($temporary,$path) }
     } finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }
 }
 

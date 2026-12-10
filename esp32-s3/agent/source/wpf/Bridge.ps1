@@ -489,15 +489,17 @@ function Get-WpfPeers {
     Assert-AgentPlainPath (Join-Path $MailboxRoot 'roster.json')
     $roster = Get-TrustRoster
     $listed = @{}
-    $list = @(foreach ($peer in (@($roster.candidates) + @($roster.agents))) {
+    $list = @(foreach ($peer in (@($roster.replacements) + @($roster.candidates) + @($roster.agents))) {
         if (!(Test-PeerIdentity $peer) -or $peer.id -ceq $roster.self_id) { continue }
         $key = "$($peer.id)/$($peer.fingerprint)"
         if ($listed.ContainsKey($key)) { continue }
         $listed[$key] = $true
-        $approve = Test-CanApprovePeer $roster $peer
+        $replace = Test-CanReplacePeer $roster $peer
+        $approve = $replace -or (Test-CanApprovePeer $roster $peer)
         $trusted = (Test-WpfBoundPeer $peer) -and !(Test-CandidateConflict $roster $peer)
         $code = if ($approve -or $trusted) { Get-PeerComparisonCode $roster.self_fingerprint $peer.fingerprint }
-        @{id=$peer.id;name=$peer.name;fingerprint=$peer.fingerprint;code=[string]$code;can_approve=$approve;trusted=$trusted}
+        @{id=$peer.id;name=$peer.name;fingerprint=$peer.fingerprint;code=[string]$code;can_approve=$approve;trusted=$trusted
+          old_fingerprint=$(if ($replace) { $peer.old_fingerprint })}
     })
     @{self_id=$roster.self_id;self_fingerprint=$roster.self_fingerprint;candidates=$list}
 }
@@ -896,7 +898,7 @@ function Invoke-WpfChatAction {
     try {
         $arity = @{'composer-roster'=0;'composer-load'=0;'composer-clear'=0;'composer-save'=1;'composer-send'=1
             ConversationSnapshot=0;ConversationEnsure=1;'composer-recover-id'=1;'composer-delivery'=1;'composer-recover'=0;'composer-retry'=2;'composer-cancel'=2;ItemPath=2;ImagePreviewPath=2;IncomingProgress=0;Journal=0;InboxNext=0;InboxShown=1
-            MarkRead=1;UnreadCount=0;Reply=2;FilePath=1;peers=0;approve=5;diagnostic=2;probe=1;TypingStart=2;TypingSnapshot=2
+            MarkRead=1;UnreadCount=0;Reply=2;FilePath=1;peers=0;approve=5;'replace-peer'=6;diagnostic=2;probe=1;TypingStart=2;TypingSnapshot=2
             'update-status'=0;'update-check'=0;restart=0;'board-pair'=0}
         if (!$arity.ContainsKey($Action) -or $Arguments.Count -ne $arity[$Action]) { throw 'Некоректна команда або аргументи.' }
         $first = $null; $second = $null
@@ -907,7 +909,7 @@ function Invoke-WpfChatAction {
         }
         $data = @{}
         $stage = Join-Path $MailboxRoot 'wpf-pending'
-        if ($Action -in 'composer-save','composer-clear','composer-send','composer-load','composer-recover','composer-recover-id','ConversationEnsure','Reply','MarkRead') {
+        if ($Action -in 'composer-save','composer-clear','composer-send','composer-load','composer-recover','composer-recover-id','ConversationEnsure','Reply','MarkRead','approve','replace-peer') {
             Assert-AgentPlainPath $stage
             [void][IO.Directory]::CreateDirectory($stage)
             $lockPath = Join-Path $stage 'writer.lock'
@@ -1044,8 +1046,12 @@ function Invoke-WpfChatAction {
                 $data = @{path=$path}
             }
             'peers' { $data = Get-WpfPeers }
-            'approve' {
+            { $_ -in 'approve','replace-peer' } {
                 $peer = @{id=$first;name=$second;fingerprint=$Arguments[2]}
+                if ($_ -eq 'replace-peer') {
+                    if (!(Test-PeerFingerprint $Arguments[5])) { throw 'Некоректний попередній відбиток.' }
+                    $peer.old_fingerprint = $Arguments[5]
+                }
                 Assert-AgentPlainPath (Join-Path $MailboxRoot 'roster.json')
                 Assert-AgentPlainPath (Get-TrustBindingPath $first)
                 Save-VerifiedPeer $peer @{self_id=$Arguments[3];self_fingerprint=$Arguments[4]}

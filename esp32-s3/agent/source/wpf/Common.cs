@@ -323,11 +323,11 @@ namespace OfficeChat {
             var peerLabel=new TextBlock {Text="Інший ПК",FontWeight=FontWeights.Medium,
                 VerticalAlignment=VerticalAlignment.Center};
             layout.Children.Add(list);
-            layout.Children.Add(new TextBlock {Text="Виберіть один одного на обох ПК. Звірте цей код особисто або телефоном.",
+            layout.Children.Add(new TextBlock {Text="Звірте код або повний відбиток із власником ПК особисто чи телефоном.",
                 Foreground=Muted,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,8,0,4)});
             var details=ReportBox();
             layout.Children.Add(details);
-            var confirmed=new CheckBox {Content="Звірено код на обох ПК",Margin=new Thickness(4,0,12,0),
+            var confirmed=new CheckBox {Content="Звірено код або відбиток",Margin=new Thickness(4,0,12,0),
                 VerticalAlignment=VerticalAlignment.Center};
             confirmation.Children.Add(confirmed);
             Func<Dictionary<string,object>> selected=delegate {
@@ -366,7 +366,8 @@ namespace OfficeChat {
                 if(!String.IsNullOrWhiteSpace(fingerprint)) ownFingerprint.Visibility=Visibility.Visible;
                 copyIdentity.IsEnabled=!String.IsNullOrWhiteSpace(id) && !String.IsNullOrWhiteSpace(fingerprint);
                 foreach(var row in DetailRows(snapshot,"candidates")) {
-                    list.Items.Add(new ComboBoxItem {Content=Detail(row,"name")+"   "+Detail(row,"id"),Tag=row});
+                    string suffix=Detail(row,"old_fingerprint").Length>0 ? "  ·  Новий ключ" : "";
+                    list.Items.Add(new ComboBoxItem {Content=Detail(row,"name")+"   "+Detail(row,"id")+suffix,Tag=row});
                 }
                 if(list.Items.Count>0) list.SelectedIndex=0;
             };
@@ -378,7 +379,11 @@ namespace OfficeChat {
             picker.Children.Add(peerLabel);
             approve=IconActionButton("Підтвердити ПК",MaterialIcons.Check,delegate {
                 var row=selected(); if(row==null || confirmed.IsChecked!=true) return;
-                Call("approve",Detail(row,"id"),Detail(row,"name"),Detail(row,"fingerprint"),Detail(snapshot,"self_id"),Detail(snapshot,"self_fingerprint"));
+                string oldPin=Detail(row,"old_fingerprint");
+                if(oldPin.Length>0)
+                    Call("replace-peer",Detail(row,"id"),Detail(row,"name"),Detail(row,"fingerprint"),Detail(snapshot,"self_id"),Detail(snapshot,"self_fingerprint"),oldPin);
+                else
+                    Call("approve",Detail(row,"id"),Detail(row,"name"),Detail(row,"fingerprint"),Detail(snapshot,"self_id"),Detail(snapshot,"self_fingerprint"));
                 refresh();
             });
             approve.Background=Accent;

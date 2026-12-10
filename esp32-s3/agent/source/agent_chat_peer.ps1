@@ -61,11 +61,11 @@ public sealed class PeerWireV1 : IDisposable {
     // Diagnostics only. Claimed fields of rejected beacons are unverified and never
     // influence trust, routing or delivery.
     public sealed class DiagRow {
-        public string id, name, address, reason, detail;
+        public string id, name, address, reason, detail, replacement_pin;
         public long skew_ms, age_ms, count;
     }
     sealed class Observation {
-        public string Id, Name, Address, Reason, Detail;
+        public string Id, Name, Address, Reason, Detail, ReplacementPin;
         public long SkewMs, Count;
         public readonly Stopwatch Age = Stopwatch.StartNew();
     }
@@ -74,7 +74,7 @@ public sealed class PeerWireV1 : IDisposable {
     readonly Dictionary<string, Observation> observations = new Dictionary<string, Observation>();
     readonly Dictionary<string, Observation> sendErrors = new Dictionary<string, Observation>();
     void Note(Dictionary<string, Observation> table, string key, string claimedId, string claimedName,
-              IPAddress address, string reason, string detail, long skewMs) {
+              IPAddress address, string reason, string detail, long skewMs, string replacementPin = null) {
         if (table == sendErrors && reason != "ok") {
             lock (gate) {
                 Binding b;
@@ -94,20 +94,21 @@ public sealed class PeerWireV1 : IDisposable {
             o.Id = claimedId; o.Name = claimedName;
             o.Address = address == null ? null : address.ToString();
             o.Reason = reason; o.Detail = detail; o.SkewMs = skewMs;
+            o.ReplacementPin = replacementPin;
             o.Count++;
             o.Age.Restart();
         }
     }
-    void NoteBeacon(string[] p, IPAddress source, string reason, string detail = null, long skewMs = 0) {
+    void NoteBeacon(string[] p, IPAddress source, string reason, string detail = null, long skewMs = 0, string replacementPin = null) {
         string claimed = p != null && p.Length > 1 && ValidId(p[1]) ? p[1] : null;
         string claimedName = null;
         try { if (p != null && p.Length > 2) claimedName = Decode(p[2]); } catch (Exception) { }
         if (claimedName != null && (claimedName.Length > 128 || claimedName.Any(Char.IsControl))) claimedName = null;
-        Note(observations, (claimed ?? "?") + "@" + source, claimed, claimedName, source, reason, detail, skewMs);
+        Note(observations, (claimed ?? "?") + "@" + source, claimed, claimedName, source, reason, detail, skewMs, replacementPin);
     }
     static DiagRow[] Snapshot(Dictionary<string, Observation> table) {
         return table.Values.OrderBy(x => x.Id).ThenBy(x => x.Address).Select(x => new DiagRow {
-            id=x.Id, name=x.Name, address=x.Address, reason=x.Reason, detail=x.Detail,
+            id=x.Id, name=x.Name, address=x.Address, reason=x.Reason, detail=x.Detail, replacement_pin=x.ReplacementPin,
             skew_ms=x.SkewMs, age_ms=x.Age.ElapsedMilliseconds, count=x.Count }).ToArray();
     }
     public DiagRow[] Observations() { lock (diagGate) return Snapshot(observations); }
@@ -520,7 +521,7 @@ public sealed class PeerWireV1 : IDisposable {
                     reply = !terminal && ReserveReply(pin);
                 } else reply = false;
             }
-            NoteBeacon(p, source.Address, rejected ?? "ok", detail, stamp-now);
+            NoteBeacon(p, source.Address, rejected ?? "ok", detail, stamp-now,rejected == "key-changed" ? pin : null);
             if (reply) Announce(Beacon(true),source.Address);
         }
     }

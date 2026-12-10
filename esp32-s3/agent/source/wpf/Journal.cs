@@ -362,10 +362,11 @@ namespace OfficeChat {
 
         FrameworkElement JournalFile(string id,JournalItem item,bool toast,Action<JournalItem> previewReady) {
             bool inlineImage=HistoryImage(item);
-            var caption=JournalItemName(item);
+            bool chatImage=inlineImage && !toast;
+            var caption=chatImage ? JournalId(JournalLabel("Зображення недоступне",Muted),"ImageUnavailable") : JournalItemName(item);
             var face=inlineImage ? HistoryImageCaption(id,item,caption,toast ? null : threadScroll,toast,previewReady) : caption;
             if(!item.Actionable) {
-                caption.ToolTip=item.Name;
+                if(!chatImage) caption.ToolTip=item.Name;
                 caption.SetValue(TextBlock.ForegroundProperty,Ink);
                 caption.SetValue(Panel.BackgroundProperty,JournalFileTint);
                 return face;
@@ -381,8 +382,10 @@ namespace OfficeChat {
                 reveal.ToolTip="Показати в папці";
                 reveal.Content=JournalGlyph(reveal,MaterialIcons.FolderOpen);
                 JournalId(reveal,"RevealAttachment");
-                DockPanel.SetDock(copy,Dock.Right); row.Children.Add(copy);
-                DockPanel.SetDock(reveal,Dock.Right); row.Children.Add(reveal);
+                if(!chatImage) {
+                    DockPanel.SetDock(copy,Dock.Right); row.Children.Add(copy);
+                    DockPanel.SetDock(reveal,Dock.Right); row.Children.Add(reveal);
+                }
             }
             bool dragged = false;
             var open = ActionButton(item.Name,delegate {
@@ -393,6 +396,13 @@ namespace OfficeChat {
             open.HorizontalContentAlignment = HorizontalAlignment.Stretch;
             open.Padding=new Thickness(8,0,2,0);
             open.Content=face;
+            if(chatImage) {
+                row.Plain=true;
+                open.Padding=new Thickness(0);
+                if(!SystemParameters.HighContrast) open.Template=ToastImageTemplate.Value;
+                AutomationProperties.SetName(open,IsGif(item) ? "Відкрити GIF" : "Відкрити зображення");
+                open.ToolTip=null;
+            }
             if(toast && inlineImage && !SystemParameters.HighContrast) {
                 // A decoded picture fills the whole card. The tinted filename row returns only if decoding fails.
                 var picture=((Panel)face).Children[0];
@@ -407,7 +417,7 @@ namespace OfficeChat {
                 fitRow();
             }
             JournalId(open,"OpenAttachment");
-            if(item.Size.HasValue) AutomationProperties.SetHelpText(open,FormatByteSize(item.Size.Value,"0.##"));
+            if(item.Size.HasValue && !chatImage) AutomationProperties.SetHelpText(open,FormatByteSize(item.Size.Value,"0.##"));
             Action availability = delegate {
                 try {
                     path();
@@ -447,7 +457,23 @@ namespace OfficeChat {
                 } catch (Exception ex) { open.ToolTip = ex.Message; } finally { journalDragging = false; }
             };
             row.Children.Add(open);
-            return row;
+            if(!chatImage) return row;
+            var media=new Grid();
+            media.Children.Add(row);
+            var actions=JournalId(new StackPanel {Orientation=Orientation.Horizontal,Opacity=0,IsHitTestVisible=false,
+                HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(0,3,0,0)},"ChatImageActions");
+            actions.Children.Add(reveal);
+            actions.Children.Add(copy);
+            media.Children.Add(actions);
+            Action updateActions=delegate {
+                bool show=media.IsMouseOver || media.IsKeyboardFocusWithin;
+                actions.Opacity=show ? 1 : 0;
+                actions.IsHitTestVisible=show;
+            };
+            media.MouseEnter+=delegate {updateActions();};
+            media.MouseLeave+=delegate {updateActions();};
+            media.IsKeyboardFocusWithinChanged+=delegate {updateActions();};
+            return media;
         }
 
         // Generate controls only for visible roots, even for large selections.

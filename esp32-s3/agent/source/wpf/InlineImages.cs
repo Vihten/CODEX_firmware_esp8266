@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -17,8 +16,7 @@ namespace OfficeChat {
         static readonly SemaphoreSlim previewWorkers=new SemaphoreSlim(2);
 
         static bool HistoryImage(JournalItem item) {
-            return !item.Directory && IsPreviewImage(item.Name) &&
-                (!item.Size.HasValue || item.Size.Value<=PreviewByteLimit);
+            return !item.Directory && IsPreviewImage(item.Name);
         }
 
         // The bridge checks attachment identity and ownership. Recheck the local path
@@ -94,8 +92,8 @@ namespace OfficeChat {
             bool animated=IsGif(item);
             double maxWidth=animated ? 280 : toast ? 640 : 440;
             double maxHeight=toast ? Math.Min(animated ? 280 : 360,SystemParameters.WorkArea.Height/2.4) : animated ? 280 : 300;
-            bool clipboardImage=Regex.IsMatch(item.Name,@"\AЗображення-[0-9a-fA-F]{64}\.png\z",RegexOptions.CultureInvariant);
-            var panel=new StackPanel {ToolTip=item.Name};
+            var panel=new StackPanel();
+            caption.Visibility=toast ? Visibility.Visible : Visibility.Collapsed;
             var image=JournalId(new Image {Stretch=Stretch.Uniform},"InlineImagePreview");
             AutomationProperties.SetName(image,item.Name);
             RenderOptions.SetBitmapScalingMode(image,BitmapScalingMode.HighQuality);
@@ -145,6 +143,11 @@ namespace OfficeChat {
                     if (y>scroll.ViewportHeight+300 || y+panel.ActualHeight< -300) {release(); return;}
                 }
                 if (failed || pending!=null || retry!=null || image.Source!=null) return;
+                if (item.Size.HasValue && item.Size.Value>PreviewByteLimit) {
+                    caption.Visibility=Visibility.Visible;
+                    failed=true;
+                    return;
+                }
                 var request=pending=new CancellationTokenSource();
                 try {
                     GifFrames frames=null;
@@ -172,7 +175,7 @@ namespace OfficeChat {
                         fit.BeginAnimation(UIElement.OpacityProperty,new System.Windows.Media.Animation.DoubleAnimation(0,1,span) {
                             EasingFunction=ease,FillBehavior=System.Windows.Media.Animation.FillBehavior.Stop});
                     }
-                    if (toast || clipboardImage || animated) caption.Visibility=Visibility.Collapsed;
+                    caption.Visibility=Visibility.Collapsed;
                     if (previewReady!=null) previewReady(item);
                 } catch (Exception) {
                     if (pending==request) {pending=null; giveUp();}

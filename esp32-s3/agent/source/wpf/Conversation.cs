@@ -484,8 +484,11 @@ namespace OfficeChat {
                 card.Receipts.Children.Add(progress);
             }
             bool showRecipient=group || message.Targets.Length>1 || entry.States.Length>1;
-            string transferName=entry.Items.Length==1 ? entry.Items[0].Name : entry.Items.Length>1 ? "Вкладення ("+entry.Items.Length+")" : entry.File;
-            foreach(var target in message.Targets) AddThreadReceipt(card,entry.Id,target,showRecipient,message.Outgoing,entry.Items.Length>0 || entry.File.Length>0,transferName);
+            bool mediaOnly=entry.Items.Length>0 ? entry.Items.All(HistoryImage) : IsPreviewImage(entry.File);
+            string transferName=mediaOnly ? "Зображення" : entry.Items.Length==1 ? entry.Items[0].Name :
+                entry.Items.Length>1 ? "Вкладення ("+entry.Items.Length+")" : entry.File;
+            foreach(var target in message.Targets)
+                AddThreadReceipt(card,entry.Id,target,showRecipient,message.Outgoing,entry.Items.Length>0 || entry.File.Length>0,transferName,mediaOnly);
             if(message.Targets.Length==0 && entry.States.Length>0) {
                 var statuses=entry.States.Select(state=>{
                     int separator=state.IndexOf(" — ",StringComparison.Ordinal);
@@ -499,7 +502,7 @@ namespace OfficeChat {
                     card.Stamp.Text=card.Stamp.Text+"  "+statuses[0].Split(' ')[0];
                 else card.Receipts.Children.Add(JournalId(JournalLabel(String.Join(Environment.NewLine,statuses),meta),"TargetStatus"));
             }
-            if(message.Outgoing && entry.Items.All(item=>!item.Size.HasValue)) {
+            if(message.Outgoing && !mediaOnly && entry.Items.All(item=>!item.Size.HasValue)) {
                 var completed=message.Targets.FirstOrDefault(target=>Detail(target,"state")=="delivered" && Detail(target,"file_total").Length>0);
                 long total;
                 if(Int64.TryParse(Detail(completed,"file_total"),out total) && total>=0)
@@ -575,7 +578,7 @@ namespace OfficeChat {
             AutomationProperties.SetName(bar,description); stack.Children.Add(bar);
         }
 
-        void AddThreadReceipt(ThreadCard card,string id,Dictionary<string,object> target,bool showRecipient,bool outgoing,bool hasFile,string fileName) {
+        void AddThreadReceipt(ThreadCard card,string id,Dictionary<string,object> target,bool showRecipient,bool outgoing,bool hasFile,string fileName,bool mediaOnly) {
             var stack=card.Receipts;
             string peer=Detail(target,"id"), name=ComposerTargetName(target);
             string state=Detail(target,"state");
@@ -595,7 +598,7 @@ namespace OfficeChat {
             bool active=state=="pending" && Detail(target,"file_phase")!="cancelled" && Detail(target,"file_phase")!="canceled";
             bool hasTransfer=Detail(target,"file_total").Length>0 || Detail(target,"file_phase").Length>0;
             bool delivered=state=="delivered" && (hasTransfer || hasFile);
-            if((active && hasTransfer) || (delivered && card.HasIndicator(peer))) {
+            if((active && hasTransfer) || (delivered && !mediaOnly && card.HasIndicator(peer))) {
                 long done,total; Int64.TryParse(Detail(target,"file_bytes"),out done); Int64.TryParse(Detail(target,"file_total"),out total);
                 var indicator=card.TakeIndicator(peer,34); indicator.Margin=new Thickness(0,4,0,0);
                 indicator.Update(done,total,delivered,outgoing,fileName); stack.Children.Add(indicator);

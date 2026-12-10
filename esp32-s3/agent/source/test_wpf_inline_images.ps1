@@ -90,6 +90,7 @@ $mixed.items+=@(@{name='notes.txt';key='1';kind='file'},@{name='evening.png';key
 $incomingGif=New-Row 'giphy-regression.gif' '23456789' $false 1 ''
 $incomingGif.items+=@{name='notes.txt';key='1';kind='file'}
 $outgoingGif=New-Row 'giphy-regression.gif' '23456789' $true 2 ''
+$outgoingGif.items[0].size=26636
 $invalidGif=New-Row 'invalid.gif' $fallback $false 4 ''
 $rows=@($incoming,$outgoing,$missing,$invalid,$document,$mixed,$incomingGif,$outgoingGif,$invalidGif)
 New-Swatch 'morning.png' '#1E8279' '#F3BC65'
@@ -173,13 +174,16 @@ try {
     $name=$incoming.items[0].name
     Check (!(ById $clipboardCard 'AttachmentName').IsVisible) 'Successful clipboard preview exposes hash caption'
     Check ([Windows.Automation.AutomationProperties]::GetName($clipboardImage) -ceq $name) 'Clipboard image lost its accessible name'
-    $tooltipHost=$clipboardImage
-    while ($tooltipHost -and $tooltipHost -ne $clipboardCard -and $tooltipHost.ToolTip -cne $name) {
-        $tooltipHost=[Windows.Media.VisualTreeHelper]::GetParent($tooltipHost)
+    foreach ($row in $incoming,$outgoing) {
+        $bubble=ById $pane $row.id
+        $button=ById $bubble 'OpenAttachment'
+        $actions=ById $bubble 'ChatImageActions'
+        Check ($button.IsVisible -and !$button.ToolTip -and (ById $actions 'RevealAttachment')) 'Image lost its open or reveal action'
+        if (!$actions.Parent.IsMouseOver -and !$actions.Parent.IsKeyboardFocusWithin) {
+            Check ($actions.Opacity -eq 0 -and !$actions.IsHitTestVisible) 'File actions cover the image at rest'
+        }
+        Check (!(ById $bubble 'AttachmentName') -and !(ById $bubble 'AttachmentSize') -and !(ById $bubble 'FileGlyph')) 'Image exposes attachment chrome'
     }
-    Check ($tooltipHost -and $tooltipHost.ToolTip -ceq $name) 'Clipboard image lost filename tooltip'
-    Check ((ById $clipboardCard 'OpenAttachment').IsVisible -and (ById $clipboardCard 'RevealAttachment').IsVisible) 'Clipboard image lost its actions'
-    Check ((ById (ById $pane $outgoing.id) 'AttachmentName').IsVisible) 'Ordinary image filename hidden'
     $capture=Render-Pane
     Check-Pixels $capture (ById (ById $pane $incoming.id) 'InlineImagePreview') '#1E8279' '#F3BC65'
     Check-Pixels $capture (ById (ById $pane $outgoing.id) 'InlineImagePreview') '#665AA5' '#D87773'
@@ -196,7 +200,11 @@ try {
         $preview=ById $bubble 'InlineImagePreview'
         $name=ById $bubble 'AttachmentName'
         Check (!$preview -or !$preview.IsVisible) "Unusable preview visible for $($row.items[0].name)"
-        Check ($name.IsVisible -and $name.Text.Replace([string][char]0x200B,'') -ceq $row.items[0].name) 'Fallback file name missing'
+        if ($row -eq $document) {
+            Check ($name.IsVisible -and $name.Text.Replace([string][char]0x200B,'') -ceq $row.items[0].name) 'Fallback file name missing'
+        } else {
+            Check (!$name -and (ById $bubble 'ImageUnavailable').IsVisible) 'Unavailable image shows file metadata or no fallback'
+        }
         Check ((ById $bubble 'OpenAttachment').IsVisible -and (ById $bubble 'RevealAttachment').IsVisible) 'Fallback file controls missing'
     }
     $window.Width=360
@@ -218,7 +226,9 @@ try {
     for ($i=0;$i -lt 3;$i++) {
         $button=$buttons[$i]
         $label=ById $button 'AttachmentName'
-        Check ($label.IsVisible -and [Windows.Automation.AutomationProperties]::GetName($label) -ceq $mixed.items[$i].name) 'Incorrect mixed item label or order'
+        if ($i -eq 1) {
+            Check ($label.IsVisible -and [Windows.Automation.AutomationProperties]::GetName($label) -ceq $mixed.items[$i].name) 'Ordinary attachment label missing'
+        } else { Check (!$label) 'Image filename visible in a mixed message' }
         $rect=$button.TransformToAncestor($surface).TransformBounds([Windows.Rect]::new($button.RenderSize))
         Check ($button.IsVisible -and $bounds.Contains($rect) -and $rect.Top -ge $lastBottom-0.5) 'Mixed rows overlap or exceed the viewport'
         $lastBottom=$rect.Bottom
@@ -245,8 +255,9 @@ try {
     } 'Incoming and outgoing GIF did not render'
     foreach ($row in $incomingGif,$outgoingGif) {
         $bubble=ById $pane $row.id
-        $label=ById $bubble 'AttachmentName'
-        Check (!$label.IsVisible) 'GIF filename is still visible alongside the preview'
+        $gifButton=@(ById $bubble 'OpenAttachment' -All | Where-Object { ById $_ 'InlineImagePreview' })[0]
+        Check ($gifButton -and !(ById $gifButton 'AttachmentSize') -and !(ById $gifButton 'FileGlyph') -and
+            !(ById $gifButton 'AttachmentName')) 'GIF shows a file icon, filename or byte count'
     }
     $incomingCard=ById $pane $incomingGif.id
     Check (@(ById $incomingCard 'AttachmentName' -All | Where-Object IsVisible).Count -eq 1) 'Mixed GIF message lost the ordinary attachment'

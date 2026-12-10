@@ -168,6 +168,13 @@ namespace OfficeChat {
         protected override Size MeasureOverride(Size available) { return new Size(68,54); }
 
         public string Action { get { return current; } }
+        Vector trail;
+        bool trailed;
+        // How far the tip of the tail lags behind, in the art's own coordinates (facing right).
+        public Vector Trail {
+            get { return trail; }
+            set { if ((trail-value).Length<.02) return; trail=value; trailed=true; }
+        }
 
         void PlaceLeg(int index,Point joint,double angle,double stretch) {
             var m=Matrix.Identity;
@@ -183,7 +190,14 @@ namespace OfficeChat {
             return Math.Max(.7,Math.Min(2.2,(Floor-y)/LegLength));
         }
         // The tail is a living curve: root, two bends and a curled tip.
-        static Geometry TailCurve(params double[] p) {
+        // Momentum drags it along, the tip most of all.
+        Geometry TailCurve(params double[] p) {
+            for (int i=2;i<p.Length;i+=2) {
+                double loose=i/12.0;
+                loose*=loose;
+                p[i]+=trail.X*loose;
+                p[i+1]=p[i+1]>Floor-2 ? p[i+1] : Math.Min(Floor-1,p[i+1]+trail.Y*loose);
+            }
             var curve=new StreamGeometry();
             using (var g=curve.Open()) {
                 g.BeginFigure(new Point(p[0],p[1]),false,false);
@@ -204,8 +218,9 @@ namespace OfficeChat {
             heartsLevel=Unit(heartsLevel);
             if (Double.IsNaN(seconds) || Double.IsInfinity(seconds)) seconds=0;
             if (!SystemParameters.ClientAreaAnimation) { phase=.5; seconds=0; }
-            if (current==action && lastPhase==phase && right==faceRight && lastLook==look && lastHearts==heartsLevel && lastClock==seconds) return;
+            if (!trailed && current==action && lastPhase==phase && right==faceRight && lastLook==look && lastHearts==heartsLevel && lastClock==seconds) return;
             current=action; lastPhase=phase; right=faceRight; lastLook=look; lastHearts=heartsLevel; lastClock=seconds;
+            trailed=false;
             hearts=heartsLevel; clock=seconds;
             double t=phase*2*Math.PI, stride=Math.Sin(t), lift=(1-Math.Cos(t))*.5, bell=Math.Sin(Math.PI*phase);
             double sway=Math.Sin(seconds*1.9), flick=Math.Sin(seconds*3.1), breath=Math.Sin(seconds*2.3);
@@ -334,7 +349,7 @@ namespace OfficeChat {
                 case "held": {
                     // Dangling from a hand by the scruff: long, limp and mildly offended.
                     shape=Shape.Stand;
-                    double swing=(phase-.5)*56;
+                    double swing=(phase-.5)*96;
                     body.RotateAt(-80+swing,Scruff.X,Scruff.Y);
                     angle[0]=74-swing*.7+4*sway; angle[2]=82-swing*.7-4*sway;
                     angle[1]=58-swing*.7-5*sway; angle[3]=66-swing*.7+5*sway;

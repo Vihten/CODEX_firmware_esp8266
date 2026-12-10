@@ -93,18 +93,22 @@ try {
         # must match. A pair is retried when it differs: the composer hint line can move the rim
         # mid-test, and under load the first frame can be read before WPF has redrawn the sprite.
         # A pose that really depends on time differs on every attempt.
-        $same=$false
+        $same=$false; $why=''
         for ($attempt=0; $attempt -lt 6 -and -not $same; $attempt++) {
+            # A window activation under load re-reads the system setting and turns motion back on.
+            if ($poseMotion.GetValue($app)) {$why+=' motion-came-back'}
+            (Field greyTimer).Stop(); $poseMotion.SetValue($app,$false)
             Invoke-Chat RenderGreyPose @([double]0)
             Pump
             $position=$still.TransformToAncestor($window.Content).Transform([Windows.Point]::new(0,0))
             $art=[Windows.Markup.XamlWriter]::Save([Windows.Media.VisualTreeHelper]::GetDrawing($still))
             Invoke-Chat RenderGreyPose @([double]37)
             Pump
+            $later=$still.TransformToAncestor($window.Content).Transform([Windows.Point]::new(0,0)); $why+=" $position/$later"
             $same=$position -eq $still.TransformToAncestor($window.Content).Transform([Windows.Point]::new(0,0)) -and
                 $art -ceq [Windows.Markup.XamlWriter]::Save([Windows.Media.VisualTreeHelper]::GetDrawing($still))
         }
-        Check $same 'Reduced motion changed the pose'
+        Check $same "Reduced motion changed the pose:$why"
     } finally {Invoke-Chat SelectGreySurface}
     $sprite=Field greySprite
     $main=Field greyActive

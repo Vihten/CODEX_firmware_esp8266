@@ -30,6 +30,7 @@ public sealed class PeerWireV1 : IDisposable {
     static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
     readonly object gate = new object();
     readonly X509Certificate2 cert;
+    readonly string recoveryAnnouncement;
     readonly string root, id, name;
     readonly IPAddress bind;
     readonly IPAddress discoveryAddress;
@@ -70,16 +71,17 @@ public sealed class PeerWireV1 : IDisposable {
     sealed class Observation {
         public string Id, Name, Address, Reason, Detail, ReplacementPin, CertificateKey;
         public long CertificateExpires;
-        public long SkewMs, Count;
+        public long SkewMs, Count, ProofStamp;
         public readonly Stopwatch Age = Stopwatch.StartNew();
     }
     const int MaxObservations = 64;
     readonly object diagGate = new object();
     readonly Dictionary<string, Observation> observations = new Dictionary<string, Observation>();
+    readonly Dictionary<string, Observation> recoveryProofs = new Dictionary<string, Observation>();
     readonly Dictionary<string, Observation> sendErrors = new Dictionary<string, Observation>();
     void Note(Dictionary<string, Observation> table, string key, string claimedId, string claimedName,
               IPAddress address, string reason, string detail, long skewMs, string replacementPin = null,
-              string certificateKey = null, long certificateExpires = 0) {
+              string certificateKey = null, long certificateExpires = 0, long proofStamp = 0) {
         if (table == sendErrors && reason != "ok") {
             lock (gate) {
                 Binding b;
@@ -96,6 +98,8 @@ public sealed class PeerWireV1 : IDisposable {
                 o = new Observation();
                 table[key] = o;
             }
+            if (proofStamp > 0 && proofStamp <= o.ProofStamp) return;
+            o.ProofStamp = proofStamp;
             o.Id = claimedId; o.Name = claimedName;
             o.Address = address == null ? null : address.ToString();
             o.Reason = reason; o.Detail = detail; o.SkewMs = skewMs;
@@ -122,6 +126,7 @@ public sealed class PeerWireV1 : IDisposable {
             skew_ms=x.SkewMs, age_ms=x.Age.ElapsedMilliseconds, count=x.Count }).ToArray();
     }
     public DiagRow[] Observations() { lock (diagGate) return Snapshot(observations); }
+    public DiagRow[] RecoveryProofs() { lock (diagGate) return Snapshot(recoveryProofs); }
     public DiagRow[] SendErrors() { lock (diagGate) return Snapshot(sendErrors); }
     // Discovery briefly clears lanLinks while refreshing it; diagnostics read a
     // separate snapshot published only after a completed refresh.
@@ -264,7 +269,11 @@ public sealed class PeerWireV1 : IDisposable {
     public PeerWireV1(string mailbox, string client, string displayName, X509Certificate2 certificate,
                       IPAddress local, IPAddress target, int discoveryPort, int tcpPort, string[] adapterIds) : this(mailbox,client,displayName,certificate,local,target,discoveryPort,tcpPort,adapterIds,null) { }
     public PeerWireV1(string mailbox, string client, string displayName, X509Certificate2 certificate,
-                      IPAddress local, IPAddress target, int discoveryPort, int tcpPort, string[] adapterIds,string downloadsDirectory) {
+                      IPAddress local, IPAddress target, int discoveryPort, int tcpPort, string[] adapterIds,string downloadsDirectory) :
+        this(mailbox,client,displayName,certificate,local,target,discoveryPort,tcpPort,adapterIds,downloadsDirectory,null) { }
+    public PeerWireV1(string mailbox, string client, string displayName, X509Certificate2 certificate,
+                      IPAddress local, IPAddress target, int discoveryPort, int tcpPort, string[] adapterIds,
+                      string downloadsDirectory,X509Certificate2 recoveryCertificate) {
         downloadsOverride = downloadsDirectory;
         Require(ValidId(client) && ValidName(displayName), "Invalid local identity");
         root = Path.GetFullPath(mailbox);
@@ -277,6 +286,12 @@ public sealed class PeerWireV1 : IDisposable {
         id = client; name = displayName; cert = certificate;
         Require(cert.HasPrivateKey && Current(cert), "Invalid local certificate");
         Pin = Fingerprint(cert);
+        if (recoveryCertificate != null) {
+            using (var key = recoveryCertificate.GetRSAPrivateKey()) {
+                var signature = key.SignData(RecoveryStatement(id,Pin),HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
+                recoveryAnnouncement = "|REC1|" + Convert.ToBase64String(recoveryCertificate.RawData) + "|" + Convert.ToBase64String(signature);
+            }
+        }
         bind = local;
         discoveryAddress = target;
         this.discoveryPort = discoveryPort;
@@ -405,6 +420,26 @@ public sealed class PeerWireV1 : IDisposable {
             return Utf8.GetBytes(data + "|" + Convert.ToBase64String(signature));
         }
     }
+    static byte[] RecoveryStatement(string peer,string pin) {
+        return Utf8.GetBytes("LFCHAT-RECOVERY-1\n" + peer + "\n" + pin);
+    }
+    void AcceptRecovery(string[] fields,string displayName,X509Certificate2 current,string pin,IPAddress source,long stamp) {
+        lock (gate) {
+            Binding binding;
+            if (!trust.TryGetValue(fields[1],out binding) || binding.Name != displayName) return;
+        }
+        var certificate = Convert.FromBase64String(fields[7]);
+        if (X509Certificate2.GetCertContentType(certificate) != X509ContentType.Cert) return;
+        using (var recovery = new X509Certificate2(certificate))
+        using (var publicKey = recovery.GetRSAPublicKey()) {
+            if (publicKey == null || publicKey.KeySize != 2048 || recovery.GetPublicKey().SequenceEqual(current.GetPublicKey()) ||
+                !publicKey.VerifyData(RecoveryStatement(fields[1],pin),Convert.FromBase64String(fields[8]),
+                    HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1)) return;
+            string recoveryPin = Digest(recovery.GetPublicKey());
+            Note(recoveryProofs,fields[1] + "/" + pin + "/" + recoveryPin,fields[1],displayName,source,"recovery-proof",null,0,pin,
+                 recoveryPin,current.NotAfter.ToUniversalTime().Ticks,stamp);
+        }
+    }
     void AcceptBeacon(byte[] packet, int size, IPEndPoint source) {
         if (size > 4096) return;
         string data;
@@ -413,7 +448,8 @@ public sealed class PeerWireV1 : IDisposable {
         bool info = p.Length == 9 && ValidRelease(p[6]) && (p[7] == "FILE2" || p[7] == "FILE1" || p[7] == "NONE");
         bool avatar = p.Length == 10 && p[6] == "AVATAR1" && ValidAvatar(p[7],p[8]);
         bool ai = p.Length == 9 && p[6] == "AI1" && (p[7] == "ACTIVE" || p[7] == "IDLE");
-        if ((!info && !avatar && !ai && p.Length != 7) || p[0] != Version) return;
+        bool recovery = p.Length == 10 && p[6] == "REC1";
+        if ((!info && !avatar && !ai && !recovery && p.Length != 7) || p[0] != Version) return;
         if (p[1] == id) return;
         if (!LocalPeer(source.Address)) {
             NoteBeacon(p, source.Address, "outside-lan", "source is not a host in this PC's LAN subnet");
@@ -446,7 +482,7 @@ public sealed class PeerWireV1 : IDisposable {
                 if (info || avatar || ai) {
                     Binding b;
                     if (!trust.TryGetValue(p[1],out b) || b.Name != displayName || b.Pin != pin || stamp <= (ai ? b.AiStamp : avatar ? b.AvatarStamp : b.InfoStamp)) return;
-                } else if (locations.TryGetValue(pin,out old) && stamp <= old.Stamp) return;
+                } else if (!recovery && locations.TryGetValue(pin,out old) && stamp <= old.Stamp) return;
             }
             using (var key = remote.GetRSAPublicKey()) {
                 byte[] signature;
@@ -458,6 +494,7 @@ public sealed class PeerWireV1 : IDisposable {
                     return;
                 }
             }
+            if (recovery) { AcceptRecovery(p,displayName,remote,pin,source.Address,stamp); return; }
             // RSA public-key bytes are independent of the enclosing certificate.
             string certificateKey = info || avatar || ai ? null : Digest(remote.GetPublicKey());
             long certificateExpires = remote.NotAfter.ToUniversalTime().Ticks;
@@ -646,6 +683,8 @@ public sealed class PeerWireV1 : IDisposable {
                     var avatar = Beacon(false,false,true);
                     Announce(avatar);
                     AnnounceMulticast(packet,info,avatar);
+                    byte[] recovery = recoveryAnnouncement == null ? null : SignedBeacon(false,recoveryAnnouncement);
+                    if (recovery != null) { Announce(recovery); AnnounceMulticast(recovery); }
                     if (clock.ElapsedMilliseconds >= nextDirect) {
                         nextDirect = clock.ElapsedMilliseconds + 12000;
                         IPAddress[] targets;
@@ -654,7 +693,10 @@ public sealed class PeerWireV1 : IDisposable {
                             Location loc = Find(x.Key,x.Value);
                             return loc == null || loc.Age.ElapsedMilliseconds >= 8000;
                         }).Select(x => x.Value.Route).Distinct().ToArray();
-                        foreach (var target in targets) { Announce(packet,target); Announce(info,target); Announce(avatar,target); }
+                        foreach (var target in targets) {
+                            Announce(packet,target); Announce(info,target); Announce(avatar,target);
+                            if (recovery != null) Announce(recovery,target);
+                        }
                     }
                 }
                 TryReconnect();
@@ -2486,10 +2528,26 @@ public sealed class PeerWireV1 : IDisposable {
 '@ -ErrorAction Stop
 }
 
-function Get-ChatPeerCertificate([string]$Client,[switch]$PreserveIdentity) {
+function Test-ChatCertificateKey($Certificate) {
+    if (!$Certificate.HasPrivateKey) { return $false }
+    $key = $null
+    try {
+        $key = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($Certificate)
+        if (!$key) { return $false }
+        [void]$key.SignData([byte[]]@(0),[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        return $true
+    } catch {
+        $errorCode = $_.Exception.GetBaseException().HResult.ToString('X8')
+        if ($errorCode -in '8009000D','80090014','80090016','8009200B') { return $false }
+        throw
+    } finally { if ($key) { $key.Dispose() } }
+}
+
+function Get-ChatPeerCertificate([string]$Client,[switch]$PreserveIdentity,[switch]$RecoveryIdentity,[switch]$AllowPrimaryRecovery) {
     if ($Client -cnotmatch '\A[0-9A-F]{8}\z') { throw 'Invalid peer client ID' }
     Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
-    $subject = "CN=Codex-LAN-Peer-v1-$Client"
+    $role = if ($RecoveryIdentity) { 'Recovery' } else { 'Peer' }
+    $subject = "CN=Codex-LAN-$role-v1-$Client"
     $mutex = [Threading.Mutex]::new($false,"Local\CodexLanPeerCertificate-$Client")
     $held = $false
     $reserved = $null
@@ -2498,16 +2556,22 @@ function Get-ChatPeerCertificate([string]$Client,[switch]$PreserveIdentity) {
         if (-not $held) { throw 'Peer certificate initialization busy' }
         $found = @(Get-ChildItem Cert:\CurrentUser\My -ErrorAction Stop | Where-Object { $_.Subject -ceq $subject })
         if ($found.Count -gt 1) { throw 'Ambiguous local peer certificate' }
-        if ($PreserveIdentity) {
+        if ($PreserveIdentity -or $RecoveryIdentity) {
             # Keep a second reference to the same Windows-managed, non-exportable key.
-            $reserved = [Security.Cryptography.X509Certificates.X509Store]::new('CodexLanPeer', 'CurrentUser')
+            $reserved = [Security.Cryptography.X509Certificates.X509Store]::new("CodexLan$role", 'CurrentUser')
             $reserved.Open('ReadWrite')
             $saved = @($reserved.Certificates | Where-Object Subject -CEQ $subject)
             if ($saved.Count -gt 1) { throw 'Ambiguous saved peer certificate' }
             if ($saved.Count) {
-                if (-not $saved[0].HasPrivateKey) { throw 'Saved peer certificate has no private key' }
-                return $saved[0]
+                if (Test-ChatCertificateKey $saved[0]) { return $saved[0] }
+                if (!$AllowPrimaryRecovery -or $RecoveryIdentity) { throw 'Saved peer certificate has no private key' }
+                $reserved.Remove($saved[0])
             }
+        }
+        if ($found.Count -and $AllowPrimaryRecovery -and !$RecoveryIdentity -and !(Test-ChatCertificateKey $found[0])) {
+            $personal = [Security.Cryptography.X509Certificates.X509Store]::new('My','CurrentUser')
+            try { $personal.Open('ReadWrite'); $personal.Remove($found[0]) } finally { $personal.Close() }
+            $found = @()
         }
         if ($found.Count) { $certificate = $found[0] }
         else {
@@ -2515,6 +2579,11 @@ function Get-ChatPeerCertificate([string]$Client,[switch]$PreserveIdentity) {
             $certificate = New-SelfSignedCertificate -Subject $subject -CertStoreLocation Cert:\CurrentUser\My -Type Custom -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy NonExportable -KeyUsage DigitalSignature,KeyEncipherment -TextExtension '2.5.29.37={text}1.3.6.1.5.5.7.3.1,1.3.6.1.5.5.7.3.2' -NotAfter ([datetime]::Now.AddYears(3)) -ErrorAction Stop
         }
         if ($reserved) { $reserved.Add($certificate) }
+        if ($RecoveryIdentity) {
+            # Remove only the temporary store reference. The CNG private key is kept.
+            $personal = [Security.Cryptography.X509Certificates.X509Store]::new('My','CurrentUser')
+            try { $personal.Open('ReadWrite'); $personal.Remove($certificate) } finally { $personal.Close() }
+        }
         return $certificate
     } finally {
         if ($reserved) { $reserved.Close() }
@@ -2526,15 +2595,22 @@ function Get-ChatPeerCertificate([string]$Client,[switch]$PreserveIdentity) {
 function Start-ChatPeerRuntime {
     param([string]$Root,[string]$Client,[string]$Name,[ipaddress]$BindAddress='0.0.0.0',
           [ipaddress]$DiscoveryAddress,[ValidateRange(1,65535)][int]$DiscoveryPort=4214,
-          [ValidateRange(0,65535)][int]$TcpPort=4215,[string]$DownloadsDirectory)
+          [ValidateRange(0,65535)][int]$TcpPort=4215,[string]$DownloadsDirectory,[switch]$DisableRecovery)
     Initialize-ChatPeerWire
-    $certificate = Get-ChatPeerCertificate $Client -PreserveIdentity
+    $recoveryCertificate = $null
+    if (!$DisableRecovery) {
+        try { $recoveryCertificate = Get-ChatPeerCertificate $Client -RecoveryIdentity }
+        catch { Write-Warning "Chat recovery key unavailable: $($_.Exception.Message)" }
+    }
+    $certificate = Get-ChatPeerCertificate $Client -PreserveIdentity -AllowPrimaryRecovery:($null -ne $recoveryCertificate)
     $adapterIds = @()
     if (-not $DiscoveryAddress) {
         Import-Module (Join-Path $PSHOME 'Modules/NetAdapter/NetAdapter.psd1') -ErrorAction Stop
         $adapterIds = @(Get-NetAdapter -Physical -ErrorAction Stop | ForEach-Object { [string]$_.InterfaceGuid })
     }
-    [CodexLan.PeerWireV1]::new($Root,$Client,$Name,$certificate,$BindAddress,$DiscoveryAddress,$DiscoveryPort,$TcpPort,[string[]]$adapterIds,$DownloadsDirectory)
+    try {
+        [CodexLan.PeerWireV1]::new($Root,$Client,$Name,$certificate,$BindAddress,$DiscoveryAddress,$DiscoveryPort,[string[]]$adapterIds,$DownloadsDirectory,$recoveryCertificate)
+    } finally { if ($recoveryCertificate) { $recoveryCertificate.Dispose() } }
 }
 function Stop-ChatPeerRuntime($Runtime) { if ($Runtime) { $Runtime.Dispose() } }
 function Set-ChatPeerTrust($Runtime,$PeerId,$Name,$Pin) { $Runtime.Trust($PeerId,$Name,$Pin) }

@@ -418,30 +418,48 @@ function Sync-ChatTrust($Root,$Context) {
 function Update-ChatCertificateContinuity($Root,$Context) {
     if (!$Context.Peer.PSObject.Methods['Observations']) { return }
     $changes = @($Context.Peer.Observations() | Where-Object { $_.reason -ceq 'key-changed' -and $_.age_ms -lt 16000 })
+    $proofs = @()
+    if ($Context.Peer.PSObject.Methods['RecoveryProofs']) {
+        $proofs = @($Context.Peer.RecoveryProofs() | Where-Object { $_.age_ms -lt 16000 })
+    }
     foreach ($peer in (Get-ChatPeerRoster $Context.Peer)) {
         $binding = $Context.Bindings[$peer.id]
         if (!$binding -or $binding.fingerprint -cne $peer.pin) { continue }
         $newPin = $binding.fingerprint
         $key = $binding.certificate_key
         $expires = $binding.certificate_expires
+        $recoveryKey = $binding.recovery_key
+        $peerProofs = @($proofs | Where-Object { $_.id -ceq $peer.id -and $_.name -ceq $binding.name })
+        if ($peer.online -and !$recoveryKey) {
+            $enrollment = @($peerProofs | Where-Object {
+                $_.replacement_pin -ceq $binding.fingerprint -and $_.certificate_key -cmatch '\A[0-9a-f]{64}\z'
+            } | Group-Object certificate_key)
+            if ($enrollment.Count -eq 1) {
+                $recoveryKey = $enrollment[0].Name
+                if (!$expires) { $expires = $enrollment[0].Group[0].certificate_expires }
+            }
+        }
         if ($peer.online -and $peer.certificate_key -cmatch '\A[0-9a-fA-F]{64}\z' -and !$key) {
             $key = $peer.certificate_key
             $expires = $peer.certificate_expires
-        } elseif (!$peer.online -and $key -cmatch '\A[0-9a-fA-F]{64}\z' -and $expires -is [long]) {
-            # Only a signed announcement using the previously authenticated RSA key
-            # can advance the certificate. Ignore older certificates and ambiguity.
-            $offers = @($changes | Where-Object {
-                $_.id -ceq $peer.id -and $_.name -ceq $binding.name -and $_.certificate_key -ceq $key -and
+        } elseif (!$peer.online -and $expires -is [long]) {
+            $sameKey = @($changes | Where-Object {
+                $_.id -ceq $peer.id -and $_.name -ceq $binding.name -and $key -and $_.certificate_key -ceq $key
+            })
+            $recovered = @($peerProofs | Where-Object { $recoveryKey -and $_.certificate_key -ceq $recoveryKey })
+            $offers = @(($sameKey + $recovered) | Where-Object {
                 $_.certificate_expires -gt $expires -and $_.replacement_pin -cne $Context.Peer.Pin -and
+                $_.replacement_pin -cne $binding.fingerprint -and
                 (Test-ChatPeerFields $_.id $_.name $_.replacement_pin)
             } | Group-Object replacement_pin)
             if ($offers.Count -eq 1) {
                 $offer = $offers[0].Group[0]
                 $newPin = $offer.replacement_pin
                 $expires = $offer.certificate_expires
+                if ($offer.reason -ceq 'recovery-proof') { $key = $null }
             }
         }
-        if ($newPin -ceq $binding.fingerprint -and $key -ceq $binding.certificate_key) { continue }
+        if ($newPin -ceq $binding.fingerprint -and $key -ceq $binding.certificate_key -and $recoveryKey -ceq $binding.recovery_key) { continue }
         $stage = Join-Path $Root 'wpf-pending'
         $lockPath = Join-Path $stage 'writer.lock'
         $lock = $null
@@ -453,9 +471,12 @@ function Update-ChatCertificateContinuity($Root,$Context) {
             $current = $state.Bindings[$peer.id]
             if (!$current -or $current.name -cne $binding.name -or $current.fingerprint -cne $binding.fingerprint -or
                 $current.certificate_key -cne $binding.certificate_key -or $current.certificate_expires -ne $binding.certificate_expires -or
+                $current.recovery_key -cne $binding.recovery_key -or
                 ($newPin -cne $current.fingerprint -and $state.Pins.ContainsKey($newPin))) { continue }
+            if ($newPin -cne $current.fingerprint -and @(Get-ChatPeerRoster $Context.Peer |
+                Where-Object { $_.id -ceq $peer.id -and $_.online }).Count) { continue }
             Write-ChatObject (Join-Path $Root "trusted/$($peer.id).json") @{id=$peer.id;name=$binding.name;
-                fingerprint=$newPin;certificate_key=$key;certificate_expires=$expires}
+                fingerprint=$newPin;certificate_key=$key;certificate_expires=$expires;recovery_key=$recoveryKey}
         } catch [IO.IOException] {
             # A local confirmation may hold the writer lock. Retry next cycle.
         } finally { if ($lock) { $lock.Dispose() } }

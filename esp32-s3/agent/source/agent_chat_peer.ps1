@@ -2609,7 +2609,7 @@ function Start-ChatPeerRuntime {
         $adapterIds = @(Get-NetAdapter -Physical -ErrorAction Stop | ForEach-Object { [string]$_.InterfaceGuid })
     }
     try {
-        [CodexLan.PeerWireV1]::new($Root,$Client,$Name,$certificate,$BindAddress,$DiscoveryAddress,$DiscoveryPort,[string[]]$adapterIds,$DownloadsDirectory,$recoveryCertificate)
+        [CodexLan.PeerWireV1]::new($Root,$Client,$Name,$certificate,$BindAddress,$DiscoveryAddress,$DiscoveryPort,$TcpPort,[string[]]$adapterIds,$DownloadsDirectory,$recoveryCertificate)
     } finally { if ($recoveryCertificate) { $recoveryCertificate.Dispose() } }
 }
 function Stop-ChatPeerRuntime($Runtime) { if ($Runtime) { $Runtime.Dispose() } }

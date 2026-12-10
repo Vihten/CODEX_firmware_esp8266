@@ -48,6 +48,11 @@ try {
         $windowsRecoveryAgain.Thumbprint -cne $windowsRecovery.Thumbprint) { throw 'Windows primary loss changed the recovery key' }
     Initialize-ChatMailbox $senderRoot
     Initialize-ChatMailbox $receiverRoot
+    $startup = Start-ChatPeerRuntime -Root $senderRoot -Client $windowsId -Name 'Startup fixture' -BindAddress 127.0.0.2 -DiscoveryAddress 127.0.0.4 -DiscoveryPort $port -TcpPort 0
+    try {
+        $startupFlags = [Reflection.BindingFlags]'NonPublic,Instance'
+        if (!([CodexLan.PeerWireV1].GetField('recoveryAnnouncement',$startupFlags).GetValue($startup))) { throw 'Normal startup omitted the recovery announcement' }
+    } finally { Stop-ChatPeerRuntime $startup }
     $primary = New-FixtureCertificate 'primary' 2
     $newPrimary = New-FixtureCertificate 'new-primary' 3
     $recovery = New-FixtureCertificate 'recovery' 3

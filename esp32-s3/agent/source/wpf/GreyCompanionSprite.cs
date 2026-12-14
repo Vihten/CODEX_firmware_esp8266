@@ -322,13 +322,35 @@ namespace OfficeChat {
                     tailCurve=TailCurve(13,26.6, 8,25, 5.4,19, 6.4,14+sway, 6.8,10, 9,8, 11,9.6+flick);
                     break;
                 }
-                case "climb": {
+                case "grip":
+                case "climb":
+                case "pullup": {
                     // Nose to the bubble's side wall, claws in, tail hanging below.
                     shape=Shape.Stand;
+                    if (action!="climb") stride=0;
                     body.RotateAt(-72+3*stride,33,32);
                     body.Translate(2,1-stride*stride);
                     angle[0]=-28*stride-10; angle[1]=30*stride-55; angle[2]=28*stride-10; angle[3]=-30*stride-55;
                     headTurn=60;
+                    if (action=="grip") {
+                        var hanging=Matrix.Identity;
+                        hanging.RotateAt(-80,Scruff.X,Scruff.Y);
+                        body.OffsetX=hanging.OffsetX+(body.OffsetX-hanging.OffsetX)*phase;
+                        body.OffsetY=hanging.OffsetY+(body.OffsetY-hanging.OffsetY)*phase;
+                        body.M11=body.M22=Math.Cos((-80+8*phase)*Math.PI/180);
+                        body.M12=Math.Sin((-80+8*phase)*Math.PI/180);
+                        body.M21=-body.M12;
+                        double drop=1-phase;
+                        angle[0]+=84*drop; angle[1]+=113*drop; angle[2]+=92*drop; angle[3]+=121*drop;
+                        headTurn+=20*drop;
+                    } else if (action=="pullup") {
+                        // Roll the body over the rim as the hind paws push from the wall.
+                        body=Matrix.Identity;
+                        body.RotateAt(-72*(1-phase),33,32);
+                        body.Translate(2*(1-phase),1-phase);
+                        for (int i=0;i<4;i++) angle[i]*=1-phase;
+                        headTurn*=1-phase;
+                    }
                     tailCurve=TailCurve(13,27.6, 9,30, 5,32.6, 1.6,32.6+2*sway, -1,32.6, -2.8,30.6, -3.2,28.6+flick);
                     break;
                 }

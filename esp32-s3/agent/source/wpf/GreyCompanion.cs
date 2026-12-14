@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -31,6 +32,8 @@ namespace OfficeChat {
             public double Length, Time, Carry;
             public int Face; // on a wall (the climb and the leap that grabs it): +1 faces right, -1 faces left
             public GreyLedge Onto;
+            public Image MediaWall;
+            public Rect MediaBounds;
 
         }
 
@@ -80,6 +83,8 @@ namespace OfficeChat {
         FrameworkElement greyWall; // the bubble whose side he clings to after being set against it
         int greyWallSide;
         double greyWallOffset;
+        Vector greyGripOffset;
+        const double GreyGripTime=.16, GreyPullUpTime=.24;
         double greyClimbBias=.5; // how often a bubble within a leap is scaled by its side instead
         Point greyPress, greyCarry, greyCarryLast;
         // Weight: ground speed outlives a step, and body and tail trail behind whatever the feet do.
@@ -327,7 +332,8 @@ namespace OfficeChat {
             string pose; double phase;
             GreyPoseNow(out pose,out phase);
             ApplyGreyFrame(pose,phase,greyRight,greyLook,greyHearts,greyClock);
-            bool busy=greyMove!=null || greyAct=="swat" || greyAct=="stretch" || greyAct=="catch" || greyAct=="land" || greyHearts>0 || GreySwaying() ||
+            bool busy=greyMove!=null || greyAct=="cling" && greyWall is Image && greyActTime<GreyGripTime ||
+                greyAct=="swat" || greyAct=="stretch" || greyAct=="catch" || greyAct=="land" || greyHearts>0 || GreySwaying() ||
                 greyPointerIn && (greyPointer-GreyHead()).Length<170 ||
                 greyAct=="eat" || greyAct=="beg" || greyAct=="wiggle" || greyAct=="roll" || greyAct=="peek" || greyAct=="emerge";
             foreach (var snack in greySnacks) if (!snack.Landed) { busy=true; break; }
@@ -509,6 +515,23 @@ namespace OfficeChat {
             catch (InvalidOperationException) { return Rect.Empty; }
         }
 
+        Rect GreyMediaBounds(Image image) {
+            return image.Source==null ? Rect.Empty : GreyBounds(image);
+        }
+
+        // Both raster and GIF previews use this Image inside a Viewbox. Measure in stage DIPs
+        // so the grip follows the visible preview through Viewbox scaling and chat reflow.
+        IEnumerable<Image> GreyMediaPreviews(DependencyObject node) {
+            var element=node as FrameworkElement;
+            if (element!=null && !element.IsVisible) yield break;
+            var image=node as Image;
+            if (image!=null && image.Source!=null && AutomationProperties.GetAutomationId(image)=="InlineImagePreview")
+                yield return image;
+            int count=VisualTreeHelper.GetChildrenCount(node);
+            for (int i=0;i<count;i++)
+                foreach (var preview in GreyMediaPreviews(VisualTreeHelper.GetChild(node,i))) yield return preview;
+        }
+
         static bool GreySolid(Brush brush) {
             if (brush==null) return false;
             var solid=brush as SolidColorBrush;
@@ -528,7 +551,10 @@ namespace OfficeChat {
                 if (box.IsEmpty || box.Width<width*.6 || box.Height<14) continue;
                 // Messages scrolled far out of view take no part; a long history must not crowd out the visible ones.
                 if (box.Bottom<stage.Top-240 || box.Top>stage.Bottom+240) continue;
-                if (box.Width*box.Height>stage.Width*stage.Height*.55) continue;
+                if (box.Width*box.Height>stage.Width*stage.Height*.55) {
+                    var message=border is ThreadCard ? border.Tag as ThreadMessage : null;
+                    if (message==null || !Array.Exists(message.Entry.Items,HistoryImage)) continue;
+                }
                 boxes.Add(new KeyValuePair<FrameworkElement,Rect>(element,box));
                 if (boxes.Count>160) break;
             }
@@ -589,7 +615,8 @@ namespace OfficeChat {
         bool TrackGreyLedge(GreyLedge ledge) {
             if (ledge==null) return false;
             if (ledge==greyFloor || ledge.Source==null) return true;
-            var box=GreyBounds(ledge.Source);
+            var media=ledge.Source as Image;
+            var box=media!=null ? GreyMediaBounds(media) : GreyBounds(ledge.Source);
             if (box.IsEmpty) return false;
             ledge.Y=box.Top+1;
             ledge.Left=Math.Max(box.Left+ledge.InsetLeft,greyStage.Left+2);
@@ -638,6 +665,7 @@ namespace OfficeChat {
         }
 
         void StartGreyAct(string act,double length) {
+            if (act!="cling") greyWall=null;
             greyAct=act;
             greyActTime=0;
             greyActLength=Math.Max(.1,length);
@@ -651,7 +679,7 @@ namespace OfficeChat {
             if (greyHeld) { StepGreyHeld(dt); return; }
             if (greyMove==null && greyPath.Count==0) {
                 // The bubble may have scrolled away or shrunk under Grey's feet.
-                if (greyAct=="cling") { if (!HoldGreyWall()) { StartGreyAct("land",.3); FallGrey(); } }
+                if (greyAct=="cling") { if (!HoldGreyWall(greyActTime+dt)) { StartGreyAct("land",.3); FallGrey(); } }
                 else if (!TrackGreyLedge(greyOn)) FallGrey();
                 else {
                     greyFeet=greyOn.Y;
@@ -666,7 +694,7 @@ namespace OfficeChat {
             }
             if (greyMove==null && greyPath.Count==0) SlideGrey(dt);
             // News waits until he is all there.
-            if (greyNoticePending && greyAct!="emerge") ReactGreyToMessage();
+            if (greyNoticePending && greyAct!="emerge" && !(greyAct=="cling" && greyWall is Image)) ReactGreyToMessage();
             // Order of interest: a treat beats petting, which beats pointer games.
             if (!ReactGreyToSnacks(dt)) ReactGreyToPointer(dt);
             if (greyMove!=null || greyPath.Count>0) { AdvanceGreyMove(dt); }
@@ -1053,11 +1081,23 @@ namespace OfficeChat {
                 greyMove=greyPath.Dequeue();
                 // Each leg starts from where Grey really is; the ledge may have moved.
                 greyMove.From=new Point(greyX,greyFeet);
-                greyOn=greyMove.Kind=="climb" || greyMove.Kind=="jump" || greyMove.Kind=="fall" ? null : greyMove.Onto;
+                greyOn=greyMove.Kind=="climb" || greyMove.Kind=="pullup" || greyMove.Kind=="jump" || greyMove.Kind=="fall" ? null : greyMove.Onto;
                 fresh=true;
             }
             var move=greyMove;
             if (move.Kind=="toss") { FlyGrey(dt); return; }
+            if (move.MediaWall!=null) {
+                var box=GreyMediaBounds(move.MediaWall);
+                if (box.IsEmpty) { StartGreyAct("land",.3); FallGrey(); return; }
+                var shift=new Vector(GreyWallX(box,move.Face)-GreyWallX(move.MediaBounds,move.Face),box.Top-move.MediaBounds.Top);
+                move.From+=shift;
+                move.To+=shift;
+                move.MediaBounds=box;
+                var grip=move.Kind=="climb" ? move.To : move.From;
+                if (!GreyWallFits(grip) || move.Kind=="climb" && move.From.Y>box.Bottom+14*greyScale.ScaleX) {
+                    StartGreyAct("land",.3); FallGrey(); return;
+                }
+            }
             bool ground=move.Kind=="walk" || move.Kind=="run";
             if (move.Onto!=null && move.Onto!=greyFloor && move.Onto.Source!=null) {
                 if (TrackGreyLedge(move.Onto)) move.To=new Point(GreyClamp(move.To.X,move.Onto.Left,move.Onto.Right-GreyWidth()),move.Onto.Y);
@@ -1065,6 +1105,8 @@ namespace OfficeChat {
             } else if (move.Onto==greyFloor) move.To=new Point(move.To.X,greyFloor.Y);
             if (fresh) {
                 move.Length=GreyMoveLength(move.Kind,move.From,move.To);
+                if (move.Kind=="pullup") move.Length=GreyPullUpTime;
+                else if (move.MediaWall!=null) move.Length=Math.Max(.15,(move.To-move.From).Length/95);
                 // A run-up slides on into the crouch before the leap.
                 if (move.Kind=="jump" && move.Face==0 && greySpeed*(move.To.X-move.From.X)>0) move.Carry=greySpeed*move.Length*.09;
                 if (!ground) greySpeed=0;
@@ -1102,7 +1144,7 @@ namespace OfficeChat {
                     done=TreadGrey(move,dt);
                     break;
                 default: {
-                    double eased=GreyTravel(a);
+                    double eased=move.Kind=="pullup" ? a*a*(3-2*a) : GreyTravel(a);
                     greyX=move.From.X+(move.To.X-move.From.X)*eased;
                     greyFeet=move.From.Y+(move.To.Y-move.From.Y)*eased;
                     break;
@@ -1380,64 +1422,122 @@ namespace OfficeChat {
             return mine;
         }
 
-        // The hand let go beside a bubble's side edge: he takes hold of it. The wall is that
-        // bubble's own side and nothing else, exactly as when he climbs by himself.
+        // Prefer the picture itself when the hand lets go near its edge. The bubble still
+        // catches him when released against its outer edge, including while a preview loads.
         bool GreyGrabWall(Point hand) {
-            double scale=greyScale.ScaleX, width=GreyWidth(), reach=18;
             FrameworkElement wall=null;
             int side=0;
             var hold=Rect.Empty;
-            foreach (var ledge in greyLedges) {
-                if (ledge.Source==null) continue;
-                var box=GreyBounds(ledge.Source);
-                if (box.IsEmpty || box.Height<24 || hand.Y<box.Top-10 || hand.Y>box.Bottom+16) continue;
-                double left=Math.Abs(hand.X-box.Left), right=Math.Abs(hand.X-box.Right);
-                double x=left<=right ? box.Left-46*scale : box.Right-22*scale;
-                if (Math.Min(left,right)>=reach || x<greyStage.Left || x+width>greyStage.Right) continue;
-                reach=Math.Min(left,right);
-                wall=ledge.Source; side=left<=right ? 1 : -1; hold=box;
+            Point grip=new Point();
+            double reach=18;
+            if (greyActive.Priority==1 && !greyOnMap && threadFeed!=null) {
+                foreach (UIElement child in threadFeed.Children) {
+                    var card=child as FrameworkElement;
+                    var bounds=GreyBounds(card);
+                    if (bounds.IsEmpty) continue;
+                    bounds.Inflate(reach,16);
+                    if (!bounds.Contains(hand)) continue;
+                    foreach (var image in GreyMediaPreviews(card)) {
+                        var box=GreyMediaBounds(image);
+                        Point point;
+                        int face;
+                        if (TryGreyGrip(hand,box,ref reach,out point,out face)) { wall=image; hold=box; grip=point; side=face; }
+                    }
+                }
+            }
+            if (wall==null) {
+                foreach (var ledge in greyLedges) {
+                    if (ledge.Source==null) continue;
+                    var box=GreyBounds(ledge.Source);
+                    Point point;
+                    int face;
+                    if (TryGreyGrip(hand,box,ref reach,out point,out face)) { wall=ledge.Source; hold=box; grip=point; side=face; }
+                }
             }
             if (wall==null) return false;
             greyWall=wall;
             greyWallSide=side;
-            greyFeet=GreyClamp(greyFeet,hold.Top+20*scale,Math.Max(hold.Top+20*scale,hold.Bottom+14*scale));
-            greyWallOffset=greyFeet-hold.Top;
+            greyWallOffset=grip.Y-hold.Top;
+            greyGripOffset=wall is Image ? new Point(greyX,greyFeet)-grip : new Vector();
             greyPath.Clear();
             greyMove=null;
             greyOn=null;
             greyNext=null;
-            StartGreyAct("cling",GreyRandom(1.4,2.6));
-            return HoldGreyWall();
+            StartGreyAct("cling",wall is Image ? GreyGripTime+.26 : GreyRandom(1.4,2.6));
+            return HoldGreyWall(0);
         }
 
-        // Keeps a clinging Grey on his bubble while the chat scrolls; false once it is gone.
-        bool HoldGreyWall() {
-            var box=GreyBounds(greyWall);
+        bool TryGreyGrip(Point hand,Rect box,ref double reach,out Point grip,out int side) {
+            grip=new Point();
+            side=0;
+            if (box.IsEmpty || box.Height<24 || hand.Y<box.Top-10 || hand.Y>box.Bottom+16) return false;
+            double scale=greyScale.ScaleX;
+            double low=Math.Max(box.Top+20*scale,greyStage.Top+GreyFeetOffset());
+            double high=Math.Min(box.Bottom+14*scale,greyFloor.Y);
+            if (low>high) return false;
+            double y=GreyClamp(greyFeet,low,high);
+            for (int face=1;face>=-1;face-=2) {
+                double distance=Math.Abs(hand.X-(face>0 ? box.Left : box.Right));
+                var point=new Point(GreyWallX(box,face),y);
+                if (distance>=reach || !GreyWallFits(point)) continue;
+                reach=distance;
+                grip=point;
+                side=face;
+            }
+            return side!=0;
+        }
+
+        double GreyWallX(Rect box,int side) {
+            return side>0 ? box.Left-46*greyScale.ScaleX : box.Right-22*greyScale.ScaleX;
+        }
+
+        bool GreyWallFits(Point point) {
+            return point.X>=greyStage.Left && point.X+GreyWidth()<=greyStage.Right &&
+                point.Y-GreyFeetOffset()>=greyStage.Top && point.Y<=greyFloor.Y;
+        }
+
+        // Keeps the grip on the same edge while the chat scrolls or the picture reflows.
+        bool HoldGreyWall(double time) {
+            var media=greyWall as Image;
+            var box=media!=null ? GreyMediaBounds(media) : GreyBounds(greyWall);
             if (box.IsEmpty) return false;
             double scale=greyScale.ScaleX;
-            double x=greyWallSide>0 ? box.Left-46*scale : box.Right-22*scale, feet=box.Top+greyWallOffset;
-            if (x<greyStage.Left-1 || x+GreyWidth()>greyStage.Right+1 || feet-GreyFeetOffset()<greyStage.Top || feet>greyFloor.Y) return false;
-            greyX=x;
-            greyFeet=feet;
+            var grip=new Point(GreyWallX(box,greyWallSide),box.Top+greyWallOffset);
+            if (!GreyWallFits(grip) || grip.Y>box.Bottom+14*scale) return false;
+            double remaining=1-GreyClamp(time/GreyGripTime,0,1);
+            var pose=grip+greyGripOffset*(remaining*remaining*remaining);
+            greyX=pose.X;
+            greyFeet=pose.Y;
             greyRight=greyWallSide>0;
             return true;
         }
 
         // After hanging a moment he scrambles up and over the rim, or lets go where no top will hold him.
         void LeaveGreyWall() {
+            var media=greyWall as Image;
+            var box=media!=null ? GreyMediaBounds(media) : GreyBounds(greyWall);
             GreyLedge top=null;
-            foreach (var ledge in greyLedges) if (ledge.Source==greyWall && TrackGreyLedge(ledge)) { top=ledge; break; }
-            var box=GreyBounds(greyWall);
+            if (media!=null) {
+                var ledge=new GreyLedge {Source=media};
+                if (TrackGreyLedge(ledge)) top=ledge;
+            } else {
+                foreach (var ledge in greyLedges) if (ledge.Source==greyWall && TrackGreyLedge(ledge)) { top=ledge; break; }
+            }
             if (top==null || box.IsEmpty) { StartGreyAct("land",.3); FallGrey(); return; }
             double scale=greyScale.ScaleX, width=GreyWidth(), rim=top.Y+20*scale;
             greyPath.Clear();
+            var here=new Point(greyX,greyFeet);
+            var edge=new Point(greyX,Math.Min(greyFeet,rim));
             if (greyFeet>rim+1) {
-                var climb=new GreyMove {Kind="climb",From=new Point(greyX,greyFeet),To=new Point(greyX,rim),Face=greyWallSide};
+                var climb=new GreyMove {Kind="climb",From=here,To=edge,Face=greyWallSide,MediaWall=media,MediaBounds=box};
                 climb.Length=GreyMoveLength("climb",climb.From,climb.To);
                 greyPath.Enqueue(climb);
             }
             double over=GreyClamp(greyWallSide>0 ? box.Left+4 : box.Right-width-4,top.Left,Math.Max(top.Left,top.Right-width));
-            QueueGrey("jump",new Point(greyX,Math.Min(greyFeet,rim)),new Point(over,top.Y),top);
+            var landing=new Point(over,top.Y);
+            if (media!=null)
+                greyPath.Enqueue(new GreyMove {Kind="pullup",From=edge,To=landing,Onto=top,Face=greyWallSide,MediaWall=media,MediaBounds=box});
+            else QueueGrey("jump",edge,landing,top);
             greyNext=greyRandom.NextDouble()<.5 ? "sit" : "groom";
         }
 
@@ -1452,6 +1552,7 @@ namespace OfficeChat {
         }
 
         void ShiftGreyLeg(GreyMove leg,double change) {
+            if (leg.MediaWall!=null) return; // The current image bounds account for scroll already.
             // Ends that rest on the composer rim stay put; ends on a message or its side move.
             if (Math.Abs(leg.From.Y-greyFloor.Y)>1.5) leg.From=new Point(leg.From.X,leg.From.Y-change);
             if (leg.Onto==null ? Math.Abs(leg.To.Y-greyFloor.Y)>1.5 : leg.Onto.Source!=null) leg.To=new Point(leg.To.X,leg.To.Y-change);
@@ -1492,7 +1593,7 @@ namespace OfficeChat {
 
         // Anything in hand or on the floor goes away: surface changes, still mode, a new conversation.
         void GreyDropEverything() {
-            bool busy=greyHeld || greyAct=="held" || greyAct=="eat" || greyAct=="beg";
+            bool busy=greyHeld || greyAct=="held" || greyAct=="eat" || greyAct=="beg" || greyAct=="cling";
             greyHeld=greyPressed=false;
             greyHandSnack=greyGoal=null;
             greySnacks.Clear();
@@ -1747,6 +1848,7 @@ namespace OfficeChat {
                     case "toss":
                     case "fall": pose="fall"; phase=(move.Time*2.2)%1; return;
                     case "climb": pose="climb"; phase=(GreyTravel(a)*distance/(18*greyScale.ScaleX))%1; return;
+                    case "pullup": pose="pullup"; phase=a*a*(3-2*a); return;
                     default:
                         pose=move.Kind;
                         phase=greyGait%1;
@@ -1774,7 +1876,10 @@ namespace OfficeChat {
                 case "beg": pose="beg"; phase=(t/.7)%1; return;
                 case "wiggle": pose="wiggle"; phase=(t/1.1)%1; return;
                 case "roll": pose="roll"; phase=(t/1.7)%1; return;
-                case "cling": pose="climb"; phase=.5; return;
+                case "cling":
+                    pose=greyWall is Image && t<GreyGripTime ? "grip" : "climb";
+                    phase=pose=="grip" ? 1-Math.Pow(1-t/GreyGripTime,3) : .5;
+                    return;
                 case "held": pose="held"; phase=GreyClamp(.5+greySwing/96,0,1); return;
                 case "desk": pose="rest"; phase=.5; return;
                 default: pose="sit"; phase=(t/3)%1; return;

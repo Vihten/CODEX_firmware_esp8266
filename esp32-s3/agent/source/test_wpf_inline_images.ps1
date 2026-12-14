@@ -134,6 +134,23 @@ try {
         },$false).Invoke()
     } finally { $init.Dispose() }
     $type=[Reflection.Assembly]::LoadFrom((Join-Path $Fixture 'OfficeChat.exe')).GetType('OfficeChat.ChatApp',$true)
+    $layoutFlags=[Reflection.BindingFlags]'Instance,NonPublic'
+    $liquidFixture=[Activator]::CreateInstance($type,$true)
+    $liquidHost=[Windows.Controls.Grid]::new()
+    $liquidField=[Windows.Controls.Border]::new()
+    $liquidLayer=[Windows.Controls.Canvas]::new()
+    $null=$liquidHost.Children.Add($liquidField)
+    $null=$liquidHost.Children.Add($liquidLayer)
+    $type.GetField('composerFieldFrame',$layoutFlags).SetValue($liquidFixture,$liquidField)
+    $type.GetField('liquidLayer',$layoutFlags).SetValue($liquidFixture,$liquidLayer)
+    foreach ($dimensions in @(@(680,150),@(240,40))) {
+        $size=[Windows.Size]::new($dimensions[0],$dimensions[1])
+        $liquidHost.Measure($size)
+        $liquidHost.Arrange([Windows.Rect]::new($size))
+        $pill=$type.GetMethod('LiquidPill',$layoutFlags).Invoke($liquidFixture,@())
+        Check ($pill.Width -eq [Math]::Min(300,$size.Width) -and $pill.Height -eq [Math]::Min(48,$size.Height)) 'Attachment animation grew with the editor'
+        Check ($pill.Bottom -eq $size.Height -and $pill.Left+$pill.Right -eq $size.Width) 'Attachment animation lost its anchor'
+    }
     if (!$GifFixture) {
         $flags=[Reflection.BindingFlags]'Static,NonPublic'
         $gif=$type.GetMethod('FindBundledGifs',$flags).Invoke($null,@('rocket'))[0]
@@ -318,7 +335,7 @@ try {
         $stream=[IO.File]::Create($PreviewPath)
         try { $encoder.Save($stream) } finally { $stream.Dispose() }
     }
-    'PASS inline PNG/GIF, regular and urgent notifications, image-only urgent messages, malformed-image fallback, and mixed attachments'
+    'PASS compact attachment animation, inline PNG/GIF, regular and urgent notifications, malformed-image fallback, and mixed attachments'
 } finally {
     if ($toast) { $toast.Close() }
     if ($window) { $window.Close() }

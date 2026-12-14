@@ -556,6 +556,72 @@ try {
     Pump; (Field threadScroll).ScrollToBottom(); Pump
     Invoke-Chat ScanGreyLedges; Tick
     Check (@(@(Field greyLedges) | Where-Object Source).Count -ge 2) 'A long history left Grey without ledges on the visible messages'
+
+    # Exercise the rendered preview at two different Viewbox scales, on both sides.
+    foreach ($kind in 'photo','GIF') {
+        Seat
+        $feed.Children.Clear()
+        $pixels=[Windows.Media.Imaging.BitmapSource]::Create(320,240,96,96,[Windows.Media.PixelFormats]::Bgra32,$null,[byte[]]::new(320*240*4),320*4)
+        $encoder=if ($kind -ceq 'photo') {[Windows.Media.Imaging.PngBitmapEncoder]::new()} else {[Windows.Media.Imaging.GifBitmapEncoder]::new()}
+        $encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($pixels))
+        $stream=[IO.MemoryStream]::new()
+        try {
+            $encoder.Save($stream); $stream.Position=0
+            $image=[Windows.Controls.Image]::new()
+            $image.Source=[Windows.Media.Imaging.BitmapFrame]::Create($stream,[Windows.Media.Imaging.BitmapCreateOptions]::None,[Windows.Media.Imaging.BitmapCacheOption]::OnLoad)
+        } finally {$stream.Dispose()}
+        [Windows.Automation.AutomationProperties]::SetAutomationId($image,'InlineImagePreview')
+        $fit=[Windows.Controls.Viewbox]::new()
+        $fit.Width=if ($kind -ceq 'photo') {216} else {152}
+        $fit.Child=$image
+        $card=[Windows.Controls.Border]::new()
+        $card.Margin=[Windows.Thickness]::new(0,90,0,0)
+        $card.Padding=[Windows.Thickness]::new(28,18,28,18)
+        $card.HorizontalAlignment='Center'
+        $card.CornerRadius=[Windows.CornerRadius]::new(16)
+        $card.Background=[Windows.Media.Brushes]::LightBlue
+        $card.Child=$fit
+        [void]$feed.Children.Add($card)
+        Pump; Tick
+        $box=Invoke-Chat GreyBounds @($image)
+        Check ([Math]::Abs($box.Width-$fit.Width) -lt 1 -and [Math]::Abs($box.Height-$fit.Width*.75) -lt 1) "$kind preview uses incorrect rendered dimensions ($box)"
+        Seat
+        $side=if ($kind -ceq 'photo') {1} else {-1}
+        $x=if ($side -gt 0) {$box.Left} else {$box.Right}
+        $hand=[Windows.Point]::new($x,$box.Top+$box.Height*.63)
+        $body=[Windows.Point]::new((Field greyX)+34*$scale,(Field greyFeet)-22*$scale)
+        $null=Invoke-Chat GreyPress @($body)
+        Check (Invoke-Chat GreyDrag @($hand)) "Could not drag Grey to the $kind"
+        Tick
+        $before=Field greyX
+        Check (Invoke-Chat GreyRelease @($hand)) "Could not release Grey at the $kind"
+        Check ((Act) -ceq 'cling' -and [object]::ReferenceEquals((Field greyWall),$image) -and (Field greyWallSide) -eq $side) "Grey missed the $kind edge"
+        Check ([Math]::Abs((Field greyX)-$before) -lt 1) "Grey snapped off the hand at the $kind"
+        Tick .05
+        Check ((Field greySprite).Action -ceq 'grip') "Grey skipped the $kind grip transition"
+        for ($i=0;$i -lt 3;$i++) {Tick .05}
+        $pawX=if ($side -gt 0) {46*$scale} else {22*$scale}
+        Check ([Math]::Abs((Field greyX)+$pawX-$x) -lt 1) "Grey's paws missed the $kind preview"
+        for ($i=0;$i -lt 20 -and (Field greyMove).Kind -cne 'climb';$i++) {Tick .04}
+        Check ((Field greyMove).Kind -ceq 'climb') "Grey did not climb the $kind"
+        $fit.RenderTransform=[Windows.Media.TranslateTransform]::new(8,10)
+        Pump; Tick .02
+        $moved=Invoke-Chat GreyBounds @($image)
+        $edge=if ($side -gt 0) {$moved.Left} else {$moved.Right}
+        Check ([Math]::Abs($edge-$x-8) -lt 1 -and [Math]::Abs((Field greyX)+$pawX-$edge) -lt 1) "Grey lost the $kind edge after the picture moved (paw $((Field greyX)+$pawX), edge $x to $edge, move $((Field greyMove).Kind))"
+        for ($i=0;$i -lt 150 -and (Field greyMove).Kind -cne 'pullup';$i++) {Tick .02}
+        Check ((Field greySprite).Action -ceq 'pullup') "Grey skipped the $kind pull-up"
+        if ($kind -ceq 'GIF') {
+            $image.Source=$null
+            Tick .02
+            Check ((Field greyMove).Kind -ceq 'fall' -or ((Path).Count -gt 0 -and (Path).Peek().Kind -ceq 'fall')) 'Grey kept climbing after the GIF pixels were unloaded'
+        } else {
+            for ($i=0;$i -lt 20 -and (Moving);$i++) {Tick .02}
+            $box=Invoke-Chat GreyBounds @($image)
+            Check ([object]::ReferenceEquals((Field greyOn).Source,$image) -and [Math]::Abs((Field greyFeet)-$box.Top-1) -lt 1) 'Grey missed the photo rim on landing'
+        }
+    }
+    'PASS Grey grips scaled PNG and GIF preview edges, follows reflow, pulls onto the picture, and lets go when pixels unload.'
     'PASS Grey roams bubble ledges within bounds, covers every activity, swats, purrs, wakes, reacts to messages, falls when a bubble goes, rolls, peeks, pounces, can be carried and takes treats from the pouch.'
 } finally {
     if ($window) {Set-Field composerExit $true; $window.Close()}

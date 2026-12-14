@@ -24,6 +24,7 @@ namespace OfficeChat {
         System.Windows.Shapes.Path liquidIcon, liquidTick; Grid liquidCheck;
         Point liquidPointer; bool liquidOn, liquidNear, liquidFollow, liquidBusy;
         int liquidRun;
+        const double LiquidMaxWidth=300, LiquidMaxHeight=48, LiquidDockScale=0.55;
 
         // Spring state (S), targets (T) and velocities (V): pill width share, neck, bulge, bulge x, green sweep, file x/y.
         sealed class Springs { public double W=1,Neck,Bulge,Bx=4,Sweep,Fx=20,Fy=-40; }
@@ -41,8 +42,8 @@ namespace OfficeChat {
             var fill=new LinearGradientBrush {StartPoint=new Point(0,0),EndPoint=new Point(1,0)};
             liquidBase=new GradientStop(Color.FromRgb(0xE6,0xF1,0xF8),1); liquidGreenEdge=new GradientStop(Color.FromRgb(0x5C,0xB8,0xF2),1); liquidGreen=new GradientStop(Color.FromRgb(0x1C,0x6F,0xC4),1);
             fill.GradientStops.Add(liquidBase); fill.GradientStops.Add(liquidGreenEdge); fill.GradientStops.Add(liquidGreen);
-            liquidBody=new System.Windows.Shapes.Path {Fill=fill,Stroke=Brushes.White,StrokeThickness=9,StrokeLineJoin=PenLineJoin.Round,
-                Effect=new DropShadowEffect {BlurRadius=16,ShadowDepth=4,Opacity=0.18,Direction=270,Color=Color.FromRgb(0x1E,0x4E,0x7A)}};
+            liquidBody=new System.Windows.Shapes.Path {Fill=fill,Stroke=Brushes.White,StrokeThickness=4,StrokeLineJoin=PenLineJoin.Round,
+                Effect=new DropShadowEffect {BlurRadius=10,ShadowDepth=2,Opacity=0.18,Direction=270,Color=Color.FromRgb(0x1E,0x4E,0x7A)}};
             liquidDash=new System.Windows.Shapes.Path {Stroke=new SolidColorBrush(Color.FromRgb(0x3A,0x9A,0xE0)),StrokeThickness=1.6,
                 StrokeDashArray=new DoubleCollection(new double[] {3.2,2.6}),StrokeLineJoin=PenLineJoin.Round,Opacity=0};
             // Aero gloss: the same outline again, washed with a white band that fades out towards the middle.
@@ -70,7 +71,7 @@ namespace OfficeChat {
             liquidLayer.Children.Add(liquidIcon); liquidLayer.Children.Add(liquidLabel); liquidLayer.Children.Add(liquidDone); liquidLayer.Children.Add(liquidPct);
 
             // The dragged file: a sheet with a folded corner, text lines and a coloured type tag.
-            liquidDoc=new System.Windows.Controls.Canvas {Width=42,Height=54,Opacity=0,RenderTransformOrigin=new Point(0.5,1),RenderTransform=new ScaleTransform(1.25,1.25)};
+            liquidDoc=new System.Windows.Controls.Canvas {Width=42,Height=54,Opacity=0,RenderTransformOrigin=new Point(0.5,1),RenderTransform=new ScaleTransform(0.7,0.7)};
             var sheet=new System.Windows.Shapes.Path {Data=Geometry.Parse("M5,0 H30 L42,11 V49 A5,5 0 0 1 37,54 H5 A5,5 0 0 1 0,49 V5 A5,5 0 0 1 5,0 Z"),Fill=Brushes.White,
                 Effect=new DropShadowEffect {BlurRadius=14,ShadowDepth=5,Opacity=0.2,Direction=270}};
             liquidDoc.Children.Add(sheet);
@@ -90,14 +91,18 @@ namespace OfficeChat {
 
         Rect LiquidPill() {
             var p=composerFieldFrame.TranslatePoint(new Point(0,0),liquidLayer);
-            return new Rect(p.X,p.Y,composerFieldFrame.ActualWidth,composerFieldFrame.ActualHeight);
+            double w=Math.Min(LiquidMaxWidth,composerFieldFrame.ActualWidth);
+            double h=Math.Min(LiquidMaxHeight,composerFieldFrame.ActualHeight);
+            return new Rect(p.X+(composerFieldFrame.ActualWidth-w)/2,p.Y+composerFieldFrame.ActualHeight-h,w,h);
         }
 
         // Called on every drag-over with the pointer in layer coordinates.
         void LiquidAim(Point at,string name,bool near) {
-            if (liquidLayer==null || liquidBusy) return;
+            if (liquidLayer==null || liquidBusy || !Motion.Enabled) return;
             var pill=LiquidPill();
-            lt.Fx=at.X-pill.X; lt.Fy=at.Y-pill.Y; liquidPointer=at;
+            lt.Fx=Math.Max(0,Math.Min(pill.Width,at.X-pill.X));
+            lt.Fy=Math.Max(-40,at.Y-pill.Y);
+            liquidPointer=at;
             liquidDoc.BeginAnimation(System.Windows.Controls.Canvas.LeftProperty,null); liquidDoc.BeginAnimation(System.Windows.Controls.Canvas.TopProperty,null);
             if (!liquidOn) {
                 liquidOn=true; liquidLayer.Visibility=Visibility.Visible;
@@ -107,7 +112,7 @@ namespace OfficeChat {
                 string ext=Path.GetExtension(name ?? "").TrimStart('.').ToUpperInvariant();
                 liquidTag.Text=ext.Length==0 ? "ФАЙЛ" : ext.Length>4 ? ext.Substring(0,4) : ext;
                 Fade(liquidDoc,1,160); Fade(liquidLayer,1,160);
-                var big=(ScaleTransform)liquidDoc.RenderTransform; big.BeginAnimation(ScaleTransform.ScaleXProperty,null); big.BeginAnimation(ScaleTransform.ScaleYProperty,null); big.ScaleX=big.ScaleY=1.25;
+                var scale=(ScaleTransform)liquidDoc.RenderTransform; scale.BeginAnimation(ScaleTransform.ScaleXProperty,null); scale.BeginAnimation(ScaleTransform.ScaleYProperty,null); scale.ScaleX=scale.ScaleY=0.7;
             }
             if (near!=liquidNear || liquidLabel.Text.Length==0) {
                 liquidNear=near;
@@ -138,10 +143,10 @@ namespace OfficeChat {
             int run=++liquidRun; liquidBusy=true;
             composerDropHold=DateTime.Now.AddMilliseconds(6200);
             var pill=LiquidPill();
-            double span=pill.Width-pill.Height*1.3;
+            double span=Math.Max(0,pill.Width-pill.Height*1.3);
             Fade(liquidDash,0,150); Fade(liquidIcon,0,120); Fade(liquidLabel,0,140);
             liquidFollow=false; lt.Bx=0; ls.Bx=Math.Max(0,Math.Min(span,ls.Fx-pill.Height*0.6)); lt.Bulge=1; lt.Neck=0;
-            MoveDoc(ls.Bx+pill.Height*0.62-21,pill.Height/2-54+54*0.95/2+2,0.9,0.95,420);
+            MoveDoc(ls.Bx+pill.Height*0.62-21,LiquidDockY(pill.Height),0.9,LiquidDockScale,Motion.Emphasis);
             liquidLabel.Text=name;
             await Wait(300); if (run!=liquidRun) return;
             Fade(liquidLabel,1,220);
@@ -150,13 +155,13 @@ namespace OfficeChat {
             await Wait(160); if (run!=liquidRun) return;
             await Wait(200); if (run!=liquidRun) return;
             Fade(liquidPct,1,200);
+            Fade(liquidLabel,0,Motion.Quick);
             var rnd=new Random();
             for (double p=0;p<100;) {
                 p=Math.Min(100,p+2.6+rnd.NextDouble()*3.2);
                 double bx=span*p/100; lt.Bx=bx;
                 liquidPct.Text=Math.Round(p).ToString(CultureInfo.InvariantCulture)+"%";
                 liquidPct.Foreground=new SolidColorBrush(p<40 ? Color.FromRgb(0x5A,0x7A,0x96) : p<100 ? Color.FromRgb(0x2A,0x7F,0xD4) : Color.FromRgb(0x1C,0x6F,0xC4));
-                liquidLabel.Foreground=new SolidColorBrush(p>62 ? Color.FromRgb(0xA9,0xBD,0xCC) : Color.FromRgb(0x14,0x3C,0x5E));
                 await Wait(28); if (run!=liquidRun) return;
             }
             await Wait(120); if (run!=liquidRun) return;
@@ -173,9 +178,8 @@ namespace OfficeChat {
             await Wait(620); if (run!=liquidRun) return;
             lt.W=Math.Min(1,200/pill.Width); Fade(liquidDone,1,300); LiquidBubbles(pill);
             await Wait(1300); if (run!=liquidRun) return;
-            // Back to the message field: the capsule stretches out again, the blue drains, the field shows through.
+            // Fade the confirmation at its current size so it does not spread back over the editor.
             Fade(liquidDone,0,180); Fade(liquidCheck,0,200);
-            lt.W=1; lt.Sweep=0;
             await Wait(260); if (run!=liquidRun) return;
             liquidBusy=false; liquidOn=false; composerDropHold=DateTime.Now;
             ShowAttachDock(false);
@@ -186,7 +190,7 @@ namespace OfficeChat {
 
         // Ctrl+Shift+D: the file flies around the pill like the reference demo, then drops (nothing is attached).
         async void LiquidDemo() {
-            if (liquidLayer==null || liquidBusy) return;
+            if (liquidLayer==null || liquidBusy || !Motion.Enabled) return;
             ShowAttachDock(true);
             var pill=LiquidPill();
             double[][] path={new[]{-60.0,-110},new[]{40.0,-80},new[]{160.0,-60},new[]{320.0,-55},new[]{520.0,-45},new[]{300.0,-40},new[]{120.0,-38},new[]{60.0,-30}};
@@ -257,11 +261,11 @@ namespace OfficeChat {
             System.Windows.Controls.Canvas.SetLeft(liquidDone,left+56); System.Windows.Controls.Canvas.SetTop(liquidDone,pill.Y+(h-21)/2);
             liquidLabel.MaxWidth=Math.Max(40,pill.Width-110);
             System.Windows.Controls.Canvas.SetLeft(liquidLabel,pill.X+74); System.Windows.Controls.Canvas.SetTop(liquidLabel,pill.Y+(h-21)/2);
-            System.Windows.Controls.Canvas.SetLeft(liquidPct,pill.X+ls.Bx+h*0.55); System.Windows.Controls.Canvas.SetTop(liquidPct,pill.Y-26);
+            System.Windows.Controls.Canvas.SetLeft(liquidPct,pill.X+ls.Bx+h*0.55); System.Windows.Controls.Canvas.SetTop(liquidPct,pill.Y-17);
             if (liquidFollow) { System.Windows.Controls.Canvas.SetLeft(liquidDoc,liquidPointer.X-21); System.Windows.Controls.Canvas.SetTop(liquidDoc,liquidPointer.Y-50); }
             else if (liquidBusy && lt.Bulge>0.5 && ls.Bulge>0.6) {
                 liquidDoc.BeginAnimation(System.Windows.Controls.Canvas.LeftProperty,null); liquidDoc.BeginAnimation(System.Windows.Controls.Canvas.TopProperty,null);
-                System.Windows.Controls.Canvas.SetLeft(liquidDoc,pill.X+ls.Bx+h*0.62-21); System.Windows.Controls.Canvas.SetTop(liquidDoc,pill.Y+h/2-26);
+                System.Windows.Controls.Canvas.SetLeft(liquidDoc,pill.X+ls.Bx+h*0.62-21); System.Windows.Controls.Canvas.SetTop(liquidDoc,pill.Y+LiquidDockY(h));
             }
             double off=1-ls.Sweep;
             liquidBase.Offset=off; liquidGreenEdge.Offset=Math.Min(1,off+(ls.Sweep>0.01 && ls.Sweep<0.99 ? 0.07 : 0)); liquidGreen.Offset=liquidGreenEdge.Offset;
@@ -270,6 +274,8 @@ namespace OfficeChat {
         static void Spring(ref double s,double t,ref double v,double stiff,double damp,double dt) {
             double a=stiff*(t-s)-damp*v; v+=a*dt; s+=v*dt;
         }
+
+        static double LiquidDockY(double height) { return height/2-54+27*LiquidDockScale; }
 
         static double SdBox(double px,double py,double cx,double cy,double hx,double hy,double r) {
             double dx=Math.Abs(px-cx)-hx+r, dy=Math.Abs(py-cy)-hy+r;
@@ -283,7 +289,7 @@ namespace OfficeChat {
         static double Smin(double a,double b,double k) { double h=Math.Max(k-Math.Abs(a-b),0)/k; return Math.Min(a,b)-h*h*k/4; }
 
         double LiquidField(double x,double y,double pw,double ph) {
-            double w=pw*ls.W, cx=pw/2, cy=ph/2, r=ph/2-4;
+            double w=pw*Math.Min(1,ls.W), cx=pw/2, cy=ph/2, r=ph/2-4;
             double d=SdBox(x,y,cx,cy,w/2-4,ph/2-4,r);
             if (ls.Bulge>0.01) d=Smin(d,SdBox(x,y,ls.Bx+ph*0.62,cy,ph*0.52,ph/2-4+ph*0.15*ls.Bulge,ph*0.36),ph*0.24);
             if (ls.Neck>0.01) {

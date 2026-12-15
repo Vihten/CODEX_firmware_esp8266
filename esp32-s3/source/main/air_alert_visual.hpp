@@ -5,6 +5,7 @@
 namespace air_alert {
 constexpr uint32_t kTransitionMs = 600;
 constexpr unsigned kIconWidth = 13, kIconHeight = 8;
+constexpr uint8_t kStaleWarningGlyph = 5;  // Presentation only, never an official level.
 
 struct Overlay {
   float red = 0, green = 0, blue = 0, amount = 0;
@@ -23,7 +24,7 @@ class Visual {
                   from_.amount + (to_.amount - from_.amount) * t};
     }
     // Verified active with unspecified cause is distinct from unavailable data.
-    level = level == 1 || level == 2 || level == 4 ? level : 0;
+    level = level == 1 || level == 2 || level == 4 || level == kStaleWarningGlyph ? level : 0;
     if (level != level_) {
       level_ = level;
       if (level) glyphLevel_ = level;
@@ -32,6 +33,7 @@ class Visual {
       if (level == 1) { to_.red = 96; to_.green = 67; to_.blue = 0; }
       if (level == 2) { to_.red = 96; to_.green = 6; to_.blue = 0; }
       if (level == 4) { to_.red = 80; to_.green = 44; to_.blue = 0; }
+      if (level == kStaleWarningGlyph) { to_.red = to_.green = to_.blue = 76; }
       startedAt_ = now;
     }
     return current_;
@@ -79,8 +81,11 @@ inline bool iconPixel(uint8_t level, unsigned x, unsigned y) {
   static constexpr char unspecified[kIconHeight][kIconWidth + 1] = {
       ".............", "......##.....", "......##.....", "......##.....",
       "......##.....", ".............", "......##.....", "............."};
+  static constexpr char stale[kIconHeight][kIconWidth + 1] = {
+      ".............", "..###........", ".#...#.......", "....#........",
+      "...#.........", ".............", "...#.........", "............."};
   const auto *glyph = level == 1 ? drone : level == 2 ? rocket :
-      level == 4 ? unspecified : nullptr;
+      level == 4 ? unspecified : level == kStaleWarningGlyph ? stale : nullptr;
   return glyph && glyph[y][x] == '#';
 }
 

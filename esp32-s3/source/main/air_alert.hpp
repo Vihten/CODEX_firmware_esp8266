@@ -148,6 +148,11 @@ struct State {
     return priority(real) > priority(demo) ? real : demo;
   }
 
+  bool staleWarning(uint32_t now, bool enabled, bool connected, bool configured) const {
+    return enabled && active(last) && !fresh(now, connected, configured) &&
+        (!manual(now) || priority(last) > priority(static_cast<Level>(demoLevel)));
+  }
+
   void startDemo(Level level, uint32_t now) {
     if (level != Level::Yellow && level != Level::Red) return;
     demoLevel = uint8_t(level);

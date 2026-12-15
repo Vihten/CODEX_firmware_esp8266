@@ -1305,7 +1305,8 @@ void drawAirAlertIndicator(bool alternateScreen, bool procedural = false) {
       const unsigned paneWidth = min(air_alert::kIconWidth, unsigned(MATRIX_WIDTH / 2));
       const auto level = airAlertVisual.glyphLevel();
       unsigned localX = x < MATRIX_WIDTH / 2 ? x : x - (MATRIX_WIDTH - paneWidth);
-      if (x >= MATRIX_WIDTH / 2 && (level == 1 || level == 2)) localX = paneWidth - 1 - localX;
+      if (x >= MATRIX_WIDTH / 2 && (level == 1 || level == 2 || level == air_alert::kStaleWarningGlyph))
+        localX = paneWidth - 1 - localX;
       const bool ink = alternateScreen || air_alert::iconPixel(level, localX, y);
       if (!ink && !air_alert::iconBackdrop(level, localX, y)) continue;
       // Preserve bright objects around the silhouette, but never punch holes in it.
@@ -1660,7 +1661,7 @@ void renderTask(void *) {
     } else if (outputReady) {
       if (fresh) applyControlAgents();
       const uint32_t now = millis();
-      airAlertVisual.update(control.airAlertLevel, now);
+      airAlertVisual.update(control.airAlertStale ? air_alert::kStaleWarningGlyph : control.airAlertLevel, now);
       if (control.maintenance == Maintenance::None && !status.memorialTransition) {
         blackHole.update(control.quotaAvailable, control.connected, now);
         const bool preview = black_hole::previewActive(control.blackHolePreview, control.blackHolePreviewStartedAt, now);

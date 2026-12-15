@@ -398,9 +398,11 @@ void updateControl() {
   model.control.lightForcedOff = model.restarting;
   model.control.airAlertLevel = uint8_t(model.air.effective(now, model.airSettings.enabled,
       model.connected, !model.airFetchFailed));
+  model.control.airAlertStale = model.air.staleWarning(now, model.airSettings.enabled,
+      model.connected, !model.airFetchFailed);
   model.control.airAlertBlink = model.city.active() &&
       (model.airSettings.enabled || model.city.demo) &&
-      air_alert::active(air_alert::Level(model.control.airAlertLevel));
+      !model.control.airAlertStale && air_alert::active(air_alert::Level(model.control.airAlertLevel));
   const auto clock = memorialClock();
   model.memorial.update(uptimeMs(), clock, model.memorialEnabled, model.control.on);
   model.control.memorialActive = model.memorial.active;

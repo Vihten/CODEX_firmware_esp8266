@@ -210,16 +210,20 @@ holds the last frame rather than skipping the fade when rendering resumes.
 Verified green completion remains immediate for the final one-frame barrier.
 The existing brightness and manual/scheduled off state remain authoritative.
 
-The renderer may animate continuously during network reads. Before every
-subsequent flash operation the writer revokes that permission and waits for
+The renderer may animate during the network read when whole-percent progress
+changes. Before writing more flash the updater revokes that grant and waits for
 an exact one-shot sequence and maintenance epoch acknowledged only after
-synchronous RMT completion. Flash erase/validation may briefly hold the last
+synchronous RMT completion. The renderer stays parked across writes at the same
+percentage, so firmware throughput does not depend on drawing each 4 KiB block.
+Flash erase/validation may briefly hold the last
 frame. The parked renderer never reads artwork or PSRAM for these frames.
 After a missing ACK, the updater releases its in-memory handle and keeps
 maintenance sealed. A late ACK permits release. If the renderer still cannot
 stop after two seconds, the controller restarts without further OTA flash writes.
-The OTA cycle has a 180-second budget from the manifest request, and a transient
-HTTPS connection or header failure gets one retry within that budget. The HTTP
+The OTA cycle has a 300-second budget from the manifest request. Transient
+HTTPS connection and header failures get one retry, as does an empty body-read
+timeout on the same connection. Verification starts after the expected bytes
+and HTTP framing are complete. The HTTP
 server pauses for firmware installation and restarts after renderer release.
 A trial image restarts for rollback if a required boot check fails before the
 network owner starts. Once the owner starts, its 60-second confirmation window

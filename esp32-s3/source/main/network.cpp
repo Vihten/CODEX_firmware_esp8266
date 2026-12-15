@@ -98,7 +98,7 @@ network_progress::Heartbeat snapshotNetworkProgress() {
 constexpr char kFirmwareUrl[] = "https://api.github.com/repos/Vihten/CODEX_firmware_esp8266/contents/esp32-s3/firmware.bin?ref=main";
 constexpr uint32_t kAgentTimeout = 7000, kMaintenanceTimeout = 10000;
 constexpr uint32_t kOtaInterval = 15 * 60 * 1000;
-constexpr uint32_t kOtaCycleMs = 180000, kManifestBudgetMs = 30000;
+constexpr uint32_t kOtaCycleMs = 300000, kManifestBudgetMs = 30000;
 constexpr uint32_t kOtaVisualAckMs = 1000, kOtaRecoveryMs = 2000, kBootConfirmationMs = 60000;
 constexpr uint32_t kAirPollIntervalMs = 15000;
 std::atomic<uint32_t> lastClockSyncAt{0};

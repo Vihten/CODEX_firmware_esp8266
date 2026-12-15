@@ -1,5 +1,7 @@
 // Private implementation unit; included only by network.cpp.
-enum class OtaPhase : uint8_t { Manifest = 1, Image, Renderer, Recovery, BootConfirmation, Deadline };
+enum class OtaPhase : uint8_t {
+  Manifest = 1, Image, Renderer, Recovery, BootConfirmation, Deadline, Transfer, Validation, BootSelection
+};
 void reportOtaFailure(OtaPhase phase, int32_t reason, uint32_t elapsed, unsigned retries = 0) {
   diagnostic_log::Snapshot failure;
   failure.reason = reason;
@@ -119,6 +121,7 @@ public:
   }
   int64_t length() const { return esp_http_client_get_content_length(client_); }
   bool complete() const { return esp_http_client_is_complete_data_received(client_); }
+  bool chunked() const { return esp_http_client_is_chunked_response(client_); }
 };
 bool jsonInteger(cJSON *root, const char *key, uint64_t maximum, uint64_t &value) {
   const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, key);
@@ -333,6 +336,7 @@ bool requestOtaVisual(uint8_t percent) {
 
 void reportOtaDeadline() {
   otaMessage("OTA cycle timed out");
+  ESP_LOGW(kTag, "OTA deadline at %lu/%lu bytes", (unsigned long)model.otaDone, (unsigned long)model.otaTotal);
   reportOtaFailure(OtaPhase::Deadline, ESP_ERR_TIMEOUT, otaElapsed());
 }
 
@@ -344,9 +348,11 @@ void restartForOta() {
 
 void installFirmware() {
   Download download(model.otaDeadline);
+  OtaPhase phase = OtaPhase::Image;
   const auto fail = [&](const char *status, int32_t reason) {
     otaMessage(status);
-    reportOtaFailure(OtaPhase::Image, reason, otaElapsed(), download.retries());
+    reportOtaFailure(phase, reason, otaElapsed(), download.retries());
+    ESP_LOGW(kTag, "OTA stopped after %lu/%lu bytes", (unsigned long)model.otaDone, (unsigned long)model.otaTotal);
   };
   if (otaExpired()) return reportOtaDeadline();
   // The preview worker has drained. Free HTTPD's memory and sockets before
@@ -403,7 +409,9 @@ void installFirmware() {
   if (otaExpired()) return reportOtaDeadline();
   esp_err_t result = esp_ota_begin(partition, model.manifest.size, &image.handle);
   if (result != ESP_OK) return fail("OTA partition initialization failed", result);
+  phase = OtaPhase::Transfer;
   size_t count = first;
+  uint8_t shownPercent = 0;
   while (model.otaDone < model.otaTotal) {
     if (count > model.otaTotal - model.otaDone) return fail("Firmware length mismatch", ESP_ERR_INVALID_SIZE);
     hashResult = psa_hash_update(&hash.operation, buffer.data(), count);
@@ -411,26 +419,37 @@ void installFirmware() {
     if (otaExpired()) return reportOtaDeadline();
     result = esp_ota_write(image.handle, buffer.data(), count);
     if (result != ESP_OK) return fail("Firmware flash write failed", result);
-    model.otaDone += count; publishView();
+    model.otaDone += count;
     if (otaExpired()) return reportOtaDeadline();
     if (model.otaDone == model.otaTotal) break;
-    const uint8_t percent = uint8_t(std::min(uint64_t(99), uint64_t(model.otaDone) * 100 / model.otaTotal));
-    beginOtaVisualAnimation(percent);
-    const int read = download.read(buffer.data(), std::min(buffer.size(), size_t(model.otaTotal - model.otaDone)));
-    // Always revoke animation, including on timeout or EOF, before flash or release.
-    if (!requestOtaVisual(percent)) return;
+    const uint8_t percent = uint8_t(uint64_t(model.otaDone) * 100 / model.otaTotal);
+    const bool progressChanged = percent != shownPercent;
+    if (progressChanged) beginOtaVisualAnimation(percent);
+    const size_t remaining = std::min(buffer.size(), size_t(model.otaTotal - model.otaDone));
+    int read = download.read(buffer.data(), remaining);
+    // A timeout with no bytes can be retried on the same TLS stream. Never replay written bytes.
+    if (read == -ESP_ERR_HTTP_EAGAIN && !otaExpired()) read = download.read(buffer.data(), remaining);
+    // Unchanged progress leaves the renderer parked. Each new animation grant
+    // still requires a quiescent RMT acknowledgement before we write more flash.
+    if (progressChanged && !requestOtaVisual(percent)) return;
+    shownPercent = percent;
     if (otaExpired()) return reportOtaDeadline();
     if (read <= 0) return fail("Firmware transfer incomplete", read ? read : ESP_ERR_INVALID_SIZE);
     count = size_t(read); vTaskDelay(1);
   }
   if (otaExpired()) return reportOtaDeadline();
-  beginOtaVisualAnimation(99);
-  const int extra = download.read(buffer.data(), 1);
-  if (!requestOtaVisual(99)) return;
-  if (otaExpired()) return reportOtaDeadline();
-  if (extra != 0 || !download.complete())
-    return fail("Firmware transfer length or framing invalid", extra < 0 ? extra : ESP_ERR_INVALID_SIZE);
+  // With an exact Content-Length, the complete HTTP body is already framed.
+  // A chunked response can still have buffered extra data or a pending terminator.
+  if (download.chunked() || !download.complete()) {
+    const int extra = download.read(buffer.data(), 1);
+    if (otaExpired()) return reportOtaDeadline();
+    if (extra != 0 || !download.complete())
+      return fail("Firmware transfer length or framing invalid", extra < 0 ? extra : ESP_ERR_INVALID_SIZE);
+  }
   download.close();
+  phase = OtaPhase::Validation;
+  if (shownPercent != 99 && !requestOtaVisual(99)) return;
+  otaMessage("Firmware received; verifying image");
   uint8_t digest[32]; size_t digestSize = 0;
   hashResult = psa_hash_finish(&hash.operation, digest, sizeof(digest), &digestSize);
   if (hashResult != PSA_SUCCESS || digestSize != sizeof(digest) || std::memcmp(digest, model.manifest.sha, sizeof(digest)))
@@ -447,6 +466,7 @@ void installFirmware() {
   if (std::strncmp(description.project_name, "led_forge_s3", sizeof(description.project_name)))
     return fail("Boot partition project mismatch", ESP_ERR_INVALID_RESPONSE);
   if (otaExpired()) return reportOtaDeadline();
+  phase = OtaPhase::BootSelection;
   result = esp_ota_set_boot_partition(partition);
   if (result != ESP_OK) return fail("Boot partition selection failed", result);
   model.otaBootSelected = true;

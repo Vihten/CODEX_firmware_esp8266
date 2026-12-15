@@ -38,7 +38,7 @@ inline bool parse(const char *text, uint32_t pairedAccount, Packet &out) {
       (value.resetAt && value.resetAt < 1700000000U) ||
       !decimal(fields[6], 86400, value.ageSeconds)) return false;
   if (!std::strcmp(fields[3], "codex")) value.provider = quota_provider::Provider::Codex;
-  else if (!std::strcmp(fields[3], "claude")) value.provider = quota_provider::Provider::Claude;
+  else if (!std::strcmp(fields[3], "claude-weekly")) value.provider = quota_provider::Provider::Claude;
   else return false;
   out = value; return true;
 }

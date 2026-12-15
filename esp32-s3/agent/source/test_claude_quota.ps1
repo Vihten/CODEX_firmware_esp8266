@@ -12,49 +12,59 @@ function Write-AgentStatus([string]$Message) { $script:quotaMessages.Add($Messag
 function Initialize-ClaudeDesktopCrypto { }
 function Read-ClaudeDesktopCredential($Identity) { return $script:desktopGrant }
 $now = [DateTimeOffset]::UtcNow
-$usage = @{ five_hour = @{ utilization = 25.5; resets_at = $now.AddHours(1).ToString('o') } }
-$usage.five_hour.resets_at = $now.AddHours(1).UtcDateTime
+$usage = @{ seven_day = @{ utilization = 25.5; resets_at = $now.AddHours(1).ToString('o') } }
+$usage.seven_day.resets_at = $now.AddHours(1).UtcDateTime
 Assert ($null -ne (ConvertTo-ClaudeQuota $usage $now)) 'Native REST DateTime reset accepted'
-$usage.five_hour.resets_at = $now.AddHours(1).ToString('o')
+$usage.seven_day.resets_at = $now.AddHours(1).ToString('o')
 $q = ConvertTo-ClaudeQuota $usage $now
 Assert ($q.Remaining -eq 74) 'Conservative rounding'
+$weeklyReset = $now.AddDays(6)
+$mixedWindows = @{
+    seven_day = @{ utilization = 34; resets_at = $weeklyReset }
+    five_hour = @{ utilization = 95; resets_at = $now.AddHours(2) }
+    seven_day_sonnet = @{ utilization = 99; resets_at = $now.AddDays(3) }
+}
+$weekly = ConvertTo-ClaudeQuota $mixedWindows $now
+Assert ($weekly.Remaining -eq 66 -and $weekly.ResetAt -eq $weeklyReset) 'Use the all-models weekly quota and its reset'
+$mixedWindows.Remove('seven_day')
+Assert ($null -eq (ConvertTo-ClaudeQuota $mixedWindows $now)) 'Do not fall back to a session or model-specific limit'
 foreach ($bad in @(-1,101,[double]::NaN,[double]::PositiveInfinity,'25',$true,$null)) {
-    $usage.five_hour.utilization = $bad
+    $usage.seven_day.utilization = $bad
     Assert ($null -eq (ConvertTo-ClaudeQuota $usage $now)) 'Reject malformed utilization'
 }
-$usage.five_hour.utilization = 0
-foreach ($reset in @('bad','2026-01-01', $now.AddSeconds(-1).ToString('o'),$now.AddHours(6).ToString('o'))) {
-    $usage.five_hour.resets_at = $reset
+$usage.seven_day.utilization = 0
+foreach ($reset in @('bad','2026-01-01', $now.AddSeconds(-1).ToString('o'),$now.AddDays(8).ToString('o'))) {
+    $usage.seven_day.resets_at = $reset
     Assert ($null -eq (ConvertTo-ClaudeQuota $usage $now)) 'Reject invalid reset'
 }
 # An unused authenticated window has no reset until consumption begins.
-$unused = ConvertTo-ClaudeQuota @{five_hour=@{utilization=0;resets_at=$null}} $now
+$unused = ConvertTo-ClaudeQuota @{seven_day=@{utilization=0;resets_at=$null}} $now
 Assert ($null -ne $unused -and $unused.Remaining -eq 100 -and $null -eq $unused.ResetAt) 'Explicit numeric zero with null reset is unused quota'
 foreach ($used in @(0.1,1,100)) {
-    Assert ($null -eq (ConvertTo-ClaudeQuota @{five_hour=@{utilization=$used;resets_at=$null}} $now)) 'Nonzero usage requires reset'
+    Assert ($null -eq (ConvertTo-ClaudeQuota @{seven_day=@{utilization=$used;resets_at=$null}} $now)) 'Nonzero usage requires reset'
 }
 foreach ($window in @(@{resets_at=$null},@{utilization=$null;resets_at=$null},@{utilization='0';resets_at=$null},@{utilization=$false;resets_at=$null},@{utilization='bad';resets_at=$null})) {
-    Assert ($null -eq (ConvertTo-ClaudeQuota @{five_hour=$window} $now)) 'Missing or malformed usage must not become 100 percent'
+    Assert ($null -eq (ConvertTo-ClaudeQuota @{seven_day=$window} $now)) 'Missing or malformed usage must not become 100 percent'
 }
 $unusedState = @{Quota=@{Remaining=100;Fingerprint=(Get-AccountFingerprint 'marketing@tiras.ua');FetchedAt=$now;ResetAt=$null}}
 foreach ($age in @(0,30,89.999)) {
     $instant=$now.AddSeconds($age)
     Assert (Test-ClaudeQuotaFresh $unusedState.Quota $instant) 'Unused observation fresh within 90 seconds'
     $ttl=[int][Math]::Floor(90000-($instant-$now).TotalMilliseconds)
-    Assert ((New-ClaudeQuotaPacket $unusedState '53197668' '12345678' $instant) -ceq "LFC1,53197668,12345678,100,$(Get-AccountFingerprint 'marketing@tiras.ua'),$ttl") 'Unused packet TTL decreases from observation'
+    Assert ((New-ClaudeQuotaPacket $unusedState '53197668' '12345678' $instant) -ceq "LFC2,53197668,12345678,100,$(Get-AccountFingerprint 'marketing@tiras.ua'),$ttl") 'Unused packet TTL decreases from observation'
 }
 foreach ($age in @(-0.001,90,120)) {
     $instant=$now.AddSeconds($age)
     Assert (-not (Test-ClaudeQuotaFresh $unusedState.Quota $instant)) 'Future or expired unused observation rejected'
-    Assert ((New-ClaudeQuotaPacket $unusedState '53197668' '12345678' $instant) -ceq 'LFC1,53197668,12345678,-1,00000000,0') 'Future or expired unused packet unknown'
+    Assert ((New-ClaudeQuotaPacket $unusedState '53197668' '12345678' $instant) -ceq 'LFC2,53197668,12345678,-1,00000000,0') 'Future or expired unused packet unknown'
 }
 $unusedState.Quota.Remaining=99
 Assert (-not (Test-ClaudeQuotaFresh $unusedState.Quota $now)) 'Nonzero usage with null reset is not fresh'
 $unusedState.Quota.Remaining=100
 $state = @{ Quota = @{ Remaining=74; Fingerprint=(Get-AccountFingerprint 'marketing@tiras.ua'); FetchedAt=$now; ResetAt=$now.AddHours(1) } }
-Assert ((New-ClaudeQuotaPacket $state '53197668' '12345678' $now) -eq "LFC1,53197668,12345678,74,$(Get-AccountFingerprint 'marketing@tiras.ua'),90000") 'Verified packet'
-Assert ((New-ClaudeQuotaPacket $state '53197668' '12345678' $now.AddSeconds(90)) -eq 'LFC1,53197668,12345678,-1,00000000,0') '90 second expiry'
-Assert ((New-ClaudeQuotaPacket $state '53197668' '12345678' $now.AddSeconds(-1)) -eq 'LFC1,53197668,12345678,-1,00000000,0') 'Future fetched date'
+Assert ((New-ClaudeQuotaPacket $state '53197668' '12345678' $now) -eq "LFC2,53197668,12345678,74,$(Get-AccountFingerprint 'marketing@tiras.ua'),90000") 'Verified packet'
+Assert ((New-ClaudeQuotaPacket $state '53197668' '12345678' $now.AddSeconds(90)) -eq 'LFC2,53197668,12345678,-1,00000000,0') '90 second expiry'
+Assert ((New-ClaudeQuotaPacket $state '53197668' '12345678' $now.AddSeconds(-1)) -eq 'LFC2,53197668,12345678,-1,00000000,0') 'Future fetched date'
 Assert ((New-ClaudeQuotaPacket $state '53197668' '12345678' $now.AddSeconds(30)) -like '*,60000') 'Repeated packet decreases validity'
 $state.Quota.ResetAt = $now.AddSeconds(5)
 Assert ((New-ClaudeQuotaPacket $state '53197668' '12345678' $now) -like '*,5000') 'Reset caps validity'
@@ -91,18 +101,18 @@ function Invoke-RestMethod { param($Uri,$Headers,$TimeoutSec,$MaximumRedirection
     }
     if ($script:usageError) { throw $script:usageError }
     if ($null -ne $script:usageFixture) { return $script:usageFixture }
-    return @{five_hour=@{utilization=22;resets_at=[DateTimeOffset]::UtcNow.AddHours(1).ToString('o')}}
+    return @{seven_day=@{utilization=22;resets_at=[DateTimeOffset]::UtcNow.AddHours(1).ToString('o')}}
 }
 $script:calls=0
 $result = Read-ClaudeQuota
 Assert ($result.Kind -eq 'QuotaSuccess' -and $result.Source -eq 'cli' -and $result.Remaining -eq 78 -and $script:calls -eq 2) 'Normal CLI quota'
-$script:usageFixture=@{five_hour=@{utilization=0;resets_at=$null}}
+$script:usageFixture=@{seven_day=@{utilization=0;resets_at=$null}}
 $readUnused=Read-ClaudeQuota
 Assert ($readUnused.Kind -eq 'QuotaSuccess' -and $readUnused.Remaining -eq 100 -and $null -eq $readUnused.ResetAt) 'Read-ClaudeQuota accepts authenticated unused window'
 Assert (Test-ClaudeQuotaFresh $readUnused $readUnused.FetchedAt) 'Reader unused observation is fresh'
-Assert ((New-ClaudeQuotaPacket @{Quota=$readUnused} '53197668' '12345678' $readUnused.FetchedAt) -like 'LFC1,53197668,12345678,100,*,90000') 'Reader unused result reaches LFC1'
+Assert ((New-ClaudeQuotaPacket @{Quota=$readUnused} '53197668' '12345678' $readUnused.FetchedAt) -like 'LFC2,53197668,12345678,100,*,90000') 'Reader unused result reaches LFC2'
 foreach ($window in @(@{utilization=1;resets_at=$null},@{resets_at=$null},@{utilization='0';resets_at=$null},@{utilization=$null;resets_at=$null})) {
-    $script:usageFixture=@{five_hour=$window}
+    $script:usageFixture=@{seven_day=$window}
     Assert ((Read-ClaudeQuota).Kind -ne 'QuotaSuccess') 'Reader rejects nonzero null-reset and malformed usage'
 }
 $script:usageFixture=$null
@@ -230,7 +240,7 @@ try {
     Assert ($null -ne $poller.Quota -and $poller.Quota.Remaining -eq 100 -and $null -eq $poller.Quota.ResetAt) 'Poller commits unused null-reset quota'
     Assert (($poller.NextPoll-$commitNow).TotalSeconds -eq 60) 'Successful poll schedules 60 seconds'
     $observed=$poller.Quota.FetchedAt
-    Assert ((New-ClaudeQuotaPacket $poller '53197668' '12345678' $observed) -like 'LFC1,53197668,12345678,100,*,90000') 'Poller unused result reaches bounded LFC1'
+    Assert ((New-ClaudeQuotaPacket $poller '53197668' '12345678' $observed) -like 'LFC2,53197668,12345678,100,*,90000') 'Poller unused result reaches bounded LFC2'
     $poller.NextPoll=$observed.AddHours(1)
     Update-ClaudeQuotaPoller $poller $observed.AddSeconds(89)
     Assert ($null -ne $poller.Quota) 'Poller retains unused observation before TTL'
@@ -347,7 +357,7 @@ $script:httpPackets = [Collections.Generic.List[string]]::new()
 function Start-ClaudeHttpSend($State,$Bytes,$Address,$HttpPort) { $script:httpPackets.Add([Text.Encoding]::ASCII.GetString($Bytes)) }
 $packets.Clear()
 Send-Heartbeat
-Assert ($packets[3] -eq 'LFC1,53197668,12345678,-1,00000000,0') 'Configured unknown Claude UDP packet'
+Assert ($packets[3] -eq 'LFC2,53197668,12345678,-1,00000000,0') 'Configured unknown Claude UDP packet'
 Assert ($httpPackets[0] -eq $packets[3]) 'Claude HTTP fallback uses same packet'
 $packets.Clear(); $httpPackets.Clear()
 $script:nextClaudeReportAt = [DateTime]::MinValue

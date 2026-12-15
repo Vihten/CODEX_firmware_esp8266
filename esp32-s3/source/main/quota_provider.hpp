@@ -151,7 +151,7 @@ inline bool parse(const char *packet, uint32_t expectedAccount, Packet &result) 
     buffer[i] = 0; fields[count++] = buffer + i + 1;
   }
   uint32_t account = 0, quotaAccount = 0, client = 0;
-  if (count != 6 || std::strcmp(fields[0], "LFC1") || !hex(fields[1], account) ||
+  if (count != 6 || std::strcmp(fields[0], "LFC2") || !hex(fields[1], account) ||
       account != expectedAccount || !hex(fields[2], client) || !client ||
       !hex(fields[4], quotaAccount)) return false;
   int value = 0;

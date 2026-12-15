@@ -723,8 +723,10 @@ bounded elapsed-time catch-up, including millis wrap.
 
 Overview exposes each provider's reset timestamp, data age, and stale state.
 Supplemental `LFR1,account,client,provider,quotaAccount,resetEpoch,ageSeconds`
-metadata never refreshes a quota sample or changes its eligibility. Legacy
-agents remain compatible and show unknown reset time until upgraded. Metadata
+metadata never refreshes a quota sample or changes its eligibility. The Claude
+weekly balance uses LFC2 and its reset metadata uses the claude-weekly provider
+tag. Both the controller and at least one quota-reporting agent must be upgraded
+before Claude weekly data is shown. Codex keeps its existing wire format. Metadata
 must match the filtered balance's source; it cannot borrow a newer candidate's
 reset time while an upward adjustment is still being confirmed.
 

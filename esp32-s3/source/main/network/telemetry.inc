@@ -239,7 +239,7 @@ bool acceptTelemetry(const char *packet, char (&ack)[64], uint32_t receivedAt) {
     return daily_runtime::accept(packet, clock.valid ? clock.date : 0, model.deviceId, ack);
   }
   if (!std::strncmp(packet, "LFT1,", 5) || !std::strncmp(packet, "LFT2,", 5)) return acceptWeeklyTelemetry(packet, ack);
-  if (!std::strncmp(packet, "LFC1,", 5)) {
+  if (!std::strncmp(packet, "LFC2,", 5)) {
     quota_provider::Packet incoming;
     if (!quota_provider::parse(packet, PROJECT_ACCOUNT_FINGERPRINT, incoming)) return false;
     for (size_t i = 0; i < kAgentCapacity; ++i) {
@@ -249,7 +249,7 @@ bool acceptTelemetry(const char *packet, char (&ack)[64], uint32_t receivedAt) {
       if (sample.remaining != incoming.remaining || !sample.fresh(quotaNow, quota_provider::claudeFreshMs))
         model.claudeMetadata[i] = {};
       sample = {incoming.clientId, quotaAt, incoming.remaining, incoming.validForMs};
-      std::snprintf(ack, sizeof(ack), "LFC1_ACK,%06lX,%08lX", (unsigned long)model.deviceId,
+      std::snprintf(ack, sizeof(ack), "LFC2_ACK,%06lX,%08lX", (unsigned long)model.deviceId,
           (unsigned long)incoming.clientId);
       return true;
     }

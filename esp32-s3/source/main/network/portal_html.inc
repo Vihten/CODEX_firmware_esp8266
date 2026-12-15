@@ -247,7 +247,7 @@ void writePortalStats(Html &html, const View &view) {
     html.render("templates/stats/quota-card.html", [&](unsigned token) {
       switch (token) {
         case 0: html.text(service ? "claude" : "codex"); break;
-        case 1: html.text(service ? "Claude Code" : "Codex"); break;
+        case 1: html.text(service ? "Claude Code · тиждень" : "Codex"); break;
         case 2: if (!current) html.file("templates/hidden.html"); break;
         case 3: if (known) html.format("%u%%", unsigned(quota.remaining)); else html.text("—"); break;
         case 4: html.format("%u", known ? unsigned(quota.remaining) : 0); break;

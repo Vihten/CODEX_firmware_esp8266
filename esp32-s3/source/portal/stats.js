@@ -134,6 +134,9 @@
       return `${days ? `${days} д ` : ''}${hours} год ${minutes} хв`;
     };
     const quotaClock = new Intl.DateTimeFormat('uk-UA', {hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Kyiv'});
+    const weeklyQuotaClock = new Intl.DateTimeFormat('uk-UA', {
+      day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Kyiv'
+    });
     const firmwareDate = new Intl.DateTimeFormat('uk-UA', {dateStyle: 'medium', timeStyle: 'short'});
     const firmwareDateNodes = all('[data-firmware-date]');
     const rotationStatusNodes = all('[data-quota-rotation-status]');
@@ -191,7 +194,7 @@
         ? firmwareDate.format(new Date(buildMilliseconds)) : missing);
       live('remaining', status.quota_known === true ?
         `${percent(status.remaining)}${status.quota_fresh === true ? '' : ` · ${portalStrings.remainingLastData}`}` : missing);
-      live('quota-provider', status.quota_provider === 'claude' ? 'Claude Code · 5 год' : 'Codex');
+      live('quota-provider', status.quota_provider === 'claude' ? 'Claude Code · тиждень' : 'Codex');
       if (Number.isInteger(status.quota_rotation_minutes) && status.quota_rotation_minutes >= 1 && status.quota_rotation_minutes <= 60)
         rotationInputs.forEach(input => {
           if (!dirtyForms.has(input.closest('form'))) input.value = String(status.quota_rotation_minutes);
@@ -257,8 +260,8 @@
           continue;
         }
         const validReset = finite(quota?.reset_at) && quota.reset_at > 0 && quota.reset_at <= 8640000000000;
-        const localReset = validReset ? quotaClock.format(new Date(quota.reset_at * 1000)) : '';
-        const reset = validReset ? `${provider === 'codex' && quotaCards.has(provider) ? 'Скидання ліміту о ' : portalStrings.resetPrefix}${localReset}` : '';
+        const localReset = validReset ? (provider === 'claude' ? weeklyQuotaClock : quotaClock).format(new Date(quota.reset_at * 1000)) : '';
+        const reset = validReset ? `${provider === 'codex' ? 'Скидання ліміту о ' : portalStrings.resetPrefix}${localReset}` : '';
         const validAge = finite(quota.age_seconds) && quota.age_seconds >= 0;
         const shortAge = validAge ? quota.age_seconds < 5 ? 'щойно' : `${compactSeconds(quota.age_seconds)}${portalStrings.ageSuffix}` : '';
         const age = validAge ? `${portalStrings.agePrefix}${shortAge}` : portalStrings.ageUnknown;
@@ -271,7 +274,7 @@
           live(`${provider}-quota-meta`, [resetRows.length ? '' : reset, age, stale].filter(Boolean).join(' · '));
           continue;
         }
-        let countdown = validReset ? `↻ о ${localReset}` : '';
+        let countdown = validReset ? `↻ ${provider === 'codex' ? 'о ' : ''}${localReset}` : '';
         if (validReset && finite(status.time_epoch) && status.time_epoch >= 1700000000 && status.time_epoch <= 8640000000000) {
           const minutes = Math.ceil((quota.reset_at - status.time_epoch) / 60);
           if (minutes >= 1440) countdown = `↻ через ${Math.floor(minutes / 1440)} д ${Math.floor(minutes / 60) % 24} год`;

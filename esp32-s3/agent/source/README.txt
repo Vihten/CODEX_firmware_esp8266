@@ -29,10 +29,10 @@ and meteor count using its existing name and color. Activity is shared with
 Codex using the larger current value. Recent assistant/tool activity expires
 automatically when the session becomes idle. Updating the agent is required.
 
-CLAUDE CODE FIVE-HOUR LIMITS (LFC1)
+CLAUDE CODE WEEKLY LIMITS (LFC2)
 
 When Claude Code is signed in locally as marketing@tiras.ua, the agent reads
-its five-hour remaining quota in a background worker every 60 seconds.
+its all-models weekly remaining quota in a background worker every 60 seconds.
 The live OAuth profile must match the local account and organization.
 Credentials stay on this PC and are never included in telemetry or archives.
 The agent leaves credential refresh to Claude Code. Missing, expired or
@@ -48,7 +48,7 @@ QUOTA RESET METADATA (LFR1)
 For the verified marketing@tiras.ua account, the heartbeat sends the actual
 quota reset epoch separately from existing balance/activity/token packets:
 
-  LFR1,<paired fingerprint>,<client>,<codex|claude>,<quota fingerprint>,<epoch seconds>,<observation age seconds>
+  LFR1,<paired fingerprint>,<client>,<codex|claude-weekly>,<quota fingerprint>,<epoch seconds>,<observation age seconds>
 
 Codex reads the authenticated app-server account/rateLimits/read response,
 including rateLimitsByLimitId and legacy rateLimits. Codex prefers a window with
@@ -60,7 +60,7 @@ selected window's resetsAt, resets_at, or reset_at field. If that field is
 missing or invalid, the agent sends reset epoch zero to clear the previous window. The Codex remaining balance
 uses the most exhausted window across all limits.
 
-Claude uses the authenticated usage response's five_hour.resets_at, preserving
+Claude uses the authenticated usage response's seven_day.resets_at, preserving
 its explicit timezone when converting to Unix seconds. The existing utilization
 rounding, identity verification, expiry, and credential handling are unchanged.
 
@@ -75,7 +75,8 @@ and raw authenticated responses are never added to packets or status logs.
 Controller integration: existing firmware accepts LFR1 and exposes reset_at in
 provider status. LFR1 carries the epoch without the window duration. Label the
 Codex timestamp as a reset time, since it may describe a five-hour or weekly
-window. Claude's timestamp describes its five-hour window.
+window. Claude's timestamp describes its weekly window. The LFC2 balance and
+claude-weekly reset tag keep old five-hour agent data out of the weekly display.
 
 Focused offline tests (mock responses/transports; no installed/live agent):
 
@@ -580,7 +581,7 @@ the marker harmlessly because installed-version checks already reject it.
 
 Claude quota recovery
 ---------------------
-The agent reads the five-hour quota only for marketing@tiras.ua and verifies
+The agent reads the weekly quota only for marketing@tiras.ua and verifies
 the account and organization with Anthropic before reporting a percentage.
 When the Claude Code credential has expired, an existing matching Claude
 Desktop session can supply a current credential. Desktop storage is read-only;

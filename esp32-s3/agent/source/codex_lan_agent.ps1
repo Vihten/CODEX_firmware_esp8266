@@ -713,14 +713,14 @@ function Get-ClaudeActivity {
 
 # Claude credentials remain inside this independent worker and never enter telemetry.
 function ConvertTo-ClaudeQuota($Usage, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow) {
-    $window = $Usage.five_hour
+    $window = $Usage.seven_day
     if ($null -eq $window -or $null -eq $window.utilization -or
         $window.utilization -is [string] -or $window.utilization -is [bool]) { return $null }
     $used = 0.0
     if (-not [double]::TryParse([string]$window.utilization,
         [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$used) -or
         [double]::IsNaN($used) -or [double]::IsInfinity($used) -or $used -lt 0 -or $used -gt 100) { return $null }
-    # An unused five-hour window explicitly reports 0 usage with no reset yet.
+    # A weekly window may explicitly report zero usage without a reset time.
     # This is known 100% availability, not a malformed or unknown balance.
     # Keep the reset unknown; observation freshness below supplies its short TTL.
     if ($null -eq $window.resets_at -and $used -eq 0) {
@@ -734,7 +734,7 @@ function ConvertTo-ClaudeQuota($Usage, [DateTimeOffset]$Now = [DateTimeOffset]::
     elseif ([string]$window.resets_at -notmatch '(Z|[+-]\d{2}:\d{2})$' -or
         -not [DateTimeOffset]::TryParse([string]$window.resets_at,
             [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$reset)) { return $null }
-    if ($reset -le $Now -or $reset -gt $Now.AddHours(5).AddMinutes(1)) { return $null }
+    if ($reset -le $Now -or $reset -gt $Now.AddDays(7).AddMinutes(1)) { return $null }
     [pscustomobject]@{ Remaining = [int][Math]::Floor(100 - $used); ResetAt = $reset }
 }
 
@@ -1313,7 +1313,7 @@ function New-ClaudeQuotaPacket($State, [string]$Account, [string]$Client,
         $validForMs = [int][Math]::Floor($validFor)
         if ($validForMs -le 0) { $remaining = -1; $fingerprint = '00000000'; $validForMs = 0 }
     }
-    "LFC1,$Account,$Client,$remaining,$fingerprint,$validForMs"
+    "LFC2,$Account,$Client,$remaining,$fingerprint,$validForMs"
 }
 
 # LFR1 is supplemental metadata only; receivers must not refresh quota TTL.
@@ -1336,7 +1336,9 @@ function New-QuotaResetPacket([string]$Account, [string]$Client, [string]$Provid
         }
         if ($epoch -lt 1700000000 -or $epoch -gt 4102444800) { $epoch = 0 }
         $ageSeconds = [long][Math]::Floor($age)
-        "LFR1,$Account,$Client,$Provider,$($Quota.Fingerprint),$epoch,$ageSeconds"
+        # Old controllers only accept "claude", which represented the five-hour window.
+        $wireProvider = if ($Provider -ceq 'claude') { 'claude-weekly' } else { $Provider }
+        "LFR1,$Account,$Client,$wireProvider,$($Quota.Fingerprint),$epoch,$ageSeconds"
     } catch { return }
 }
 

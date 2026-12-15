@@ -39,13 +39,13 @@ $savedFetchedAt=$q.FetchedAt
 $q.FetchedAt='2027-01-01'
 Assert ($null -eq (New-QuotaResetPacket '53197668' '12345678' 'codex' $q $now)) 'Untyped observation rejected'
 $q.FetchedAt=$savedFetchedAt
-Assert ((New-QuotaResetPacket '53197668' '12345678' 'claude' $q $now) -ceq "LFR1,$marketing,12345678,claude,$marketing,0,0") 'Missing Claude reset clears previous value'
+Assert ((New-QuotaResetPacket '53197668' '12345678' 'claude' $q $now) -ceq "LFR1,$marketing,12345678,claude-weekly,$marketing,0,0") 'Missing Claude reset clears previous value'
 $q.ResetAt=$now.AddHours(1)
-Assert ((New-QuotaResetPacket '53197668' '12345678' 'claude' $q $now.AddSeconds(7)) -ceq "LFR1,53197668,12345678,claude,$marketing,1800003600,7") 'Claude actual ResetAt'
-$unused=ConvertTo-ClaudeQuota @{five_hour=@{utilization=0;resets_at=$null}} $now
+Assert ((New-QuotaResetPacket '53197668' '12345678' 'claude' $q $now.AddSeconds(7)) -ceq "LFR1,53197668,12345678,claude-weekly,$marketing,1800003600,7") 'Claude actual ResetAt'
+$unused=ConvertTo-ClaudeQuota @{seven_day=@{utilization=0;resets_at=$null}} $now
 Assert ($null -ne $unused -and $unused.Remaining -eq 100 -and $null -eq $unused.ResetAt) 'Unused Claude quota has no invented reset'
 $unusedObservation=@{Fingerprint=$marketing;Remaining=$unused.Remaining;ResetAt=$unused.ResetAt;FetchedAt=$now}
-Assert ((New-QuotaResetPacket '53197668' '12345678' 'claude' $unusedObservation $now.AddSeconds(4)) -ceq "LFR1,$marketing,12345678,claude,$marketing,0,4") 'Unused window publishes its actual observation age'
+Assert ((New-QuotaResetPacket '53197668' '12345678' 'claude' $unusedObservation $now.AddSeconds(4)) -ceq "LFR1,$marketing,12345678,claude-weekly,$marketing,0,4") 'Unused window publishes its actual observation age'
 # Authenticated app-server response mocks: no sessions, database or production credentials.
 $AccountFingerprint=$marketing
 $script:limitServer=[Diagnostics.Process]::GetCurrentProcess()
@@ -103,14 +103,14 @@ foreach ($reset in @($null, $true, '1800004444.0', '1.8e9', -1)) {
     Assert ((Get-RemainingPercent) -eq 10) 'Invalid reset does not alter balance'
     Assert ((New-QuotaResetPacket $marketing '12345678' 'codex' $codexResetQuota $codexResetQuota.FetchedAt) -ceq "$prefix,0,0") 'Malformed timestamp clears previous reset'
 }
-# Claude five_hour source -> parsed ResetAt -> exact Unix seconds on the wire.
-$claudeSource=@{five_hour=@{utilization=25.5;resets_at='2027-01-15T10:00:00+02:00'}}
+# Claude seven_day source -> parsed ResetAt -> exact Unix seconds on the wire.
+$claudeSource=@{seven_day=@{utilization=25.5;resets_at='2027-01-15T10:00:00+02:00'}}
 $claudeNow=[DateTimeOffset]::Parse('2027-01-15T07:00:00Z')
 $parsed=ConvertTo-ClaudeQuota $claudeSource $claudeNow
 Assert ($parsed.Remaining -eq 74) 'Claude current rounding preserved'
 $claudeObservation=@{Fingerprint=$marketing;ResetAt=$parsed.ResetAt;FetchedAt=$claudeNow}
 $expectedEpoch=([DateTimeOffset]::Parse('2027-01-15T08:00:00Z')).ToUnixTimeSeconds()
-Assert ((New-QuotaResetPacket $marketing '12345678' 'claude' $claudeObservation $claudeNow) -ceq "LFR1,$marketing,12345678,claude,$marketing,$expectedEpoch,0") 'Actual offset-aware Claude reset epoch transmitted'
+Assert ((New-QuotaResetPacket $marketing '12345678' 'claude' $claudeObservation $claudeNow) -ceq "LFR1,$marketing,12345678,claude-weekly,$marketing,$expectedEpoch,0") 'Actual offset-aware Claude reset epoch transmitted'
 $script:response='{"result":{"rateLimits":{"primary":{"usedPercent":60}}}}' | ConvertFrom-Json
 $AccountFingerprint=Get-AccountFingerprint 'other@example.invalid'
 Assert ((Get-RemainingPercent) -eq 40) 'Other paired identity keeps existing quota behavior'
@@ -137,7 +137,7 @@ Send-Heartbeat
 Assert ($packets.Count -eq 5 -and $resetCalls.Count -eq 2) 'Separate provider UDP and bounded HTTP sends'
 Assert ($packets[3] -ceq $resetCalls[0].Packet -and $packets[4] -ceq $resetCalls[1].Packet) 'HTTP and UDP identical'
 Assert ($packets[3] -ceq "$prefix,1795420842,42") 'Weekly-only app-server epoch and observation age sent on both transports'
-Assert ($packets[4] -like 'LFR1,53197668,12345678,claude,*,*,12') 'Claude observation age sent'
+Assert ($packets[4] -like 'LFR1,53197668,12345678,claude-weekly,*,*,12') 'Claude observation age sent'
 Assert ([object]::ReferenceEquals($resetCalls[0].State,$resetHttpSenders.codex)) 'Dedicated Codex bounded sender'
 Assert ([object]::ReferenceEquals($resetCalls[1].State,$resetHttpSenders.claude)) 'Dedicated Claude bounded sender'
 Send-Heartbeat

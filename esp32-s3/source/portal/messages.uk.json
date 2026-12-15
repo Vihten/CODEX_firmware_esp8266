@@ -8,7 +8,7 @@
   "resetUnknown": "Скидання: невідомо",
   "ageUnknown": "вік даних невідомий",
   "stale": "застарілі",
-  "resetPrefix": "Скидання 5-годинного ліміту о ",
+  "resetPrefix": "Скидання тижневого ліміту ",
   "agePrefix": "Оновлено ",
   "ageSuffix": " тому",
   "seconds": "с",

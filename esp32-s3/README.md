@@ -7,7 +7,7 @@ S3 as its primary target; ESP8266 releases remain only in Git history.
 ## Codex and Claude Quotas
 
 Version `1794408000000` alternates current Codex and Claude Code quota values
-on a five-minute cycle. Claude shows the five-hour quota with an orange sky.
+on a five-minute cycle. Claude shows the weekly quota across all models with an orange sky.
 Switches smoothly move the existing sky level. A single available provider
 remains displayed when the other source is missing or stale.
 

@@ -4,6 +4,11 @@
 
 int main() {
   using namespace air_alert;
+  static_assert(!usableTelegramAddress(127, 0));
+  static_assert(!usableTelegramAddress(0, 0));
+  static_assert(!usableTelegramAddress(169, 254));
+  static_assert(!usableTelegramAddress(255, 255));
+  static_assert(usableTelegramAddress(149, 154));
   State alert;
   constexpr uint32_t checked = 1000;
   constexpr uint32_t stale = checked + 120000;

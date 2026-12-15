@@ -16,6 +16,9 @@ constexpr bool sameEventLevel(Level previous, Level next) {
 enum class Failure : uint8_t { None, Memory, Dns, Tls, Write, Read, Http, Payload, Timeout };
 
 constexpr uint32_t kPollBudgetMs = 8000;
+constexpr bool usableTelegramAddress(uint8_t first, uint8_t second) {
+  return first != 0 && first != 127 && first < 224 && (first != 169 || second != 254);
+}
 
 enum class FetchPhase : uint8_t { None, Dns, Connect, Write, Read, Parse };
 constexpr const char *fetchPhaseName(FetchPhase phase) {

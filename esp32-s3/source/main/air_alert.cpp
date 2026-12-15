@@ -31,6 +31,9 @@ constexpr size_t kWireLimit = 320 * 1024;
 constexpr int64_t kMunicipalPageUs = 6500000;
 constexpr uint32_t kMaximumRetryMs = 86400000;  // Fits main's signed wrap-safe due comparison.
 constexpr char kHost[] = "t.me";
+constexpr char kAlternateDnsName[] = "telegram.me";
+constexpr int64_t kPrimaryDnsBudgetUs = 750000;
+constexpr int64_t kDnsBudgetUs = 1500000;
 
 bool whitespace(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
 
@@ -58,41 +61,57 @@ MemoryStats lastMemory;
 
 // DNS callbacks may arrive after the poll deadline. Persistent storage keeps them safe.
 struct DnsState {
+  explicit DnsState(const char *name) : hostname(name) {}
+  const char *hostname;
   std::atomic<bool> pending{false}, done{false};
   ip_addr_t address{};
   bool success = false;
-} dns;
+};
+DnsState primaryDns{kHost}, alternateDns{kAlternateDnsName};
 
-void dnsFinished(const char *, const ip_addr_t *address, void *) {
+void dnsFinished(const char *, const ip_addr_t *address, void *context) {
+  auto &dns = *static_cast<DnsState *>(context);
   dns.success = address != nullptr;
   if (address) dns.address = *address;
   dns.done.store(true, std::memory_order_release);
 }
 
-void dnsStart(void *) {
+void dnsStart(void *context) {
+  auto &dns = *static_cast<DnsState *>(context);
   ip_addr_t address{};
-  const err_t status = dns_gethostbyname(kHost, &address, dnsFinished, nullptr);
-  if (status == ERR_OK) dnsFinished(nullptr, &address, nullptr);
-  else if (status != ERR_INPROGRESS) dnsFinished(nullptr, nullptr, nullptr);
+  const err_t status = dns_gethostbyname_addrtype(dns.hostname, &address, dnsFinished, context, LWIP_DNS_ADDRTYPE_IPV4);
+  if (status == ERR_OK) dnsFinished(nullptr, &address, context);
+  else if (status != ERR_INPROGRESS) dnsFinished(nullptr, nullptr, context);
 }
 
-bool resolve(char *address, size_t capacity, int64_t deadline) {
+bool resolveName(DnsState &dns, char *address, size_t capacity, int64_t deadline) {
+  if (esp_timer_get_time() >= deadline) return false;
   if (dns.pending.load()) {
     if (!dns.done.load(std::memory_order_acquire)) return false;
     dns.pending.store(false);
   }
   dns.done.store(false);
   dns.pending.store(true);
-  if (tcpip_try_callback(dnsStart, nullptr) != ERR_OK) {
+  if (tcpip_try_callback(dnsStart, &dns) != ERR_OK) {
     dns.pending.store(false);
     return false;
   }
   while (!dns.done.load(std::memory_order_acquire) && esp_timer_get_time() < deadline)
     vTaskDelay(1);
   if (!dns.done.load(std::memory_order_acquire)) return false;
-  const bool okay = dns.success && ipaddr_ntoa_r(&dns.address, address, int(capacity));
+  const auto *ipv4 = ip_2_ip4(&dns.address);
+  const bool okay = dns.success && IP_IS_V4(&dns.address) &&
+      usableTelegramAddress(ip4_addr1(ipv4), ip4_addr2(ipv4)) &&
+      ipaddr_ntoa_r(&dns.address, address, int(capacity));
   dns.pending.store(false);
   return okay;
+}
+
+bool resolve(char *address, size_t capacity, int64_t deadline) {
+  const int64_t primaryDeadline = std::min(deadline, esp_timer_get_time() + kPrimaryDnsBudgetUs);
+  // The alternate name is only used to find the server. TLS and HTTP retain t.me.
+  return resolveName(primaryDns, address, capacity, primaryDeadline) ||
+      resolveName(alternateDns, address, capacity, deadline);
 }
 
 struct Response {
@@ -245,8 +264,8 @@ PollResult fetchPage(const PollJob &job, uint32_t before, telegram::Page &page, 
   Response r;
   if (!r.body) { result.failure = Failure::Memory; return finish(); }
   char address[48] = {};
-  enterPhase(FetchPhase::Dns, 1500000);
-  const bool resolved = beforeDeadline(phaseDeadline) && resolve(address, sizeof(address), phaseDeadline);
+  enterPhase(FetchPhase::Dns, kDnsBudgetUs);
+  const bool resolved = resolve(address, sizeof(address), std::min(phaseDeadline, phaseStarted + kDnsBudgetUs));
   if (!resolved || !beforeDeadline(phaseDeadline)) {
     result.failure = beforeDeadline(phaseDeadline) ? Failure::Dns : Failure::Timeout;
     return finish();

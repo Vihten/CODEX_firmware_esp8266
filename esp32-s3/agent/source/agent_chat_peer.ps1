@@ -1036,6 +1036,7 @@ public sealed class PeerWireV1 : IDisposable {
     }
     static void CheckSound(string sound) {
         switch (sound) {
+            case "note": case "duet": case "chord": case "echo": case "meow":
             case "fart": case "mute": case "bell": case "pulse": case "rise":
             case "siren": case "bark": case "pipe": case "gay": case "pig": case "clap": case "ahh": case "blyat": return;
             default: throw new IOException("Invalid chime sound");

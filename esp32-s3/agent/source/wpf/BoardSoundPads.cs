@@ -16,6 +16,10 @@ namespace OfficeChat {
             if (SystemParameters.HighContrast) caption.Foreground = Ink;
             panel.Children.Add(caption);
             var tiles = new UniformGrid { Columns = 2 };
+            tiles.SizeChanged += delegate {
+                int count = Math.Max(1, (int)(tiles.ActualWidth / 92));
+                tiles.Columns = Math.Min(4, count);
+            };
             panel.Children.Add(tiles);
             var names = new Dictionary<string, RadioButton>();
             var titles = new Dictionary<string,string>();
@@ -38,7 +42,7 @@ namespace OfficeChat {
             Action<string,string,Panel> addName = (id, title, container) => {
                 var name = new RadioButton {
                     GroupName = "BoardSoundChoices", Tag=id, Content = title, Cursor = Cursors.Hand,
-                    Padding = new Thickness(9,2,9,2), MinHeight = 26,
+                    Padding = new Thickness(5,2,5,2), MinHeight = 26,
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalContentAlignment = VerticalAlignment.Center,
                     Template = ComposerTemplate(typeof(RadioButton), 12, true, false),
@@ -87,6 +91,11 @@ namespace OfficeChat {
                 names[id].Unchecked += delegate { PickerMark(ring,false,30); };
                 tiles.Children.Add(tile);
             };
+            addPad("note","Нота","#20759B","M15 16 V4 L21 6 M15 16 A5 3.5 0 1 1 5 16 A5 3.5 0 1 1 15 16");
+            addPad("duet","Дует","#226D84","M9 17 V6 L20 3 V14 M9 17 A3 2.5 0 1 1 3 17 A3 2.5 0 1 1 9 17 M20 14 A3 2.5 0 1 1 14 14 A3 2.5 0 1 1 20 14");
+            addPad("chord","Акорд","#247669","M4 10 V14 M8 6 V18 M12 3 V21 M16 6 V18 M20 10 V14");
+            addPad("echo","Луна","#445F9E","M4 10 Q6 12 4 14 M9 7 Q14 12 9 17 M14 4 Q22 12 14 20");
+            addPad("meow","Няв","#516580","M4 11 L4 3 L10 7 Q12 6 14 7 L20 3 V11 Q23 21 12 21 Q1 21 4 11 Z M8 12 V13 M16 12 V13 M11 16 L12 17 L13 16");
             addPad("fart","Пук","#217C99","M2 12 H5 L7 7 L10 17 L13 5 L15 15 L18 10 L20 12 H22");
             addPad("siren","Сирена","#A74D35","M5 18 H19 V21 H5 Z M7 17 V12 A5 5 0 0 1 17 12 V17 M12 2 V4 M3 6 L5 8 M21 6 L19 8");
             addPad("pipe","Труба","#526481","M4 4 H10 V12 H20 V18 H9 Q4 18 4 13 Z M18 10 V20 M3 6 H11");
@@ -95,7 +104,8 @@ namespace OfficeChat {
             addPad("clap","Оплески","#946129","M4 11 L8 14 L9 7 L11 7 L11 13 L14 6 L16 7 L14 14 L18 10 L20 12 L16 18 Q11 24 6 17 Z M4 4 L6 6 M13 2 V4 M20 4 L18 6");
             addPad("ahh","А-а-а!","#247E6F","M5 4 H19 Q21 4 21 7 V15 Q21 18 18 18 H11 L6 22 V18 H5 Q3 18 3 15 V7 Q3 4 5 4 Z M9 14 L12 7 L15 14 M10 12 H14");
             addPad("blyat","Блять!","#984A38","M3 10 L8 9 L7 3 L12 7 L17 3 L17 9 L22 10 L18 14 L20 20 L13 18 L8 22 L8 17 L2 16 Z M12 9 V13 M12 15 V16");
-            addName("mute","Без звуку",panel);
+            addName("mute","Без звуку",tiles);
+            names["mute"].VerticalAlignment=VerticalAlignment.Center;
             refresh = id => {
                 restoring = true;
                 try {

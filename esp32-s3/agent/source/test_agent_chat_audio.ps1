@@ -40,7 +40,7 @@ foreach ($gain in 0, 50, 100, 200, 400) {
     $previousEnergy = $energy
 }
 $hashes = @{}
-foreach ($id in 'bell','pulse','rise','mute') {
+foreach ($id in 'note','duet','chord','echo','meow','bell','pulse','rise','mute') {
     $wave = [OfficeChat.BoardSounds]::Wave($id,200)
     $digest = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($wave))
     if ($hashes[$digest]) { throw "Duplicate preset $id" }

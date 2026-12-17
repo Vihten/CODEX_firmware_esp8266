@@ -1171,7 +1171,7 @@ function New-ChatAttachmentDraft([string]$Root,[string[]]$RecipientIds,[string]$
 
 function Get-ChatBoardSound($Sound) {
     if ($null -eq $Sound) { return 'fart' }
-    if ($Sound -isnot [string] -or $Sound -cnotin 'fart','bell','pulse','rise','mute','siren','bark','pipe','gay','pig','clap','ahh','blyat') { throw 'Invalid board sound' }
+    if ($Sound -isnot [string] -or $Sound -cnotin 'note','duet','chord','echo','meow','fart','bell','pulse','rise','mute','siren','bark','pipe','gay','pig','clap','ahh','blyat') { throw 'Invalid board sound' }
     return $Sound
 }
 

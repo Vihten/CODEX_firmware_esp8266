@@ -294,7 +294,7 @@ try {
     Assert-PickerFrame $popup.Child $reference
     $select=@{}
     $preview=@{}
-    $sounds=@('fart','siren','pipe','gay','pig','clap','ahh','blyat')
+    $sounds=@('note','duet','chord','echo','meow','fart','siren','pipe','gay','pig','clap','ahh','blyat')
     foreach ($id in ($sounds + 'mute')) {
         $select[$id]=Control $popup.Child "BoardSelect_$id"
         Check ($select[$id] -is [Windows.Controls.RadioButton] -and $select[$id].Focusable) "Missing sound radio $id"
@@ -304,8 +304,8 @@ try {
         }
     }
     Check (!(Control $popup.Child 'BoardPreview_mute')) 'Mute has a preview'
-    Check ($select.fart.IsChecked -and (Snapshot).board_sound -ceq 'fart') 'Wrong default sound'
-    foreach ($id in 'pipe','clap','mute','gay','pig','ahh','blyat','fart','siren') {
+    Check ($select.note.IsChecked -and (Snapshot).board_sound -ceq 'note') 'Wrong default sound'
+    foreach ($id in 'note','duet','chord','echo','meow','pipe','clap','mute','gay','pig','ahh','blyat','fart','siren') {
         Activate-Control $select[$id]
         $checked=@($select.Keys | Where-Object { $select[$_].IsChecked })
         Check ($checked.Count -eq 1 -and $checked[0] -ceq $id -and (Snapshot).board_sound -ceq $id) "Wrong selection for $id"
@@ -366,12 +366,13 @@ try {
                     $nameBox.Right -gt $pads[$id].Left) "Name detached from $id pad"
             }
         }
-        for ($i=0;$i -lt $sounds.Count;$i+=2) {
-            $first=$pads[$sounds[$i]]
-            $second=$pads[$sounds[$i+1]]
-            Check ($first.Right -le $second.Left -and [Math]::Abs($first.Top-$second.Top) -le 1 -and
-                [Math]::Abs($first.Left-$pads.fart.Left) -le 1 -and [Math]::Abs($second.Left-$pads.siren.Left) -le 1 -and
-                ($i -eq 0 -or $pads[$sounds[$i-2]].Bottom -le $first.Top)) "Unexpected pad layout in $view at $ComposerWidth"
+        $columns=if ($ComposerWidth -eq 520) {3} else {4}
+        for ($i=0;$i -lt $sounds.Count;$i++) {
+            $box=$pads[$sounds[$i]]
+            $col=$i % $columns
+            Check ([Math]::Abs($box.Left-$pads[$sounds[$col]].Left) -le 1 -and
+                ($col -eq 0 -or ($pads[$sounds[$i-1]].Right -le $box.Left -and [Math]::Abs($pads[$sounds[$i-1]].Top-$box.Top) -le 1)) -and
+                ($i -lt $columns -or $pads[$sounds[$i-$columns]].Bottom -le $box.Top)) "Unexpected pad $i in $view at $ComposerWidth"
         }
         Capture $popup.Child "board-settings-$view-$ComposerWidth.png"
     }

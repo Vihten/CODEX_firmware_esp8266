@@ -13,8 +13,8 @@ namespace OfficeChat {
     partial class ChatApp {
         const string BoardSettingsTitle="Параметри табло";
 
-        string defaultBoardSound="fart";
-        string BoardSound="fart";
+        string defaultBoardSound="note";
+        string BoardSound="note";
         Action<string> refreshBoardSound;
         FrameworkElement boardSoundPads;
         Popup boardSettingsPopup;
@@ -23,6 +23,7 @@ namespace OfficeChat {
 
         static string NormalizeBoardSound(string id) {
             switch (id) {
+                case "note": case "duet": case "chord": case "echo": case "meow": return id;
                 case "bark": return "siren";
                 case "siren": case "pipe": case "gay": case "pig":
                 case "clap": case "ahh": case "blyat": case "mute": return id;
@@ -125,9 +126,9 @@ namespace OfficeChat {
             header.Children.Add(title);
 
             var columns=new Grid();
-            columns.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(2,GridUnitType.Star)});
+            columns.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1,GridUnitType.Star)});
             columns.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(16)});
-            columns.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(3,GridUnitType.Star)});
+            columns.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(2,GridUnitType.Star)});
             content.Children.Add(columns);
             var levels=new StackPanel();
             ComposerId(levels,"BoardSettingsLevels");
@@ -142,7 +143,8 @@ namespace OfficeChat {
             composerAttention.HorizontalAlignment=HorizontalAlignment.Left;
             levels.Children.Add(composerAttention);
             string soundPath=Path.Combine(Root,"board-sound.txt");
-            defaultBoardSound=NormalizeBoardSound(ReadBoardSetting(soundPath));
+            string savedSound=ReadBoardSetting(soundPath);
+            defaultBoardSound=String.IsNullOrEmpty(savedSound) ? "note" : NormalizeBoardSound(savedSound);
             BoardSound=defaultBoardSound;
             FrameworkElement selectedPreview;
             boardSoundPads=BuildBoardSoundPads(id=>PreviewBoardSound(id,(int)volume.Value),id=>{
@@ -160,7 +162,7 @@ namespace OfficeChat {
                 SetBoardSound(id);
                 if (boardDraft) ComposerEdited();
             },out refreshBoardSound,out selectedPreview);
-            content.Children.Insert(content.Children.IndexOf(columns),selectedPreview);
+            levels.Children.Insert(0,selectedPreview);
             ComposerId(boardSoundPads,"BoardSoundPads");
             Grid.SetColumn(boardSoundPads,2);
             columns.Children.Add(boardSoundPads);
@@ -188,7 +190,7 @@ namespace OfficeChat {
                     return;
                 }
                 double scale=Math.Max(1,AeroCaption.UiScale);
-                panel.Width=Math.Min(464,Math.Max(260,Math.Min(composerWindow.ActualWidth-28,SystemParameters.WorkArea.Width/scale-28)));
+                panel.Width=Math.Min(660,Math.Max(260,Math.Min(composerWindow.ActualWidth-28,SystemParameters.WorkArea.Width/scale-28)));
                 panel.MaxHeight=Math.Max(120,SystemParameters.WorkArea.Height/scale-36);
                 boardSettingsPopup.IsOpen=true;
                 Motion.Appear(popupFrame,0.84,0,-10,new Point(0.1,0),Motion.Bubble,true,true);

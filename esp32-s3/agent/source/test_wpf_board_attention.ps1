@@ -366,6 +366,8 @@ try {
                     $nameBox.Right -gt $pads[$id].Left) "Name detached from $id pad"
             }
         }
+        $muteBox=Assert-ControlBounds $popup.Child $select.mute 'BoardSelect_mute'
+        Check ($muteBox.Bottom -le $pads.note.Top+1) 'Mute should precede all sound pads'
         $columns=if ($ComposerWidth -eq 520) {3} else {4}
         for ($i=0;$i -lt $sounds.Count;$i++) {
             $box=$pads[$sounds[$i]]

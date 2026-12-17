@@ -14,7 +14,8 @@ namespace OfficeChat {
             ComposerId(panel, "BoardSoundPads");
             var caption = PickerCaption("Звук повідомлення");
             if (SystemParameters.HighContrast) caption.Foreground = Ink;
-            panel.Children.Add(caption);
+            var heading = new DockPanel();
+            panel.Children.Add(heading);
             var tiles = new UniformGrid { Columns = 2 };
             tiles.SizeChanged += delegate {
                 int count = Math.Max(1, (int)(tiles.ActualWidth / 92));
@@ -60,6 +61,9 @@ namespace OfficeChat {
                 titles.Add(id,title);
                 container.Children.Add(name);
             };
+            addName("mute","Без звуку",heading);
+            DockPanel.SetDock(names["mute"], Dock.Right);
+            heading.Children.Add(caption);
             Action<string,string,string,string> addPad = (id, title, dark, icon) => {
                 var tile = new StackPanel { Margin = new Thickness(2,2,2,6) };
                 var color = (Color)ColorConverter.ConvertFromString(dark);
@@ -104,8 +108,6 @@ namespace OfficeChat {
             addPad("clap","Оплески","#946129","M4 11 L8 14 L9 7 L11 7 L11 13 L14 6 L16 7 L14 14 L18 10 L20 12 L16 18 Q11 24 6 17 Z M4 4 L6 6 M13 2 V4 M20 4 L18 6");
             addPad("ahh","А-а-а!","#247E6F","M5 4 H19 Q21 4 21 7 V15 Q21 18 18 18 H11 L6 22 V18 H5 Q3 18 3 15 V7 Q3 4 5 4 Z M9 14 L12 7 L15 14 M10 12 H14");
             addPad("blyat","Блять!","#984A38","M3 10 L8 9 L7 3 L12 7 L17 3 L17 9 L22 10 L18 14 L20 20 L13 18 L8 22 L8 17 L2 16 Z M12 9 V13 M12 15 V16");
-            addName("mute","Без звуку",tiles);
-            names["mute"].VerticalAlignment=VerticalAlignment.Center;
             refresh = id => {
                 restoring = true;
                 try {

@@ -63,6 +63,7 @@ namespace OfficeChat {
             const BitmapCacheOption cache=BitmapCacheOption.None;
             BitmapDecoder decoder;
             switch (Path.GetExtension(name).ToLowerInvariant()) {
+                case ".gif": decoder=new GifBitmapDecoder(stream,options,cache); break;
                 case ".png": decoder=new PngBitmapDecoder(stream,options,cache); break;
                 case ".jpg": case ".jpeg": decoder=new JpegBitmapDecoder(stream,options,cache); break;
                 case ".bmp": decoder=new BmpBitmapDecoder(stream,options,cache); break;
@@ -94,13 +95,15 @@ namespace OfficeChat {
             double maxHeight=toast ? Math.Min(animated ? 280 : 360,SystemParameters.WorkArea.Height/2.4) : animated ? 280 : 300;
             if(urgent) maxHeight=Math.Min(maxHeight,SystemParameters.WorkArea.Height*0.34);
             var panel=new StackPanel();
-            caption.Visibility=toast && !urgent ? Visibility.Visible : Visibility.Collapsed;
+            caption.Visibility=Visibility.Collapsed;
             var image=JournalId(new Image {Stretch=Stretch.Uniform},"InlineImagePreview");
             AutomationProperties.SetName(image,item.Name);
             RenderOptions.SetBitmapScalingMode(image,BitmapScalingMode.HighQuality);
             var fit=new Viewbox {Child=image,MaxWidth=maxWidth,MaxHeight=maxHeight,Stretch=Stretch.Uniform,
                 HorizontalAlignment=HorizontalAlignment.Left,Visibility=Visibility.Collapsed};
             if (toast) {
+                // Reserve a small layout slot even while the caption is hidden.
+                panel.MinHeight=30;
                 // A notification shows the whole picture across the card, with the card's rounded corners.
                 fit.HorizontalAlignment=HorizontalAlignment.Center;
                 fit.SizeChanged+=delegate {
@@ -154,7 +157,18 @@ namespace OfficeChat {
                     GifFrames frames=null;
                     BitmapSource pixels;
                     if (animated) {
-                        frames=await LoadHistoryImage(id,item,s=>DecodeHistoryGif(s),request.Token);
+                        frames=await LoadHistoryImage(id,item,s=> {
+                            var gif=DecodeHistoryGif(s);
+                            if(gif!=null) return gif;
+                            // Animation budgets may reject an otherwise valid long GIF.
+                            // Decode only its first frame within the raster budget.
+                            s.Position=0;
+                            var still=DecodeHistoryRaster(s,item.Name);
+                            if(still==null) return null;
+                            var single=new GifFrames();
+                            single.Frames.Add(still);
+                            return single;
+                        },request.Token);
                         pixels=frames!=null && frames.Frames.Count>0 ? frames.Frames[0] : null;
                     } else pixels=await LoadHistoryImage(id,item,s=>DecodeHistoryRaster(s,item.Name),request.Token);
                     if (pending!=request) return;
@@ -165,7 +179,7 @@ namespace OfficeChat {
                     // Small pictures grow at most to twice their size so they stay sharp.
                     if (toast) fit.MaxWidth=Math.Min(maxWidth,pixels.PixelWidth*2);
                     image.Source=pixels;
-                    if (frames!=null && Motion.Enabled) PlayGif(image,frames);
+                    if (frames!=null && frames.Frames.Count>1 && Motion.Enabled) PlayGif(image,frames);
                     fit.Visibility=Visibility.Visible;
                     if (toast && Motion.Enabled) {
                         // The card grows with the picture instead of jumping to its new height.

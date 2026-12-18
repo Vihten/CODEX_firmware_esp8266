@@ -170,7 +170,9 @@ namespace OfficeChat {
             return linkDetails[key]=FetchPreview(url);
         }
 
-        FrameworkElement LinkCard(string text) {
+        FrameworkElement LinkCard(string text) { return BuildLinkCard(text,null); }
+
+        FrameworkElement BuildLinkCard(string text,Action ready) {
             var u=PreviewUri(text);
             if(u==null) return null;
             var panel=new Grid();
@@ -212,6 +214,7 @@ namespace OfficeChat {
                 }
                 started=true;
                 var result=await PreviewFor(target);
+                if(ready!=null) ready();
                 if(result.Meta==null) return;
                 if(result.Meta[0].Length>0) {title.Text=result.Meta[0];title.ToolTip=title.Text;}
                 detail.Text=result.Meta[1];

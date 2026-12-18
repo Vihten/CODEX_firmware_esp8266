@@ -227,7 +227,7 @@ namespace OfficeChat {
         }
 
         // URGENT: a big banner in the middle of the screen the pointer is on, over everything, until it is closed.
-        void ShowUrgentBanner(JournalEntry msg) {
+        Window BuildUrgentBanner(JournalEntry msg) {
             var area=SystemParameters.WorkArea;
             var window=new Window {WindowStyle=WindowStyle.None,AllowsTransparency=true,Background=Brushes.Transparent,ResizeMode=ResizeMode.NoResize,
                 Topmost=true,ShowInTaskbar=true,Title="ТЕРМІНОВО · "+msg.Sender,SizeToContent=SizeToContent.Height,Width=Math.Min(980,area.Width*0.72),FontFamily=ReadingFace,
@@ -249,16 +249,21 @@ namespace OfficeChat {
             stack.Children.Add(head);
             stack.Children.Add(new TextBlock {Text="від: "+msg.Sender,FontSize=20,FontWeight=FontWeights.SemiBold,Foreground=Ink,HorizontalAlignment=HorizontalAlignment.Center,Margin=new Thickness(0,6,0,18)});
             bool attachments=msg.Items.Length>0;
-            double contentBudget=Math.Max(100,area.Height-280);
+            var link=LinkCard(msg.Text);
+            double contentBudget=Math.Max(100,area.Height-310-(link==null ? 0 : 94));
             double textHeight=Math.Min(area.Height*0.16,contentBudget*0.30);
             if(msg.Text.Length>0) {
                 var body=JournalId(JournalBody(msg.Text),"UrgentText");
                 body.HorizontalAlignment=HorizontalAlignment.Center;
-                body.FontSize=34; body.FontWeight=FontWeights.SemiBold; body.MaxHeight=attachments ? textHeight : area.Height*0.45;
+                body.FontSize=34; body.FontWeight=FontWeights.SemiBold; body.MaxHeight=attachments ? textHeight : Math.Min(contentBudget,area.Height*0.45);
                 var bodyBox=body as Control; if (bodyBox!=null) bodyBox.HorizontalContentAlignment=HorizontalAlignment.Center;
                 var flow=body as RichTextBox; if (flow!=null) { flow.Document.FontSize=34; flow.Document.TextAlignment=TextAlignment.Center; foreach (var img in FindImages(flow.Document)) img.Width=img.Height=44; flow.Width=Double.NaN; flow.Document.PageWidth=Double.NaN; }
                 var tb=body as TextBox; if (tb!=null) tb.TextAlignment=TextAlignment.Center;
                 stack.Children.Add(body);
+            }
+            if(link!=null) {
+                link.HorizontalAlignment=HorizontalAlignment.Center;
+                stack.Children.Add(JournalId(link,"UrgentLinkPreview"));
             }
             if(attachments) {
                 var media=JournalId(new ScrollViewer {Content=JournalFiles(msg,true,urgent:true),
@@ -283,6 +288,12 @@ namespace OfficeChat {
             window.KeyDown+=delegate(object s,KeyEventArgs e) { if (e.Key==Key.Escape) window.Close(); };
             // Pulse the red glow so the eye is drawn to it.
             if (Motion.Enabled) glow.BeginAnimation(DropShadowEffect.OpacityProperty,new DoubleAnimation(0.35,1,TimeSpan.FromMilliseconds(700)) {AutoReverse=true,RepeatBehavior=RepeatBehavior.Forever});
+            return window;
+        }
+
+        void ShowUrgentBanner(JournalEntry msg) {
+            var window=BuildUrgentBanner(msg);
+            var root=(Grid)window.Content;
             window.Opacity=0;
             window.ContentRendered+=delegate {
                 var t=TimeSpan.FromMilliseconds(Motion.Enabled ? 260 : 0);

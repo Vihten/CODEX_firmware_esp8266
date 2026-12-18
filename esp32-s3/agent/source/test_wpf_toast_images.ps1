@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-param([string]$PreviewPath,[string]$HoverPath,[string]$BoardPreviewPath,[string]$Fixture)
+param([string]$PreviewPath,[string]$HoverPath,[string]$BoardPreviewPath,[string]$Fixture,[switch]$MediaOnly,[switch]$LiveLink)
 
 $ErrorActionPreference='Stop'
 if (!$Fixture) {
@@ -11,6 +11,8 @@ if (!$Fixture) {
         if (!$encoded) { throw 'Missing packed WPF executable' }
         [IO.File]::WriteAllBytes((Join-Path $stage 'OfficeChat.exe'),[Convert]::FromBase64String($encoded))
         $options=@()
+        if($MediaOnly){$options+='-MediaOnly'}
+        if($LiveLink){$options+='-LiveLink'}
         if ($PreviewPath) { $options=@('-PreviewPath',[IO.Path]::GetFullPath($PreviewPath)) }
         if ($BoardPreviewPath) { $options+=@('-BoardPreviewPath',[IO.Path]::GetFullPath($BoardPreviewPath)) }
         if ($HoverPath) { $options+=@('-HoverPath',[IO.Path]::GetFullPath($HoverPath)) }
@@ -185,6 +187,73 @@ try {
     Write-Json (Join-Path $mailbox 'roster.json') @{self_id='00000001';self_fingerprint='CD'*32;agents=@($peer)}
     Write-Json (Join-Path $mailbox "trusted/$($peer.id).json") $peer
 
+    if ($MediaOnly) {
+        Add-Type -AssemblyName System.Web.Extensions
+        $flags=[Reflection.BindingFlags]'Instance,NonPublic'
+        $serializer=[Web.Script.Serialization.JavaScriptSerializer]::new()
+        $entryType=$type.GetNestedType('JournalEntry',[Reflection.BindingFlags]::NonPublic)
+        function Close-FixtureToast {
+            $toast.Close()
+            Wait-For { !$toast.IsVisible } 'Toast still visible'
+        }
+        function Check-Media {
+            Wait-For {
+                $img=FindControl $toast 'InlineImagePreview'
+                $img.IsVisible -and $img.Source -and $img.ActualHeight -gt 0 -and $toast.Content.Opacity -eq 1
+            } 'Media did not render'
+        }
+        New-Swatch 'photo.png' '#1E8279' '#F3BC65'
+        $toast=Receive-Attachment 'photo.png'
+        Check-Media
+        $toast.UpdateLayout()
+        $file=Get-ChildItem "$mailbox/seen" -File | Select-Object -First 1
+        $row=@{id=$file.BaseName;sender_name='Колега';text='';items=@(@{key='0';name='photo.png';kind='file'})}
+        function Make-Entry($row) {
+            $data=$serializer.DeserializeObject(($row | ConvertTo-Json -Depth 5))
+            [Activator]::CreateInstance($entryType,[object[]]@($data))
+        }
+        function Show-QuietUrgent($row) {
+            $banner=$type.GetMethod('BuildUrgentBanner',$flags).Invoke($app,@((Make-Entry $row)))
+            $banner.ShowActivated=$false
+            $banner.ShowInTaskbar=$false
+            $banner.Show()
+            $banner
+        }
+        Check (!(FindControl $toast 'AttachmentName').IsVisible) 'Photo still has file caption'
+        Close-FixtureToast
+        $toast=Show-QuietUrgent $row
+        Check-Media
+        Close-FixtureToast
+        $bitmap=[Drawing.Bitmap]::new(80,64)
+        try {$bitmap.Save("$fixture/clip.gif",[Drawing.Imaging.ImageFormat]::Gif)} finally {$bitmap.Dispose()}
+        $toast=Receive-Attachment 'clip.gif'
+        Check-Media
+        Close-FixtureToast
+        New-Swatch 'second.png' '#1E8279' '#F3BC65'
+        $toast=Receive-Attachment @('second.png','clip.gif')
+        Check-Media
+        Close-FixtureToast
+        $row=@{id=[guid]::NewGuid().ToString();sender_name='Колега';text='https://example.org:8443/info'}
+        if($LiveLink){$row.text='https://github.com/'}
+        foreach($urgent in $false,$true) {
+            if($urgent){$toast=Show-QuietUrgent $row; $key='UrgentLinkPreview'}
+            else {
+                $type.GetMethod('ShowInboxToast',$flags).Invoke($app,@((Make-Entry $row)))
+                $toast=$type.GetField('inboxToast',$flags).GetValue($app)
+                $key='ToastLinkPreview'
+            }
+            Wait-For { (FindControl $toast $key).IsVisible -and $toast.Content.Opacity -eq 1 } 'Missing notification link'
+            $link=FindControl $toast $key
+            if($LiveLink) {
+                Wait-For { $link.Child.Content.Children[0].Background.ImageSource.PixelWidth -gt 0 } 'Missing remote thumbnail'
+                $toast.UpdateLayout()
+                Save-Png (Capture) "$fixture/$key.png"
+            }
+            Close-FixtureToast
+        }
+        'PASS photo, urgent photo, GIF, two attachments, standard and urgent link previews'
+        return
+    }
     $savedPointer=[Windows.Forms.Cursor]::Position
     [IO.File]::WriteAllText((Join-Path $fixture 'broken.png'),'Invalid PNG payload')
     [IO.File]::WriteAllText((Join-Path $fixture 'notes.txt'),'File fallback')

@@ -491,8 +491,8 @@ namespace OfficeChat {
         FrameworkElement JournalFiles(JournalEntry msg,bool toast,Action<JournalItem> previewReady=null,bool urgent=false) {
             Func<JournalItem,FrameworkElement> make=item=>JournalFile(msg.Id,item,toast,previewReady,urgent);
             if(msg.Items.Length==1) return make(msg.Items[0]);
-            bool images=!toast && msg.Items.Any(HistoryImage);
-            if((images || urgent) && msg.Items.Length<=12) {
+            bool images=msg.Items.Any(HistoryImage);
+            if((images || urgent) && msg.Items.Length<=(toast && !urgent ? 4 : 12)) {
                 var stack=new StackPanel();
                 foreach(var item in msg.Items) stack.Children.Add(make(item));
                 return stack;
@@ -957,6 +957,13 @@ namespace OfficeChat {
             PresentToast(window);
         }
 
+        // Leave the normal reading interval after a slow decode, without keeping
+        // a closed window alive or extending it on every GIF frame.
+        void ToastMediaReady(Window window) {
+            if(window.IsVisible && toastDeadlines.ContainsKey(window))
+                toastDeadlines[window]=DateTime.UtcNow.AddSeconds(8);
+        }
+
         void ShowInboxToast(JournalEntry msg) {
             if(msg.Urgent) { ShowUrgentBanner(msg); return; }
             var window=MakeWindow(msg.Sender,320,100);
@@ -1068,6 +1075,8 @@ namespace OfficeChat {
             }
             if(msg.Text.Length>0) {
                 content.Children.Add(body);
+                var link=BuildLinkCard(msg.Text,delegate {ToastMediaReady(window);});
+                if(link!=null) content.Children.Add(JournalId(link,"ToastLinkPreview"));
                 var more=ActionButton("Відкрити розмову",openConversation);
                 JournalActionFace(more);
                 more.Visibility=Visibility.Collapsed; more.HorizontalAlignment=HorizontalAlignment.Left;
@@ -1077,21 +1086,17 @@ namespace OfficeChat {
                 }));
             }
             if(msg.HasFile || msg.Items.Length>0) {
-                var receipt=new TransferIndicator(34) {HorizontalAlignment=HorizontalAlignment.Left};
-                long receiptBytes=msg.Items.Where(item=>item.Size.HasValue).Sum(item=>item.Size.Value);
-                string receiptName=msg.Items.Length==0 ? "Вкладення" : msg.Items.Length==1 ? msg.Items[0].Name : "Вкладення ("+msg.Items.Length+")";
-                receipt.Update(receiptBytes,receiptBytes,true,false,receiptName);
-                content.Children.Add(receipt);
-                if(msg.Items.Length>0) {
-                    // A mixed delivery still needs its file receipt. Count distinct successful
-                    // decodes because virtualized rows can load more than once.
-                    var remaining=new HashSet<JournalItem>(msg.Items);
-                    content.Children.Add(JournalFiles(msg,true,delegate(JournalItem item) {
-                        remaining.Remove(item);
-                        // The receipt folds itself away after its tick; collapsing it here would make the card jump.
-                        if(remaining.Count==0 && !Motion.Enabled) receipt.Visibility=Visibility.Collapsed;
-                    }));
+                // The receiving animation belongs to the in-progress toast. A
+                // completed picture should be the first thing visible in its place.
+                if(!picture) {
+                    var receipt=new TransferIndicator(34) {HorizontalAlignment=HorizontalAlignment.Left};
+                    long receiptBytes=msg.Items.Where(item=>item.Size.HasValue).Sum(item=>item.Size.Value);
+                    string receiptName=msg.Items.Length==0 ? "Вкладення" : msg.Items.Length==1 ? msg.Items[0].Name : "Вкладення ("+msg.Items.Length+")";
+                    receipt.Update(receiptBytes,receiptBytes,true,false,receiptName);
+                    content.Children.Add(receipt);
                 }
+                if(msg.Items.Length>0)
+                    content.Children.Add(JournalFiles(msg,true,delegate(JournalItem item) { ToastMediaReady(window); }));
             }
             if(msg.CanReply) {
                 var editor=new DockPanel{Visibility=Visibility.Collapsed,Margin=new Thickness(0,12,0,2),MinHeight=40};
@@ -1167,6 +1172,8 @@ namespace OfficeChat {
                 content.Children.Add(editor);content.Children.Add(error);
             }
             PresentToast(window);
+            // Bound the initial wait even when the site or local file is unavailable.
+            if(picture || PreviewUri(msg.Text)!=null) toastDeadlines[window]=DateTime.UtcNow.AddSeconds(15);
         }
 
         void ShowTransferToast(IncomingTransfer transfer) {

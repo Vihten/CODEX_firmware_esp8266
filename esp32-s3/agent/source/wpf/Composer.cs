@@ -526,6 +526,7 @@ namespace OfficeChat {
             destinations.Children.Add(boardRow);
             var quick=new UniformGrid {Rows=1,Columns=2};
             rail.Children.Add(broadcast);
+            rail.Children.Add(BuildAiStatsButton());
             rail.Children.Add(BuildAnonymousThreadButton());
             composerAll=ComposerRosterButton("all");
             composerGroupTitle=ComposerLabel("Усі",Ink);
@@ -1597,6 +1598,7 @@ namespace OfficeChat {
             var selfRow=liveComposerRoster.FirstOrDefault(r=>Detail(r,"id")==Detail(data,"self_id"));
             if (selfRow!=null) UpdateSelfIdentity(Detail(selfRow,"name"),Detail(selfRow,"color"));
             rosterSelfId=Detail(data,"self_id");
+            UpdateAiStats();
             UpdateComposerRoster();
             RefreshAvatarActivity();
         }

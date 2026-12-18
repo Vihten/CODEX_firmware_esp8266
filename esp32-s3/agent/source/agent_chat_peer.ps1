@@ -69,6 +69,7 @@ public sealed class PeerWireV1 : IDisposable {
         public string contact_utc, agent_version, last_error;
         public bool? file_capable, file2_capable;
         public bool online, ai_working;
+        public string ai_stats = "";
     }
     // Diagnostics only. Claimed fields of rejected beacons are unverified and never
     // influence trust, routing or delivery.
@@ -170,6 +171,8 @@ public sealed class PeerWireV1 : IDisposable {
         public bool SignalsSupported;
         public DateTime NextSignalProbe;
         public long InfoStamp, AvatarStamp, AiStamp;
+        public string AiStats = "", SentStats;
+        public long StatsStamp, StatsSupportedUntil, NextStats, RefreshStats;
         public long AiUntil; // Local monotonic milliseconds. Zero means idle.
         public string AvatarStyle, AvatarPalette;
     }
@@ -388,11 +391,71 @@ public sealed class PeerWireV1 : IDisposable {
     volatile bool localAiWorking;
     public void SetAiWorking(bool working) { localAiWorking = working; }
 
+    volatile string localStats;
+    Task statsSend;
+    long nextStatsCheck;
+
+    static bool ValidStats(string payload) {
+        if (String.IsNullOrEmpty(payload) || payload.Length>148) return false;
+        string[] fields=payload.Split(',');
+        if (fields.Length!=8) return false;
+        DateTime monday;
+        if (fields[0]!="-1" && (!DateTime.TryParseExact(fields[0],"yyyyMMdd",CultureInfo.InvariantCulture,
+                DateTimeStyles.None,out monday) || monday.DayOfWeek!=DayOfWeek.Monday)) return false;
+        for (int i=0;i<fields.Length;i++) {
+            if (fields[i]=="-1") continue;
+            long value;
+            if (fields[i].Length>19 || !Regex.IsMatch(fields[i],@"\A[0-9]+\z") ||
+                !Int64.TryParse(fields[i],NumberStyles.None,CultureInfo.InvariantCulture,out value) ||
+                ((i==5 || i==6) && value>100) || (i==7 && value>253402300799L)) return false;
+        }
+        return true;
+    }
+    public void SetAiStats(string payload) {
+        Require(String.IsNullOrEmpty(payload) || ValidStats(payload),"Invalid AI statistics");
+        localStats=payload;
+    }
+
+    // Discovery only schedules work. Coalesce updates and keep one short TLS send in flight.
+    void TrySendStats() {
+        string payload=localStats;
+        long now=aiClock.ElapsedMilliseconds;
+        if (String.IsNullOrEmpty(payload) || now<nextStatsCheck || (statsSend!=null && !statsSend.IsCompleted)) return;
+        nextStatsCheck=now+500;
+        string peer;
+        Binding b;
+        lock (gate) {
+            var candidate=trust.Where(x=>x.Value.StatsSupportedUntil>now && x.Value.NextStats<=now &&
+                (x.Value.SentStats!=payload || x.Value.RefreshStats<=now) && ReachableEndpoint(x.Key,x.Value)!=null)
+                .OrderBy(x=>x.Value.NextStats).FirstOrDefault();
+            b=candidate.Value;
+            if (b==null || stopped) return;
+            peer=candidate.Key;
+            b.NextStats=now+15000;
+        }
+        statsSend=Task.Run(()=>{
+            try {
+                IPAddress target;
+                Exchange(peer,Guid.NewGuid().ToString(),payload,out target,"AI_STATS1",null,b.Pin,2000);
+                lock (gate) {
+                    b.SentStats=payload;
+                    b.RefreshStats=aiClock.ElapsedMilliseconds+120000;
+                }
+            } catch (IOException) { }
+              catch (SocketException) { }
+              catch (System.ComponentModel.Win32Exception) { }
+              catch (AuthenticationException) { }
+              catch (ObjectDisposedException) { }
+              catch (InvalidDataException) { }
+        });
+    }
+
     public Row[] Roster() {
         lock (gate) return trust.Select(x => {
             Location loc = Find(x.Key,x.Value);
             return new Row {id=x.Key, name=x.Value.Name, pin=x.Value.Pin,
             certificate_key=loc == null ? null : loc.CertificateKey, certificate_expires=loc == null ? 0 : loc.CertificateExpires,
+            ai_stats=x.Value.AiStats,
             ai_working=x.Value.AiUntil>aiClock.ElapsedMilliseconds,
             avatar_style=x.Value.AvatarStyle, avatar_palette=x.Value.AvatarPalette,
             contact_utc=x.Value.Contact, agent_version=x.Value.Release, file_capable=x.Value.Files, file2_capable=x.Value.Files2, last_error=x.Value.LastError,
@@ -457,8 +520,9 @@ public sealed class PeerWireV1 : IDisposable {
         bool info = p.Length == 9 && ValidRelease(p[6]) && (p[7] == "FILE2" || p[7] == "FILE1" || p[7] == "NONE");
         bool avatar = p.Length == 10 && p[6] == "AVATAR1" && ValidAvatar(p[7],p[8]);
         bool ai = p.Length == 9 && p[6] == "AI1" && (p[7] == "ACTIVE" || p[7] == "IDLE");
+        bool statsCap = p.Length == 8 && p[6] == "STATS1";
         bool recovery = p.Length == 10 && p[6] == "REC1";
-        if ((!info && !avatar && !ai && !recovery && p.Length != 7) || p[0] != Version) return;
+        if ((!info && !avatar && !ai && !statsCap && !recovery && p.Length != 7) || p[0] != Version) return;
         if (p[1] == id) return;
         if (!LocalPeer(source.Address)) {
             NoteBeacon(p, source.Address, "outside-lan", "source is not a host in this PC's LAN subnet");
@@ -488,9 +552,10 @@ public sealed class PeerWireV1 : IDisposable {
             bool terminal = p[4][0] == '+';
             lock (gate) {
                 Location old;
-                if (info || avatar || ai) {
+                if (info || avatar || ai || statsCap) {
                     Binding b;
-                    if (!trust.TryGetValue(p[1],out b) || b.Name != displayName || b.Pin != pin || stamp <= (ai ? b.AiStamp : avatar ? b.AvatarStamp : b.InfoStamp)) return;
+                    if (!trust.TryGetValue(p[1],out b) || b.Name != displayName || b.Pin != pin ||
+                        stamp <= (statsCap ? b.StatsStamp : ai ? b.AiStamp : avatar ? b.AvatarStamp : b.InfoStamp)) return;
                 } else if (!recovery && locations.TryGetValue(pin,out old) && stamp <= old.Stamp) return;
             }
             using (var key = remote.GetRSAPublicKey()) {
@@ -502,6 +567,16 @@ public sealed class PeerWireV1 : IDisposable {
                     NoteBeacon(p, source.Address, "bad-signature");
                     return;
                 }
+            }
+            if (statsCap) {
+                lock (gate) {
+                    Binding b;
+                    if (trust.TryGetValue(p[1],out b) && b.Pin==pin && b.Name==displayName && stamp>b.StatsStamp) {
+                        b.StatsStamp=stamp;
+                        b.StatsSupportedUntil=aiClock.ElapsedMilliseconds+40000;
+                    }
+                }
+                return;
             }
             if (recovery) { AcceptRecovery(p,displayName,remote,pin,source.Address,stamp); return; }
             // RSA public-key bytes are independent of the enclosing certificate.
@@ -675,7 +750,7 @@ public sealed class PeerWireV1 : IDisposable {
     }
     void Discover() {
         var clock = Stopwatch.StartNew();
-        long next = 0, nextDirect = 0, nextAi = 0, earliestAi = 0;
+        long next = 0, nextDirect = 0, nextAi = 0, earliestAi = 0, nextStatsCap = 0;
         bool lastAiWorking = false;
         var buffer = new byte[4097];
         while (!stopped) {
@@ -709,6 +784,7 @@ public sealed class PeerWireV1 : IDisposable {
                     }
                 }
                 TryReconnect();
+                TrySendStats();
                 bool working = localAiWorking;
                 long elapsed = clock.ElapsedMilliseconds;
                 if (elapsed >= nextAi || (working != lastAiWorking && elapsed >= earliestAi)) {
@@ -720,6 +796,12 @@ public sealed class PeerWireV1 : IDisposable {
                     if (peers.Length!=0) {
                         byte[] activity=SignedBeacon(false,working ? "|AI1|ACTIVE" : "|AI1|IDLE");
                         foreach (var ip in peers) Announce(activity,ip);
+                        // Fixed capability only, independent of whether any usage has been measured.
+                        if (elapsed>=nextStatsCap) {
+                            nextStatsCap=elapsed+12000;
+                            byte[] capability=SignedBeacon(false,"|STATS1");
+                            foreach (var ip in peers) Announce(capability,ip);
+                        }
                     }
                 }
                 if (!udp.Client.Poll(250000,SelectMode.SelectRead)) continue;
@@ -759,6 +841,7 @@ public sealed class PeerWireV1 : IDisposable {
                     reconnectEndpoint:endpoint,reconnectBinding:binding);
             } catch (IOException) { }
               catch (SocketException) { }
+              catch (System.ComponentModel.Win32Exception) { }
               catch (AuthenticationException) { }
               catch (ObjectDisposedException) { }
               catch (InvalidDataException) { }
@@ -1479,6 +1562,16 @@ public sealed class PeerWireV1 : IDisposable {
                 else Frame(tls,Version,"GIPHY_CONFIG1_ACK",id,sender,p[4],key);
                 return;
             }
+            if (p[1]=="AI_STATS1") {
+                Require(p.Length==6 && ValidStats(p[5]),"Invalid AI statistics");
+                CheckUuid(p[4]);
+                lock (gate) {
+                    AssertBinding(sender,Fingerprint(tls.RemoteCertificate));
+                    trust[sender].AiStats=p[5];
+                }
+                Frame(tls,Version,"AI_STATS1_ACK",id,sender,p[4]);
+                return;
+            }
             if (p[1]=="INFO1" || p[1]=="INFO2") {
                 Guid request;
                 Require(p.Length==6 && Guid.TryParseExact(p[4],"D",out request),"Invalid diagnostic query");
@@ -1845,6 +1938,13 @@ public sealed class PeerWireV1 : IDisposable {
                         string pin = Fingerprint(tls.RemoteCertificate);
                         lock (gate) AssertBinding(recipient,pin);
                         Require(selectedPin==null || selectedPin==pin,"Selected peer certificate changed");
+                        if (op=="AI_STATS1") {
+                            Require(selectedPin!=null && ValidStats(body),"Invalid AI statistics");
+                            Frame(tls,Version,op,id,recipient,uuid,body);
+                            var reply=ReadFrame(tls);
+                            Require(reply.SequenceEqual(new[]{Version,op+"_ACK",recipient,id,uuid}),"Invalid AI statistics receipt");
+                            return uuid;
+                        }
                         if (op=="GIPHY_CONFIG1" || op=="GIPHY_CONFIG2") {
                             Require(selectedPin!=null,"GIF configuration requires a pinned source");
                             bool status=op=="GIPHY_CONFIG2";
@@ -2628,6 +2728,7 @@ public sealed class PeerWireV1 : IDisposable {
         if (typingWorker!=null && typingWorker.IsAlive) typingWorker.Join();
         if (readWorker!=null && readWorker.IsAlive) readWorker.Join();
         if (discovery != null && discovery.IsAlive) discovery.Join();
+        if (statsSend != null) statsSend.GetAwaiter().GetResult();
         if (reconnect != null) reconnect.GetAwaiter().GetResult();
     }
 }

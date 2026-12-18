@@ -501,7 +501,7 @@ function Start-WeeklyTokenScan($Scanner, [string]$HelperPath, [string]$SessionsR
                 $Cache.Path = $StatePath
                 $Cache.Hash = $hash
             }
-            [pscustomobject]@{ Daily = @($state.Days.Values | Sort-Object Day -Descending | ForEach-Object { $_.Clone() }); ReportIdentity = $state.ReportIdentity }
+            New-ClaudeTokenSnapshot $state $Now
             return
         }
         Invoke-CodexTokenScan $Cache $SessionsRoot $StatePath $Now $ReportIdentity
@@ -884,7 +884,7 @@ $script:ClaudeTokenSliceBytes = 1MB
 $script:ClaudeTokenScanBytes = 8MB
 $script:ClaudeTokenScanFiles = 128
 
-function Test-ClaudeTokenInteger($Value, [long]$Maximum = [long]::MaxValue) {
+function Test-StatsInteger($Value, [long]$Maximum = [long]::MaxValue) {
     return (($Value -is [int] -or $Value -is [long]) -and $Value -ge 0 -and $Value -le $Maximum)
 }
 
@@ -899,11 +899,15 @@ function Read-ClaudeDailyTokenState([string]$Path) {
         if ($state.Version -ne 1 -or $state.Files -isnot [hashtable] -or $state.Evidence -isnot [hashtable] -or
             $state.LastPath -isnot [string] -or $state.Files.Count -gt $script:ClaudeTokenFileLimit -or
             $state.Evidence.Count -gt $script:ClaudeTokenEvidenceLimit) { throw 'Invalid Claude token checkpoint' }
+        if ($state.ContainsKey('ArchivedTokens') -or $state.ContainsKey('ArchivedThrough')) {
+            if (-not (Test-StatsInteger $state.ArchivedTokens) -or
+                -not (Test-DailyTokenDate $state.ArchivedThrough)) { throw 'Invalid Claude archive' }
+        }
         foreach ($cursor in $state.Files.Values) {
-            if ($cursor -isnot [hashtable] -or -not (Test-ClaudeTokenInteger $cursor.Offset) -or
-                -not (Test-ClaudeTokenInteger $cursor.Length) -or $cursor.Length -lt $cursor.Offset -or
-                -not (Test-ClaudeTokenInteger $cursor.Created ([DateTime]::MaxValue.Ticks)) -or
-                -not (Test-ClaudeTokenInteger $cursor.Written ([DateTime]::MaxValue.Ticks)) -or
+            if ($cursor -isnot [hashtable] -or -not (Test-StatsInteger $cursor.Offset) -or
+                -not (Test-StatsInteger $cursor.Length) -or $cursor.Length -lt $cursor.Offset -or
+                -not (Test-StatsInteger $cursor.Created ([DateTime]::MaxValue.Ticks)) -or
+                -not (Test-StatsInteger $cursor.Written ([DateTime]::MaxValue.Ticks)) -or
                 $cursor.Complete -isnot [bool] -or $cursor.Discard -isnot [bool] -or
                 $cursor.Anchor -isnot [string] -or $cursor.Anchor -cnotmatch '\A(?:[A-Za-z0-9+/]{43}=)?\z' -or
                 (($cursor.Offset -eq 0) -ne ($cursor.Anchor.Length -eq 0))) { throw 'Invalid Claude token cursor' }
@@ -911,8 +915,8 @@ function Read-ClaudeDailyTokenState([string]$Path) {
         foreach ($key in $state.Evidence.Keys) {
             $entry = $state.Evidence[$key]
             if ($key -cnotmatch '\A[a-f0-9]{64}\z' -or $entry -isnot [hashtable] -or
-                -not (Test-ClaudeTokenInteger $entry.At ([DateTime]::MaxValue.Ticks)) -or
-                -not (Test-ClaudeTokenInteger $entry.Tokens $script:WeeklyTokenMaximum)) { throw 'Invalid Claude token evidence' }
+                -not (Test-StatsInteger $entry.At ([DateTime]::MaxValue.Ticks)) -or
+                -not (Test-StatsInteger $entry.Tokens $script:WeeklyTokenMaximum)) { throw 'Invalid Claude token evidence' }
         }
         return $state
     }
@@ -985,7 +989,7 @@ function ConvertFrom-ClaudeTokenLine([string]$Line, [DateTimeOffset]$Now, [strin
     foreach ($name in @('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')) {
         $raw = Get-DailyTokenField $usage $name
         if ($null -eq $raw -and $name.StartsWith('cache_')) { continue }
-        if (-not (Test-ClaudeTokenInteger $raw $script:WeeklyTokenMaximum)) { return }
+        if (-not (Test-StatsInteger $raw $script:WeeklyTokenMaximum)) { return }
         $count = [long]$raw
         if ($tokens -gt $script:WeeklyTokenMaximum - $count) { throw 'Claude message token total overflow' }
         $tokens += $count
@@ -1048,6 +1052,27 @@ function Read-ClaudeTokenSlice([IO.FileInfo]$File, $Cursor, [byte[]]$Buffer, [in
     finally { $stream.Dispose() }
 }
 
+# Observed local lifetime starts with the retained V1 rows. History already
+# pruned before upgrade is unknowable. Recompute the open window on each
+# commit so deduplication and date corrections never inflate lifetime.
+function New-ClaudeTokenSnapshot($State, [DateTimeOffset]$Now) {
+    $week = Get-TokenWeek $Now
+    $weekly = [decimal]0
+    $lifetime = [decimal]$State['ArchivedTokens']
+    foreach ($row in $State.Days.Values) {
+        $lifetime += [decimal]$row.Tokens
+        if ($row.Day -cge $week) { $weekly += [decimal]$row.Tokens }
+    }
+    $known = $State.Days.Count -gt 0 -or $lifetime -gt 0
+    [pscustomobject]@{
+        Daily = @($State.Days.Values | Sort-Object Day -Descending | ForEach-Object { $_.Clone() })
+        ReportIdentity = $State.ReportIdentity
+        Week = $week
+        Total = if ($known -and $weekly -le [long]::MaxValue) { [long]$weekly } else { -1 }
+        LifetimeTotal = if ($known -and $lifetime -le [long]::MaxValue) { [long]$lifetime } else { -1 }
+    }
+}
+
 function Update-ClaudeDailyTokenState($State, [string]$Root, [DateTimeOffset]$Now, [string]$ReportIdentity) {
     $local = [TimeZoneInfo]::ConvertTime($Now, $script:KyivTimeZone)
     $oldest = $local.Date.AddDays(-365).ToString('yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture)
@@ -1055,6 +1080,18 @@ function Update-ClaudeDailyTokenState($State, [string]$Root, [DateTimeOffset]$No
     $oldestTicks = [TimeZoneInfo]::ConvertTimeToUtc($local.Date.AddDays(-365), $script:KyivTimeZone).Ticks
     $changed = $false
     $lastPath = $State.LastPath
+    # Archive only committed dates leaving retention, atomically with eviction.
+    # Refuse to reopen an archived date after a system clock rollback.
+    $through = $State['ArchivedThrough']
+    if ($through -and $through -cge $oldest) { throw 'Claude retention overlaps archived dates' }
+    foreach ($row in $State.Days.Values) {
+        if ($row.Day -cge $oldest) { continue }
+        if ($through -and $row.Day -cle $through) { throw 'Duplicate archived Claude date' }
+        $sum = [decimal]$State['ArchivedTokens'] + [decimal]$row.Tokens
+        if ($sum -gt [long]::MaxValue) { throw 'Claude archive overflow' }
+        $State.ArchivedTokens = [long]$sum
+        $State.ArchivedThrough = $local.Date.AddDays(-366).ToString('yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture)
+    }
     foreach ($key in @($State.Evidence.Keys)) {
         if ($State.Evidence[$key].At -lt $oldestTicks) {
             $State.Evidence.Remove($key)

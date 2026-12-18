@@ -7,6 +7,19 @@ function Check($Actual, $Expected, [string]$Label) {
     if ($Actual -cne $Expected) { throw "$Label expected=$Expected actual=$Actual" }
 }
 
+# Load only producer functions, never start the agent or poll credentials.
+$parseErrors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $PSScriptRoot 'codex_lan_agent.ps1'), [ref]$null, [ref]$parseErrors)
+if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+foreach ($name in @('New-ChatAiStatsPayload', 'Test-ClaudeQuotaFresh')) {
+    $definition = $ast.Find({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+function Get-AccountFingerprint($Value) { return 'fixture' }
+
 function New-Observation([string]$Id, [string]$At, [long]$Output = 3, [string]$Type = 'assistant') {
     return (@{ type = $Type; timestamp = $At; uuid = [guid]::NewGuid().ToString(); requestId = 'shared-request';
         message = @{ id = $Id; model = 'test-model'; usage = @{ input_tokens = 2; output_tokens = $Output;
@@ -55,12 +68,35 @@ try {
     [IO.File]::WriteAllText($fork, "$copy`n")
     [IO.File]::WriteAllText($agent, ((New-Observation 'msg_first' $afterMidnight) + "`n"))
 
+    $empty = New-ClaudeTokenSnapshot (Read-ClaudeDailyTokenState $checkpoint) $now
+    Check $empty.Total -1 'No observed Claude week'
+    Check $empty.LifetimeTotal -1 'No observed Claude lifetime'
     $result = Wait-ClaudeScan $now
     Check $result.Daily.Count 2 'Two Kyiv days observed'
     Check $result.Daily[0].Day '20260706' 'Summer Kyiv midnight'
     Check $result.Daily[0].Tokens 17L 'Subagent counted, incomplete and future lines withheld'
     Check $result.Daily[1].Day '20260705' 'Fork attributed to first date'
     Check $result.Daily[1].Tokens 27L 'Largest full usage snapshot, cache fields counted once'
+    $epoch = $now.ToUnixTimeSeconds()
+    $id = $result.ReportIdentity
+    $codex = @{ Week = '20260706'; Total = 0L; LifetimeTotal = 5000000000L; ReportIdentity = $id }
+    $cq = @{ FetchedAt = $now; ResetEpoch = $epoch + 600 }
+    $aq = @{ FetchedAt = $now; ResetAt = $now.AddHours(1); Fingerprint = 'fixture'; Remaining = 93 }
+    $wire = New-ChatAiStatsPayload $codex $result $id $cq 0 $aq $now
+    Check ($wire -is [string]) $true 'One string'
+    Check $wire "20260706,0,17,5000000000,44,0,93,$epoch" 'Kyiv Monday, full committed totals and real zeros'
+    Check (New-ChatAiStatsPayload $null $null $id $null $null $null $now) "20260706,-1,-1,-1,-1,-1,-1,$epoch" 'Unknown at startup'
+    Check (New-ChatAiStatsPayload $codex $result 'other' $cq 73 $aq $now.AddSeconds(90)) `
+        "20260706,-1,-1,-1,-1,-1,-1,$($epoch + 90)" 'Wrong identity and stale quotas'
+    $oversize = $codex.Clone()
+    $oversize.LifetimeTotal = 10000000000000000L
+    Check (New-ChatAiStatsPayload $oversize $null $id $cq 100 $null $now) `
+        "20260706,0,-1,-1,-1,100,-1,$epoch" 'Oversized count cannot invalidate the entire packet'
+    $cq.ResetEpoch = $epoch
+    $aq.ResetAt = $now
+    Check (New-ChatAiStatsPayload $null $result $id $cq 73 $aq $now) "20260706,-1,17,-1,44,-1,-1,$epoch" 'Expired resets'
+    Check (New-ChatAiStatsPayload $codex $result $id $null $null $null $now.AddDays(7)) `
+        "20260713,-1,-1,5000000000,44,-1,-1,$($epoch + 604800)" 'Rollover awaits new weekly commit'
     $revision = $result.Daily[0].Revision
     $saved = Read-ClaudeDailyTokenState $checkpoint
     Check $saved.Days['20260706'].Revision $revision 'Worker returns durable revision'
@@ -114,6 +150,7 @@ try {
     Check $result.Daily[2].Tokens 0L 'A day that loses all usage emits a zero correction'
     Check $result.Daily[3].Tokens 17L 'Newest evidence places usage on the true earliest date'
 
+    Check $result.LifetimeTotal 112L 'Moving evidence across dates does not inflate lifetime'
     $overflow = Join-Path $project 'overflow.jsonl'
     $committedBytes = [IO.File]::ReadAllText($checkpoint)
     [IO.File]::WriteAllText($overflow, (New-Observation 'msg_overflow' $afterMidnight 9007199254740991L) + "`n")
@@ -126,6 +163,21 @@ try {
     $result = Wait-ClaudeScan $now.AddDays(367)
     Check $result.Daily.Count 0 'Evict dates and dedup evidence outside 366 days'
     Check (Read-ClaudeDailyTokenState $checkpoint).Evidence.Count 0 'Old evidence pruned'
+
+    Check $result.LifetimeTotal 112L 'Lifetime survives eviction'
+    Check (Read-ClaudeDailyTokenState $checkpoint).ArchivedTokens 112L 'Expired rows committed once'
+    $scanner.Cache.Clear()
+    $result = Wait-ClaudeScan $now.AddDays(368)
+    Check $result.LifetimeTotal 112L 'Reload does not double-count archive'
+    Check $result.Total 0L 'Known history with no current week usage'
+    $nextYear = $now.AddDays(368)
+    [IO.File]::AppendAllText($main, "`n" + (New-Observation 'msg_next' $nextYear.ToString('o')) + "`n")
+    $result = Wait-ClaudeScan $nextYear
+    Check $result.Total 17L 'Only new usage belongs to current week'
+    Check $result.LifetimeTotal 129L 'Lifetime combines archive and current rows'
+    $failed = $false
+    try { [void](Wait-ClaudeScan $now) } catch { $failed = $_.Exception.Message -match 'overlaps archived' }
+    Check $failed $true 'Clock rollback cannot replay archived dates'
 
     [IO.File]::WriteAllText($checkpoint, '{"Version":1}')
     $failed = $false

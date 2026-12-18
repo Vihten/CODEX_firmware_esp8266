@@ -36,6 +36,9 @@ if ([string]::IsNullOrWhiteSpace($TokenStatePath)) {
     $TokenStatePath = Join-Path $PSScriptRoot 'weekly-token-state.json'
 }
 $weeklyTokens = $null
+$claudeStats = $null
+$codexStatsQuota = $null
+$nextAiStats = [DateTimeOffset]::MinValue
 $nextTokenScan = [DateTime]::MinValue
 $weeklyTokensReady = $false
 $codexDailyTokens = $null
@@ -247,6 +250,7 @@ function Get-RemainingPercent {
     $script:remainingPercent = -1
     $script:quotaFingerprint = '00000000'
     $script:codexResetQuota = $null
+    $script:codexStatsQuota = $null
     if ([DateTime]::UtcNow -lt $script:limitServerRetryAt) { return -1 }
     try {
         if ($null -eq $script:limitServer) {
@@ -320,6 +324,7 @@ function Get-RemainingPercent {
                 $used = [double]$window.usedPercent
                 if ($null -eq $maximumUsed -or $used -gt $maximumUsed) {
                     $maximumUsed = $used
+                    $limitingWindow = $window
                 }
                 # Prefer an explicit five-hour window. Some Codex accounts
                 # only expose a weekly window, which has its own observed reset.
@@ -345,6 +350,13 @@ function Get-RemainingPercent {
         if ($null -eq $reset) { $reset = $resetWindow.reset_at }
         if ($AccountFingerprint -ieq (Get-AccountFingerprint 'marketing@tiras.ua')) {
             $script:codexResetQuota = @{ Fingerprint=$script:quotaFingerprint; ResetEpoch=$reset; FetchedAt=$observedAt }
+        }
+        # The limiting window can differ from the preferred reset display.
+        if ($AccountFingerprint -ieq (Get-AccountFingerprint 'marketing@tiras.ua') -and $maximumUsed -ge 0 -and $maximumUsed -le 100) {
+            $expires = $limitingWindow.resetsAt
+            if ($null -eq $expires) { $expires = $limitingWindow.resets_at }
+            if ($null -eq $expires) { $expires = $limitingWindow.reset_at }
+            $script:codexStatsQuota = @{ FetchedAt = $observedAt; ResetEpoch = $expires }
         }
         return [Math]::Round($remaining, 2)
     }
@@ -1201,6 +1213,35 @@ function Test-ClaudeQuotaFresh($Quota, [DateTimeOffset]$Now = [DateTimeOffset]::
     return $Quota.ResetAt -is [DateTimeOffset] -and $Quota.ResetAt -gt $Now
 }
 
+function New-ChatAiStatsPayload($Codex, $Claude, [string]$Identity, $CodexQuota, $Remaining, $ClaudeQuota,
+    [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow) {
+    $week = Get-TokenWeek $Now
+    $epoch = $Now.ToUnixTimeSeconds()
+    $fields = [long[]]@([long]$week, -1, -1, -1, -1, -1, -1, $epoch)
+    $counterMax = 9007199254740991L # Same exact integer range as the chat renderer.
+    $index = 0
+    foreach ($snapshot in @($Codex, $Claude)) {
+        ++$index
+        if ($null -eq $snapshot -or $snapshot.ReportIdentity -cne $Identity) { continue }
+        if ($snapshot.Week -ceq $week -and (Test-StatsInteger $snapshot.Total $counterMax)) {
+            $fields[$index] = $snapshot.Total
+        }
+        if (Test-StatsInteger $snapshot.LifetimeTotal $counterMax) { $fields[$index + 2] = $snapshot.LifetimeTotal }
+    }
+    if ($null -ne $CodexQuota -and $CodexQuota.FetchedAt -is [DateTimeOffset] -and
+        $CodexQuota.FetchedAt -le $Now -and ($Now - $CodexQuota.FetchedAt).TotalSeconds -lt 90 -and
+        (Test-StatsInteger $Remaining 100)) {
+        $reset = $CodexQuota.ResetEpoch
+        if ($null -eq $reset -or ([string]$reset -cmatch '\A[0-9]{10}\z' -and [long]$reset -gt $epoch)) {
+            $fields[5] = $Remaining
+        }
+    }
+    if ((Test-ClaudeQuotaFresh $ClaudeQuota $Now) -and (Test-StatsInteger $ClaudeQuota.Remaining 100)) {
+        $fields[6] = $ClaudeQuota.Remaining
+    }
+    return ($fields -join ',')
+}
+
 function New-ClaudeQuotaPoller {
     @{ Worker = $null; Pending = $null; Stopping = $null; Started = [DateTimeOffset]::MinValue
         NextPoll = [DateTimeOffset]::MinValue; Failures = 0; Quota = $null; VerifiedProfile = $null; PollSeconds = 60
@@ -1835,6 +1876,7 @@ try {
         try {
             $committed = Receive-WeeklyTokenScan $claudeDailyScanner
             if ($null -ne $committed) {
+                $claudeStats = $committed
                 $claudeDailyTokens = Update-DailyReplay $claudeDailyTokens $committed.Daily $committed.ReportIdentity 28 ([DateTimeOffset]$now)
             }
             if ($null -eq $claudeDailyScanner.Pending -and $now -ge $nextClaudeDailyScan) {
@@ -1844,6 +1886,7 @@ try {
         }
         catch {
             $claudeDailyTokens = $null
+            $claudeStats = $null
             Write-AgentStatus "Claude daily token checkpoint unavailable; retrying: $($_.Exception.Message)"
         }
         if (-not $DisableLimitPolling -and $now -ge $nextLimitPoll) {
@@ -1868,6 +1911,18 @@ try {
 
         $activity = Get-CurrentActivity
         if ($chatSession) { Set-ChatCometActivity $chatSession ($activity -gt 0) }
+        $measured = [DateTimeOffset]::UtcNow
+        if ($chatSession -and $measured -ge $nextAiStats) {
+            $nextAiStats = $measured.AddSeconds(15)
+            try {
+                $payload = New-ChatAiStatsPayload $weeklyTokens $claudeStats $reportIdentity $codexStatsQuota `
+                    $remainingPercent $claudePoller.Quota $measured
+                Set-ChatAiStats $chatSession $payload
+            } catch {
+                $nextAiStats = $measured.AddSeconds(30)
+                Write-AgentStatus 'Chat AI stats unavailable; retrying in 30 seconds.'
+            }
+        }
         Send-Heartbeat
         Read-DirectAcknowledgements
         Recover-DirectController

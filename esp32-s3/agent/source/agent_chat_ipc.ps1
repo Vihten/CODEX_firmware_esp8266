@@ -582,13 +582,40 @@ function Set-ChatCometActivity($Session,[bool]$Working) {
     } else { 0L }
 }
 
+# Only aggregate counters and quota percentages cross the worker boundary.
+function Set-ChatAiStats($Session,[string]$Payload) {
+    if ($Session -and $Session.Transport) { $Session.Transport.AiStats = $Payload }
+}
+
+function Test-ChatStatsFormat($Value) {
+    return ($Value -is [string] -and $Value.Length -le 136 -and
+        $Value -cmatch '\A[0-9]{8}(?:,(?:-1|[0-9]{1,16})){4}(?:,(?:-1|[0-9]{1,2}|100)){2},[0-9]{10}\z')
+}
+
 function Publish-ChatRoster($Root,$Context,$EndpointPath) {
     $Context.Online = @{}
     $working = [long]$Context.Transport.AiWorkingUntil -gt [Diagnostics.Stopwatch]::GetTimestamp()
     $rows = @([ordered]@{id=$Context.Client;name=$Context.Name;online=$true})
+    $stats = $Context.Transport.AiStats
+    if (Test-ChatStatsFormat $stats) { $rows[0].ai_stats = $stats } else { $stats = '' }
+    # Retain the last authenticated sample for offline peers across a restart.
+    if (!$Context.StatsCache) {
+        $Context.StatsCache = @{}
+        try {
+            $previous = Read-ChatObject ([IO.Path]::Combine($Root,'roster.json')) 65536
+            if ($previous.self_id -ceq $Context.Client -and $previous.self_fingerprint -ceq $Context.Peer.Pin) {
+                foreach ($entry in $previous.agents) {
+                    if ($entry.trusted -and (Test-ChatStatsFormat $entry.ai_stats)) {
+                        $Context.StatsCache[$entry.id] = @{pin=$entry.fingerprint;data=$entry.ai_stats}
+                    }
+                }
+            }
+        } catch { }
+    }
     $candidates = @()
     $replacements = @()
     if ($Context.Peer) {
+        if ($Context.Peer.PSObject.Methods['SetAiStats']) { $Context.Peer.SetAiStats($stats) }
         if ($Context.Peer.PSObject.Methods['SetAiWorking']) { $Context.Peer.SetAiWorking($working) }
         if ($Context.Peer.PSObject.Methods['SetAvatar']) {
             $profile = $null
@@ -629,6 +656,13 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
                     }
                 }
                 $sameIdentity = $peer.pin -ceq $binding.fingerprint -and $peer.name -ceq $binding.name
+                if ($sameIdentity -and !$row.key_changed) {
+                    if (Test-ChatStatsFormat $peer.ai_stats) {
+                        $Context.StatsCache[$peer.id] = @{pin=$peer.pin;data=$peer.ai_stats}
+                    }
+                    $lastStats = $Context.StatsCache[$peer.id]
+                    if ($lastStats -and $lastStats.pin -ceq $peer.pin) { $row.ai_stats=$lastStats.data }
+                } else { $Context.StatsCache.Remove($peer.id) }
                 $row.ai_working = $sameIdentity -and $peer.online -is [bool] -and $peer.online -and
                     $peer.ai_working -is [bool] -and $peer.ai_working
                 if ($sameIdentity -and $peer.avatar_style -is [string]) {

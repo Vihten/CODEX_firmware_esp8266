@@ -85,6 +85,7 @@ namespace OfficeChat {
                 button.Padding=new Thickness(6);
             }
             var desk=new MapDesk {Name=name,Button=button,Label=label,Detail=detail,Avatar=avatar};
+            if (!board) AttachAiStatsTip(desk);
             mapDesks.Add(desk);
             Grid.SetColumn(button,col); Grid.SetRow(button,row);
             Grid.SetColumnSpan(button,width); Grid.SetRowSpan(button,height);

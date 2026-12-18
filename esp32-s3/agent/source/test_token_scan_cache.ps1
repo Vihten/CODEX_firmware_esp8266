@@ -65,3 +65,31 @@ try {
     [void](Invoke-TestScan A 41)
     'Token scanner cache tests passed'
 } finally { Stop-WeeklyTokenScanner $scanner }
+
+# Verify the on-disk contract independently of the scanner's simulated saves.
+$checkpoint = Join-Path $env:TEMP ('token-codec-'+[guid]::NewGuid()+'.json')
+try {
+    if ($PSVersionTable.PSEdition -eq 'Desktop' -and !(Enable-TokenCheckpointCodec)) { throw 'Codec missing' }
+    $state = New-WeeklyTokenState '20261214'
+    $state.ReportIdentity = "test ' & < > `"n"
+    $state.Events['test-key'] = $true
+    $state.Snapshots['1:2'] = @{ Source = 'C:\test\код.jsonl'; Family = 'x'; Ticks = 638123456789012345L }
+    $state.Files['file'] = @{ Offset = 4294967297L; Remainder = "a`nb"; Deferred = $false }
+    $state.DailyLedger = New-DailyTokenState
+    $cache = @{}
+    Save-WeeklyTokenState $state $checkpoint $cache
+    $legacy = Get-Content $checkpoint -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($legacy.Snapshots.'1:2'.Ticks -ne 638123456789012345L -or $legacy.ReportIdentity -cne $state.ReportIdentity) {
+        throw 'Legacy reader lost checkpoint precision or string escapes'
+    }
+    if ($cache.Hash -cne (Get-TokenCheckpointHash ([IO.File]::ReadAllBytes($checkpoint)))) { throw 'Wrong streamed digest' }
+    $round = Read-WeeklyTokenState $checkpoint '20261214'
+    if (!$round.Events.ContainsKey('test-key') -or $round.Files.file.Offset -ne 4294967297L -or
+        $round.Files.file.Remainder -cne "a`nb" -or $round.Snapshots['1:2'].Source -cne $state.Snapshots['1:2'].Source) {
+        throw 'Checkpoint round trip failed'
+    }
+    $round.Metadata = @{legacy=@('x','y')}
+    Save-WeeklyTokenState $round $checkpoint $cache
+    if ((Get-Content $checkpoint -Raw -Encoding UTF8 | ConvertFrom-Json).Metadata.legacy[1] -cne 'y') { throw 'Legacy metadata lost' }
+    'Checkpoint compatibility tests passed'
+} finally { [IO.File]::Delete($checkpoint) }

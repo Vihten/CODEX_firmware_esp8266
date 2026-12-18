@@ -371,6 +371,35 @@ try {
     Write-ChatObject "$MailboxRoot\failed\$legacyFileId.json" @{id=$legacyFileId;text='old';recipient_ids=@($peer.id);attachment=$incoming.attachment}
     $legacyRow=(Action ConversationSnapshot).messages | Where-Object id -ceq "sent-$legacyFileId"
     Check ($null -ne $legacyRow.attachment_size -and $legacyRow.attachment_size -eq 0) 'Outgoing legacy empty file size lost'
+    # Exercise cold parsing and cache reuse without a machine-dependent timing threshold.
+    $MailboxRoot = Join-Path $fixture 'bulk'
+    Initialize-ChatMailbox $MailboxRoot
+    Write-ChatObject "$MailboxRoot\roster.json" $roster
+    for ($i=0; $i -lt 100; $i++) {
+        $id = [guid]::NewGuid().ToString()
+        $json = '{"id":"' + $id + '","sender_id":"ABCD1234","sender_name":"Alex","text":"hello","peers":["board"],"targetNames":["stale"]}'
+        [IO.File]::WriteAllText("$MailboxRoot\seen\$id.json",$json)
+        $sentId = [guid]::NewGuid().ToString()
+        $json = '{"id":"' + $sentId + '","text":"reply","targets":[{"id":"ABCD1234","state":"delivered"}]}'
+        [IO.File]::WriteAllText("$MailboxRoot\deliveries\$sentId.json",$json)
+    }
+    $path = "$MailboxRoot\deliveries\$sentId.json"
+    $bytes = $chatUtf8.GetBytes($json)
+    $bytes[$json.IndexOf('reply')] = 255
+    [IO.File]::WriteAllBytes($path,$bytes)
+    $stamp = [IO.File]::GetLastWriteTimeUtc($path)
+    $cold = Get-WpfConversationSnapshot
+    Check ($cold.messages.Count -eq 199 -and !$script:wpfHistory.versions.ContainsKey($sentId)) 'Invalid UTF-8 cached or displayed'
+    $row = $script:wpfHistory.rows[$id]
+    Check ($row.conversation_id -ceq 'ABCD1234' -and $row.targetNames[0] -cne 'stale') 'Incoming metadata overrode resolved peer'
+    [IO.File]::WriteAllText($path,$json)
+    [IO.File]::SetLastWriteTimeUtc($path,$stamp)
+    $fixed = Get-WpfConversationSnapshot $cold.revision
+    Check ($fixed.delta -and $fixed.messages.Count -eq 1 -and $fixed.messages[0].id -ceq "sent-$sentId") 'Failed parse was not retried in isolation'
+    Check ([object]::ReferenceEquals($row,$script:wpfHistory.rows[$id])) 'Unchanged bulk row rebuilt'
+    $rejected = $false
+    try { $null = Read-JournalObject $path ($bytes.Length-1) } catch { $rejected = $_.Exception.Message -eq 'Mailbox record too large' }
+    Check $rejected 'Journal byte limit bypassed'
     'PASS dynamic pinned roster, persistent direct/group history, unread, toast routing, local file actions and legacy recovery'
 } finally {
     if ([IO.Directory]::Exists($fixture) -and [IO.Path]::GetDirectoryName($fixture) -ieq [IO.Path]::GetTempPath().TrimEnd('\') -and

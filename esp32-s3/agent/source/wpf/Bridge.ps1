@@ -13,6 +13,10 @@ function Get-WpfControllerEndpoint {
 # already transport canonical UUIDs unchanged, including attachment transfers.
 function Get-WpfConversationId([string]$id,$peers) {
     if ($id -cmatch '\A[0-9a-f]{8}-[0-9a-f]{4}-8a11-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z') { return 'all' }
+    if ($peers -is [array] -and $peers.Count -eq 1 -and $peers[0] -is [string]) {
+        if ($peers[0]) { return $peers[0] }
+        return 'board'
+    }
     $direct = @($peers | Where-Object { $_ -and $_ -cne 'board' } | Sort-Object -Unique)
     if ($direct.Count -gt 1) { return 'all' }
     if ($direct.Count) { return $direct[0] }
@@ -200,10 +204,10 @@ function ConvertTo-WpfDraft($value) {
 function Test-WpfPeerRead($messageId,$target) {
     if (!$messageId -or $messageId -cnotmatch $chatUuid -or $target.state -cne 'delivered' -or
         $target.id -cnotmatch '\A[0-9A-F]{8}\z' -or !(Test-PeerFingerprint $target.pin)) { return $false }
-    $path = Join-Path $MailboxRoot "peer-read/$messageId/$($target.id).json"
+    $path = [IO.Path]::Combine($MailboxRoot,"peer-read/$messageId/$($target.id).json")
     if (![IO.File]::Exists($path)) { return $false }
     try {
-        $receipt = Read-ChatObject $path 2048
+        $receipt = Read-JournalObject $path 2048
         $when = [DateTimeOffset]::MinValue
         return $receipt.messageId -is [string] -and $receipt.readerId -is [string] -and $receipt.readerPin -is [string] -and
             $receipt.messageId -ceq $messageId -and $receipt.readerId -ceq $target.id -and
@@ -212,15 +216,16 @@ function Test-WpfPeerRead($messageId,$target) {
 }
 
 function Get-WpfTargetRows($record) {
-    $retrySource = $false
-    if ($record.digest -and $record.id -cmatch $chatUuid -and @($record.targets | Where-Object { Test-ChatRetryState $_ }).Count) {
-        $retrySource = [IO.File]::Exists((Join-Path $MailboxRoot "outbox/$($record.id).json")) -or
-            [IO.File]::Exists((Join-Path $MailboxRoot "failed/$($record.id).json"))
-    }
+    $retrySource = $null
     foreach ($t in $record.targets) {
+        $retryable = $record.digest -and $record.id -cmatch $chatUuid -and (Test-ChatRetryState $t)
+        if ($retryable -and $null -eq $retrySource) {
+            $retrySource = [IO.File]::Exists([IO.Path]::Combine($MailboxRoot,"outbox/$($record.id).json")) -or
+                [IO.File]::Exists([IO.Path]::Combine($MailboxRoot,"failed/$($record.id).json"))
+        }
         @{id=$t.id;name=$(if ($t.name) {$t.name} else {$t.id});state=$t.state;read=(Test-WpfPeerRead $record.id $t);file_bytes=[long]$t.file_bytes
           file_total=$t.file_total;bytes_per_second=[double]$t.bytes_per_second;can_cancel=[bool]($record.items -and $t.state -ceq 'pending')
-          text_error=$t.text_error;file_error=$t.file_error;file_phase=$t.file_phase;can_retry=[bool]($retrySource -and (Test-ChatRetryState $t))}
+          text_error=$t.text_error;file_error=$t.file_error;file_phase=$t.file_phase;can_retry=[bool]($retryable -and $retrySource)}
     }
 }
 
@@ -793,13 +798,13 @@ function Get-WpfJournal([switch]$Unsorted) {
             }
         }
         $record = $null
-        $items = if (!$outgoing) { Get-WpfReceivedItems $m } else {
+        $items = if (!$outgoing) { if ($m.attachments) { Get-WpfReceivedItems $m } } else {
             $deliveryId = $m.id.Substring(5)
             $record = $batch.records[$deliveryId]
             # A roster rename may require a new presentation of an unchanged record.
             if (!$dirty[$deliveryId]) {
                 $journal = [IO.Path]::Combine($MailboxRoot,'deliveries',"$deliveryId.json")
-                if ([IO.File]::Exists($journal)) { $record = Read-ChatObject $journal 2MB }
+                if ([IO.File]::Exists($journal)) { $record = Read-JournalObject $journal 2MB }
             }
             if ($record -and $record.id -ceq $deliveryId) {
                 for ($i=0; $i -lt $record.items.Count; $i++) {
@@ -821,7 +826,7 @@ function Get-WpfJournal([switch]$Unsorted) {
                 }
             } else { $record = $null }
         }
-        $file = !$outgoing -and (Test-ChatAttachmentDescriptor $m.attachment)
+        $file = !$outgoing -and $null -ne $m.attachment -and (Test-ChatAttachmentDescriptor $m.attachment)
         $rawId = if ($outgoing) { $m.id.Substring(5) } else { $m.id }
         $received = [DateTimeOffset]$m.received
         if ($record -and $record.queued_ms -is [long] -and $record.queued_ms -ge 0) {
@@ -838,10 +843,10 @@ function Get-WpfJournal([switch]$Unsorted) {
         $targets = if ($outgoing) {
             if ($record) { Get-WpfTargetRows $record } else { Get-WpfTargetRows @{targets=$m.targets} }
         }
-        $recover = $outgoing -and !$record.digest -and [IO.File]::Exists((Join-Path $MailboxRoot "failed/$rawId.json"))
-        $row = @{id=$m.id;can_recover=[bool]$recover;conversation_id=$(if (!$outgoing -and (Test-ChatAnonymousText $m.text)) { 'anon' } else { Get-WpfConversationId $rawId $m.peers });outgoing=$outgoing;targets=@($targets | Where-Object {$_});sender_name=$m.sender_name;text=$m.text;received=$received.ToString('o');received_ms=$received.ToUnixTimeMilliseconds()
-          peers=@($m.peers);targetNames=@($m.targetNames);status=@($m.status | Where-Object {$_})
-          missingText=[bool]$m.missingText;unread=$unread.ContainsKey($m.id);has_file=[bool]($file -or (!$outgoing -and $items));items=@($items | Where-Object {$_})
+        $recover = $outgoing -and !$record.digest -and [IO.File]::Exists([IO.Path]::Combine($MailboxRoot,"failed/$rawId.json"))
+        $row = @{id=$m.id;can_recover=[bool]$recover;conversation_id=$(if (!$outgoing -and (Test-ChatAnonymousText $m.text)) { 'anon' } else { Get-WpfConversationId $rawId $m.peers });outgoing=$outgoing;targets=@(foreach ($value in $targets) { if ($value) { $value } });sender_name=$m.sender_name;text=$m.text;received=$received.ToString('o');received_ms=$received.ToUnixTimeMilliseconds()
+          peers=@($m.peers);targetNames=@($m.targetNames);status=@(foreach ($value in $m.status) { if ($value) { $value } })
+          missingText=[bool]$m.missingText;unread=$unread.ContainsKey($m.id);has_file=[bool]($file -or (!$outgoing -and $items));items=@(foreach ($value in $items) { if ($value) { $value } })
           attachment_size=$legacySize;attachment_name=$(if ($outgoing) {$m.attachment_name} elseif ($file) {$m.attachment.name})}
         $rows[$m.id]=$row
         $row

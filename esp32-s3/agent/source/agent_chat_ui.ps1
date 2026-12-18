@@ -845,7 +845,7 @@ $seats = @(
 )
 
 function Read-ChatJson($Path) {
-    [IO.File]::ReadAllText($Path,[Text.Encoding]::UTF8) | ConvertFrom-Json -ErrorAction Stop
+    ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Path,[Text.Encoding]::UTF8)) -ErrorAction Stop
 }
 
 function Initialize-Mailbox {
@@ -2586,9 +2586,10 @@ function Receive-Incoming {
 
 function Get-UnreadJournalIds {
     $ids = @{}
+    $readDir = [IO.Path]::Combine($MailboxRoot,'read')
     foreach ($folder in 'unread','inbox') {
         foreach ($f in (Get-ChildItem (Join-Path $MailboxRoot $folder) -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
-            if ($f.BaseName -notmatch $chatUuid -or [IO.File]::Exists((Join-Path $MailboxRoot "read/$($f.Name)"))) { continue }
+            if ($f.BaseName -notmatch $chatUuid -or [IO.File]::Exists([IO.Path]::Combine($readDir,$f.Name))) { continue }
             if ($folder -eq 'inbox') {
                 try { $m = Read-ChatJson $f.FullName } catch { continue }
                 if ($m.id -ne $f.BaseName -or !$m.sender_id -or !$m.sender_name -or $m.text -isnot [string]) { continue }
@@ -2619,16 +2620,38 @@ function Get-JournalMessages($files,$cache,$roster = (Get-TrustRoster)) {
     Resolve-JournalEntries $entries $roster
 }
 
+# Existing files only. Match Read-ChatObject's strict decoding, limits and sharing.
+# Check every component afresh, without invoking the PS provider per ancestor.
+function Read-JournalObject([string]$Path,[int]$MaximumBytes) {
+    $full = [IO.Path]::GetFullPath($Path)
+    $item = $full
+    while ($item) {
+        if ([IO.File]::GetAttributes($item) -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse path rejected' }
+        $item = [IO.Path]::GetDirectoryName($item)
+    }
+    $stream = [IO.File]::Open($full,'Open','Read',[IO.FileShare]'Read,Delete')
+    try {
+        $length = $stream.Length
+        if ($length -gt $MaximumBytes) { throw 'Mailbox record too large' }
+        $bytes = [IO.BinaryReader]::new($stream).ReadBytes([int]$length)
+    } finally { $stream.Dispose() }
+    ConvertFrom-Json -InputObject ($chatUtf8.GetString($bytes).TrimStart([char]0xfeff)) -ErrorAction Stop
+}
+
 function Get-JournalEntries($files,$cache,$batch) {
     $entries = @{}
     $drafts = @{}
     foreach ($file in $files) {
-        $version = "$($file.Length)/$($file.LastWriteTimeUtc.Ticks)"
-        $cached = if ($null -ne $cache) { $cache[$file.FullName] }
+        $folder = $file.Directory.Name
+        $cached = $null
+        if ($null -ne $cache) {
+            $version = "$($file.Length)/$($file.LastWriteTimeUtc.Ticks)"
+            $cached = $cache[$file.FullName]
+        }
         if ($cached -and $cached.Version -eq $version) { $m = $cached.Message } else {
             try {
-                if ($null -ne $batch -and $file.Directory.Name -eq 'deliveries') {
-                    $m = Read-ChatObject $file.FullName 2MB
+                if ($null -ne $batch -and $folder -eq 'deliveries') {
+                    $m = Read-JournalObject $file.FullName 2MB
                     if ($m.id -ceq $file.BaseName) { $batch.records[$m.id] = $m }
                 } else { $m = Read-ChatJson $file.FullName }
             } catch {
@@ -2638,12 +2661,11 @@ function Get-JournalEntries($files,$cache,$batch) {
             if ($null -ne $cache) { $cache[$file.FullName] = @{Version=$version;Message=$m} }
         }
         if ($file.BaseName -notmatch $chatUuid -or $file.BaseName -ne $m.id) { continue }
-        $folder = $file.Directory.Name
         if ($folder -in 'inbox','seen') {
             if (!$m.sender_name -or $m.text -isnot [string]) { continue }
             $peerId = if ($m.sender_id) { [string]$m.sender_id } else { [string]$m.sender_name }
-            $m | Add-Member NoteProperty peers @($peerId) -Force
-            $m | Add-Member NoteProperty received $file.LastWriteTime -Force
+            $m.PSObject.Properties.Add([Management.Automation.PSNoteProperty]::new('peers',@($peerId)))
+            $m.PSObject.Properties.Add([Management.Automation.PSNoteProperty]::new('received',$file.LastWriteTime))
             $entries[$m.id] = $m
             continue
         }
@@ -2664,7 +2686,7 @@ function Get-JournalEntries($files,$cache,$batch) {
             try { $when = [DateTimeOffset]::FromUnixTimeSeconds($m.queued).LocalDateTime } catch { }
         }
         $entries[$key] = [pscustomobject]@{id=$key;sender_name="Кому: $($names -join ', ')";text=[string]$body
-            received=$when;peers=@($targets | ForEach-Object id);targetNames=$names;targets=@($targets);status=@();attachment_name=$attachmentName
+            received=$when;peers=@(foreach ($target in $targets) { $target.id });targetNames=$names;targets=@($targets);status=@();attachment_name=$attachmentName
             missingText=($m.text -isnot [string] -and !$draft)}
     }
     return $entries
@@ -2704,7 +2726,8 @@ function Resolve-JournalEntries($entries,$roster) {
             if ($aliases.ContainsKey($name)) { $name = $aliases[$name] }
             if (!$id) { $id = if ($byName[$name]) { $byName[$name] } else { $name } }
             $m.peers = @($id)
-            $m | Add-Member NoteProperty targetNames @($(if ($names[$id]) { $names[$id] } else { $name })) -Force
+            $labelsForPeer = @(if ($names[$id]) { $names[$id] } else { $name })
+            $m.PSObject.Properties.Add([Management.Automation.PSNoteProperty]::new('targetNames',$labelsForPeer))
         }
         $m
     }

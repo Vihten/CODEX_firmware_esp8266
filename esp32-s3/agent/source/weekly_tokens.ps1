@@ -12,11 +12,102 @@ function New-WeeklyTokenState([string]$Week) {
     return @{ Version = 2; Week = $Week; Total = [long]0; LifetimeTotal = [long]0; Revision = [long]0; Events = @{}; Files = @{}; Snapshots = @{}; Metadata = @{}; ReportIdentity = ''; PublishedSnapshot = $null }
 }
 
+# Windows PowerShell 5.1 wraps every JSON property in a PSNoteProperty.
+# The V2 checkpoint has hundreds of thousands of keys. Decode it to plain
+# maps and stream saves so that no second full PSObject tree is retained.
+function Enable-TokenCheckpointCodec {
+    if ($PSVersionTable.PSEdition -ne 'Desktop') { return $false }
+    if ('OfficeChat.TokenCheckpoint' -as [type]) { return $true }
+    try {
+        Add-Type -ReferencedAssemblies System.Web.Extensions,System.Web,System.Management.Automation -ErrorAction Stop -TypeDefinition @"
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Management.Automation;
+using System.Text;
+using System.Web;
+using System.Web.Script.Serialization;
+
+namespace OfficeChat {
+    public static class TokenCheckpoint {
+        static object Map(object value, Dictionary<string,string> repeated) {
+            var dict = value as IDictionary<string,object>;
+            if (dict == null) return value;
+            var result = new Hashtable(dict.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var pair in dict) {
+                string key = pair.Key;
+                object item = pair.Value;
+                // Share repeated paths and schema labels within this checkpoint only.
+                if (key.Length <= 16) key = Share(key, repeated);
+                if ((key=="Source" || key=="Family" || key=="Day") && item is string)
+                    item = Share((string)item, repeated);
+                result.Add(key, Map(item, repeated));
+            }
+            return result;
+        }
+        static string Share(string text, Dictionary<string,string> pool) {
+            string existing;
+            if (pool.TryGetValue(text, out existing)) return existing;
+            if (pool.Count < 8192) pool.Add(text, text);
+            return text;
+        }
+        public static Hashtable Read(string path) {
+            var json = new JavaScriptSerializer {MaxJsonLength=Int32.MaxValue, RecursionLimit=40};
+            var data = json.DeserializeObject(File.ReadAllText(path, Encoding.UTF8));
+            return (Hashtable)Map(data, new Dictionary<string,string>(StringComparer.Ordinal));
+        }
+        static void Quote(TextWriter output, string text) {
+            output.Write('"');
+            output.Write(HttpUtility.JavaScriptStringEncode(text));
+            output.Write('"');
+        }
+        static void Write(TextWriter output, object value, int depth) {
+            if (depth>36) throw new InvalidDataException("Checkpoint depth");
+            var wrapped = value as PSObject;
+            if (wrapped != null) value = wrapped.BaseObject;
+            var map = value as IDictionary;
+            if (map != null) {
+                output.Write('{');
+                bool first=true;
+                foreach (DictionaryEntry pair in map) {
+                    if (!first) output.Write(',');
+                    first=false;
+                    Quote(output,(string)pair.Key);
+                    output.Write(':');
+                    Write(output,pair.Value,depth+1);
+                }
+                output.Write('}');
+            } else if (value==null) output.Write("null");
+            else if (value is string) Quote(output,(string)value);
+            else if (value is bool) output.Write((bool)value ? "true" : "false");
+            else if (value is long || value is int || value is decimal)
+                output.Write(Convert.ToString(value,CultureInfo.InvariantCulture));
+            else throw new NotSupportedException("Use the legacy writer for non-map metadata");
+        }
+        public static void Save(Stream stream, Hashtable state) {
+            using (var writer=new StreamWriter(stream,new UTF8Encoding(false),32768,true))
+                Write(writer,state,0);
+        }
+    }
+}
+"@
+        return $true
+    } catch { return $false }
+}
+
 function Read-WeeklyTokenState([string]$Path, [string]$Week) {
     $state = New-WeeklyTokenState $Week
     if (-not (Test-Path -LiteralPath $Path)) { return $state }
     try {
-        $saved = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+        $saved = $null
+        if (Enable-TokenCheckpointCodec) {
+            try { $saved = [OfficeChat.TokenCheckpoint]::Read($Path) } catch { $saved = $null }
+        }
+        if ($saved -isnot [hashtable] -or $saved.Version -ne 2) {
+            $saved = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+        }
         if ($saved.Version -ne 2) {
             # Preserve exact original bytes and metadata before any V2 commit.
             $backup = "$Path.pre-v2.bak"
@@ -38,6 +129,13 @@ function Read-WeeklyTokenState([string]$Path, [string]$Week) {
         $state.ReportIdentity = [string]$saved.ReportIdentity
         # The embedded ledger is authoritative after the first shared commit.
         # Validate it in the worker before changing or publishing any totals.
+        if ($saved -is [hashtable]) {
+            $state.DailyLedger = $saved.DailyLedger
+            foreach ($name in 'Events','Snapshots','Files') {
+                if ($saved[$name] -is [hashtable]) { $state[$name] = $saved[$name] }
+            }
+            return $state
+        }
         $state.DailyLedger = ConvertTo-DailyTokenMap (Get-DailyTokenField $saved 'DailyLedger')
         foreach ($entry in $saved.Events.PSObject.Properties) { $state.Events[$entry.Name] = $true }
         foreach ($entry in $saved.Snapshots.PSObject.Properties) { $state.Snapshots[$entry.Name] = $entry.Value }
@@ -79,12 +177,20 @@ function Save-WeeklyTokenState($State, [string]$Path, [hashtable]$Cache) {
             $State.Revision = $revision
             $State.PublishedSnapshot = @{ Week = $State.Week; Total = $State.Total; LifetimeTotal = $State.LifetimeTotal; ReportIdentity = [string]$State.ReportIdentity }
         }
-        $json = $State | ConvertTo-Json -Compress -Depth 32
-        $bytes = [Text.UTF8Encoding]::new($false).GetBytes($json)
-        if ($null -ne $Cache) { $digest = Get-TokenCheckpointHash $bytes }
-        $stream = [IO.FileStream]::new($temporary, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
-        try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) }
-        finally { $stream.Dispose() }
+        $stream = [IO.FileStream]::new($temporary, [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        try {
+            $written = $false
+            if (Enable-TokenCheckpointCodec) {
+                try { [OfficeChat.TokenCheckpoint]::Save($stream,$State); $written=$true }
+                catch [NotSupportedException] { $stream.SetLength(0); $stream.Position=0 }
+            }
+            if (!$written) {
+                $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($State | ConvertTo-Json -Compress -Depth 32))
+                $stream.Write($bytes, 0, $bytes.Length)
+            }
+            $stream.Flush($true)
+            if ($null -ne $Cache) { $stream.Position=0; $digest = Get-TokenCheckpointHash $stream }
+        } finally { $stream.Dispose() }
         if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temporary, $Path, [NullString]::Value) }
         else { [IO.File]::Move($temporary, $Path) }
         if ($null -ne $Cache) { $Cache.Hash = $digest }

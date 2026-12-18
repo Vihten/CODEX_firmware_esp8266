@@ -34,23 +34,29 @@ foreach ($ip in '0.0.0.0','10.0.0.1','100.64.0.1','127.0.0.1','169.254.169.254',
 Check (Invoke-LinkMethod PreviewPublic ([ipaddress]'8.8.8.8')) 'Public IPv4 rejected'
 $meta=Invoke-LinkMethod PreviewMetadata '<title> One &amp; Two </title><meta content="A &lt;b&gt;" name="description">'
 Check ($meta[0] -ceq 'One & Two' -and $meta[1] -ceq 'A <b>') 'Metadata'
-function Read-Fixture($status,$mime) {
-    $wire="HTTP/1.0 $status`r`nContent-Type: $mime`r`n`r`n<title>Fixture</title></head>"
+$meta=Invoke-LinkMethod PreviewMetadata '<title>HTML</title><meta name="description" content="fallback"><meta property="og:title" content="Headline"><meta name="twitter:description" content="Intro"><meta property="og:image" content="/cover.png?a=1&amp;b=2">'
+Check ($meta[0] -eq 'Headline' -and $meta[1] -eq 'Intro' -and $meta[2] -eq '/cover.png?a=1&b=2') 'OG metadata'
+$imageMethod=$type.GetMethod('PreviewImageUri',[Reflection.BindingFlags]'NonPublic,Static')
+Check ($imageMethod.Invoke($null,@([uri]'https://example.com/items/',$meta[2])).AbsoluteUri -eq 'https://example.com/cover.png?a=1&b=2') 'Relative image'
+foreach($bad in 'file:///a','http://example.com/test','//localhost/test','https://10.1.1.1/p.png','https://user@host.com/a') {
+    Check ($null -eq $imageMethod.Invoke($null,@([uri]'https://example.com/',$bad))) 'Unsafe image URL'
+}
+function Read-Fixture($wire,$image=$false) {
     $stream=[IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($wire))
     try {
-        $method=$type.GetMethod('PreviewResponse',[Reflection.BindingFlags]'NonPublic,Static')
-        $method.Invoke($null,@($stream,[Threading.CancellationToken]::None))
+        $method=$type.GetMethod('ReadPreviewResponse',[Reflection.BindingFlags]'NonPublic,Static')
+        $bytes=$method.Invoke($null,@($stream,$image,[Threading.CancellationToken]::None,$null))
+        if($bytes){ [Text.Encoding]::UTF8.GetString($bytes) }
     } finally { $stream.Dispose() }
 }
-Check ((Read-Fixture '200 OK' 'text/html; charset=utf-8')[0] -eq 'Fixture') 'HTML response'
-Check ($null -eq (Read-Fixture '302 Found' 'text/html')) 'Redirect'
-Check ($null -eq (Read-Fixture '200 OK' 'image/png')) 'Non-HTML response'
+$ok="HTTP/1.1 200 OK`r`nContent-Type: text/html; charset=utf-8`r`n"
+Check ((Read-Fixture "$ok`r`n<title>Fixture</title></head>") -eq '<title>Fixture</title></head>') 'HTML'
+Check ((Read-Fixture "${ok}Transfer-Encoding: chunked`r`n`r`n4`r`nTest`r`n0`r`n`r`n") -eq 'Test') 'Chunked'
+Check ($null -eq (Read-Fixture "HTTP/1.1 200 OK`r`nContent-Type: image/png`r`nContent-Length: 3000000`r`n`r`nData" $true)) 'Image limit'
+Check ($null -eq (Read-Fixture "$ok`r`nData" $true)) 'HTML as image'
 $card=Invoke-LinkMethod LinkCard 'See (https://Example.com/read-me?q=1). http://other.com'
 $card.Measure([Windows.Size]::new(220,500))
-$buttons=$card.Child.Children
-Check ($buttons.Count -eq 2 -and $buttons[0].ToolTip -ceq 'https://example.com/read-me?q=1') 'First URL'
-Check ($buttons[0].Content.Children[1].Text -ceq 'read me' -and $card.DesiredSize.Width -le 220) 'Card layout'
-foreach ($url in 'http://example.com','https://example.com:8443') {
-    Check ((Invoke-LinkMethod LinkCard $url).Child.Children.Count -eq 1) 'Unexpected fetch action'
-}
-'PASS offline WPF link preview'
+Check ($card.Child.ToolTip -ceq 'https://example.com/read-me?q=1') 'First URL'
+Check ($card.Child.Content.Children[1].Children[1].Text -ceq 'read me' -and $card.DesiredSize.Width -le 220) 'Card layout'
+Check ($card.Child -is [Windows.Controls.Button] -and $card.Child.Content.Children.Count -eq 2) 'Single open action'
+'PASS offline WPF automatic link preview'

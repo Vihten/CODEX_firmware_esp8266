@@ -2,9 +2,11 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
-using System.Net.Security;
+using System.Collections.Generic;
 using System.Net.Sockets;
-using System.Security.Authentication;
+using System.Linq;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -55,157 +57,183 @@ namespace OfficeChat {
             return s.Substring(0,limit) + "…";
         }
 
+        // Prefer Open Graph, then Twitter cards, then ordinary HTML metadata.
         static string[] PreviewMetadata(string html) {
             var flags = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
             var timeout = TimeSpan.FromMilliseconds(100);
             var tags = new Regex(@"<title\b[^>]*>(?<title>[^<]*)</title\s*>|<meta\b(?<attrs>(?:[^'""<>]|""[^""]*""|'[^']*')*)>", flags,timeout);
             var attrs = new Regex(@"\s+(?<key>name|property|content)\s*=\s*(?:""(?<v>[^""]*)""|'(?<v>[^']*)'|(?<v>[^\s>]+))",flags,timeout);
-            string title = "", description = "";
+            var values=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+            int limit=512;
             foreach (Match tag in tags.Matches(html)) {
-                if (tag.Groups["title"].Success) title = PreviewClean(tag.Groups["title"].Value,140);
-                else {
-                    string key = "", value = "";
-                    foreach (Match attr in attrs.Matches(tag.Groups["attrs"].Value)) {
-                        if (attr.Groups["key"].Value.ToLowerInvariant() == "content") value = attr.Groups["v"].Value;
-                        else key = attr.Groups["v"].Value.ToLowerInvariant();
-                    }
-                    if (key == "description" || key == "og:description") description = PreviewClean(value,240);
-                    if (key == "og:title" && title == "") title = PreviewClean(value,140);
+                if(--limit<0) break;
+                string key="",value="";
+                if(tag.Groups["title"].Success) {
+                    key="title";value=tag.Groups["title"].Value;
+                } else foreach(Match attr in attrs.Matches(tag.Groups["attrs"].Value)) {
+                    if(attr.Groups["key"].Value.Equals("content",StringComparison.OrdinalIgnoreCase))
+                        value=attr.Groups["v"].Value;
+                    else key=attr.Groups["v"].Value.Trim();
                 }
-                if (title != "" && description != "") break;
+                if(key.Length>0 && key.Length<40 && !String.IsNullOrWhiteSpace(value) && !values.ContainsKey(key))
+                    values[key]=value;
             }
-            return title == "" && description == "" ? null : new [] {title,description};
+            Func<string[],string> first=keys=>keys.Where(values.ContainsKey).Select(k=>values[k]).FirstOrDefault()??"";
+            string title=PreviewClean(first(new[]{"og:title","twitter:title","title"}),140);
+            string description=PreviewClean(first(new[]{"og:description","twitter:description","description"}),240);
+            string image=WebUtility.HtmlDecode(first(new[]{"og:image:secure_url","og:image","og:image:url","twitter:image","twitter:image:src"})).Trim();
+            return title=="" && description=="" && image=="" ? null : new[]{title,description,image};
         }
 
-        static string[] PreviewResponse(Stream stream, CancellationToken stop) {
-            byte[] data = new byte[98304];
-            int count = 0, body = -1;
-            while (count < data.Length && !stop.IsCancellationRequested) {
-                int n = stream.Read(data,count,Math.Min(4096,data.Length-count));
-                if (n == 0) break;
-                count += n;
-                if (body < 0) {
-                    string header = Encoding.ASCII.GetString(data,0,count);
-                    int end = header.IndexOf("\r\n\r\n",StringComparison.Ordinal);
-                    if (end < 0) { if (count >= 16384) return null; continue; }
-                    header = header.Substring(0,end);
-                    if (!Regex.IsMatch(header,@"^HTTP/1\.[01] 200(?: |\r)") ||
-                        !Regex.IsMatch(header,@"(?i)\r\nContent-Type:[ \t]*text/html(?:[; \t\r]|$)") ||
-                        Regex.IsMatch(header,@"(?i)\r\n(?:Transfer|Content)-Encoding:")) return null;
-                    body = end + 4;
-                }
-                int start = Math.Max(body,count-n-6);
-                if (Encoding.ASCII.GetString(data,start,count-start).IndexOf("</head>",StringComparison.OrdinalIgnoreCase)>=0) break;
-            }
-            return body < 0 || stop.IsCancellationRequested ? null :
-                PreviewMetadata(Encoding.UTF8.GetString(data,body,count-body));
+        static Uri PreviewImageUri(Uri page,string source) {
+            Uri result;
+            if(String.IsNullOrWhiteSpace(source) || source.Length>2048 || source.Contains("\\") ||
+                !Uri.TryCreate(page,source,out result) || result.Scheme!="https" || result.Port!=443 ||
+                !String.IsNullOrEmpty(result.UserInfo)) return null;
+            return PreviewUri(result.AbsoluteUri);
         }
 
-        static readonly SemaphoreSlim previewSlots = new SemaphoreSlim(3);
-        static string[] ReadPreview(Uri u, CancellationToken stop) {
-            if (!previewSlots.Wait(0)) return null;
+        static BitmapSource PreviewThumbnail(byte[] bytes) {
+            if(bytes==null || bytes.Length<16 || bytes.Length>2097152) return null;
+            using(var stream=new MemoryStream(bytes,false)) {
+                var options=BitmapCreateOptions.DelayCreation|BitmapCreateOptions.IgnoreColorProfile;
+                BitmapDecoder decoder;
+                if(bytes[0]==137 && bytes[1]==80 && bytes[2]==78 && bytes[3]==71)
+                    decoder=new PngBitmapDecoder(stream,options,BitmapCacheOption.None);
+                else if(bytes[0]==255 && bytes[1]==216 && bytes[2]==255)
+                    decoder=new JpegBitmapDecoder(stream,options,BitmapCacheOption.None);
+                else if(Encoding.ASCII.GetString(bytes,0,4)=="GIF8")
+                    decoder=new GifBitmapDecoder(stream,options,BitmapCacheOption.None);
+                else if(Encoding.ASCII.GetString(bytes,0,4)=="RIFF" && Encoding.ASCII.GetString(bytes,8,4)=="WEBP")
+                    decoder=BitmapDecoder.Create(stream,options,BitmapCacheOption.None);
+                else return null;
+                var frame=decoder.Frames[0];
+                int w=frame.PixelWidth,h=frame.PixelHeight;
+                if(w<16 || h<16 || w>8192 || h>8192 || (long)w*h>16000000) return null;
+                stream.Position=0;
+                var image=new BitmapImage();
+                image.BeginInit();
+                image.CacheOption=BitmapCacheOption.OnLoad;
+                image.CreateOptions=BitmapCreateOptions.IgnoreColorProfile;
+                image.StreamSource=stream;
+                if(w>=h) image.DecodePixelWidth=Math.Min(w,256);
+                else image.DecodePixelHeight=Math.Min(h,256);
+                image.EndInit();
+                image.Freeze();
+                return image;
+            }
+        }
+
+        sealed class PreviewPage {
+            public string[] Meta;
+            public BitmapSource Image;
+            public DateTime Expires=DateTime.UtcNow.AddMinutes(1);
+        }
+
+        static readonly SemaphoreSlim previewSlots=new SemaphoreSlim(3);
+        readonly Dictionary<string,Task<PreviewPage>> linkDetails=new Dictionary<string,Task<PreviewPage>>();
+
+        static async Task<PreviewPage> FetchPreview(Uri url) {
+            var page=new PreviewPage();
+            if(!await previewSlots.WaitAsync(4000).ConfigureAwait(false)) return page;
             try {
-                if (u.Scheme != "https" || u.Port != 443 || stop.IsCancellationRequested) return null;
-                IPAddress target = null;
-                foreach (var ip in Dns.GetHostAddresses(u.Host + ".")) {
-                    if (ip.AddressFamily != AddressFamily.InterNetwork) continue;
-                    if (!PreviewPublic(ip)) return null;
-                    if (target == null) target = ip;
+                using(var timeout=new CancellationTokenSource(8000)) {
+                    await Task.Run(delegate {
+                        var token=timeout.Token;
+                        var html=DownloadPreview(ref url,false,token);
+                        if(html==null) return;
+                        page.Meta=PreviewMetadata(Encoding.UTF8.GetString(html));
+                        if(page.Meta==null) return;
+                        var picture=PreviewImageUri(url,page.Meta[2]);
+                        if(picture!=null && !token.IsCancellationRequested)
+                            page.Image=PreviewThumbnail(DownloadPreview(ref picture,true,token));
+                        page.Expires=DateTime.UtcNow.AddMinutes(20);
+                    }).ConfigureAwait(false);
                 }
-                if (target == null || stop.IsCancellationRequested) return null;
-                using (var client = new TcpClient(AddressFamily.InterNetwork))
-                using (stop.Register(client.Close)) {
-                    client.ReceiveTimeout = client.SendTimeout = 3500;
-                    client.Connect(target,443);
-                    using (var tls = new SslStream(client.GetStream(),false)) {
-                        // Default certificate chain and hostname checks against the original DNS name.
-                        tls.AuthenticateAsClient(u.Host,null,SslProtocols.Tls12,false);
-                        string path = u.GetComponents(UriComponents.PathAndQuery,UriFormat.UriEscaped);
-                        if (!Regex.IsMatch(path,@"\A/[!-~]*\z")) return null;
-                        byte[] request = Encoding.ASCII.GetBytes("GET " + path + " HTTP/1.0\r\nHost: " + u.Host +
-                            "\r\nAccept: text/html\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
-                        tls.Write(request,0,request.Length);
-                        return PreviewResponse(tls,stop);
-                    }
-                }
-            } catch (Exception) { return null; }
+            } catch(Exception) { /* Retain the destination and any usable metadata. */ }
             finally { previewSlots.Release(); }
+            return page;
         }
 
-        static async Task<string[]> FetchPreview(Uri u) {
-            using (var stop = new CancellationTokenSource()) {
-                var token = stop.Token;
-                var work = Task.Run(() => ReadPreview(u,token));
-                if (await Task.WhenAny(work,Task.Delay(6000)).ConfigureAwait(false) == work) return await work;
-                try { stop.Cancel(); } catch (AggregateException) { /* Socket already closing. */ }
-                return null;
+        // Dispatcher-owned, bounded and memory only. Share in-flight work between
+        // the draft and the sent message, without transmitting metadata to peers.
+        Task<PreviewPage> PreviewFor(Uri url) {
+            string key=url.GetLeftPart(UriPartial.Query);
+            Task<PreviewPage> work;
+            if(linkDetails.TryGetValue(key,out work) &&
+                (!work.IsCompleted || (work.Status==TaskStatus.RanToCompletion && work.Result.Expires>DateTime.UtcNow))) return work;
+            if(linkDetails.Count>=48) {
+                var old=linkDetails.FirstOrDefault(p=>p.Value.IsCompleted).Key;
+                if(old==null) return Task.FromResult(new PreviewPage());
+                linkDetails.Remove(old);
             }
+            return linkDetails[key]=FetchPreview(url);
         }
-
-        // Session only. Reusing explicitly requested metadata never contacts the site again.
-        readonly System.Collections.Generic.Dictionary<string,string[]> linkDetails =
-            new System.Collections.Generic.Dictionary<string,string[]>();
 
         FrameworkElement LinkCard(string text) {
-            Uri u = PreviewUri(text);
-            if (u == null) return null;
-            var panel = new Grid();
-            panel.ColumnDefinitions.Add(new ColumnDefinition());
+            var u=PreviewUri(text);
+            if(u==null) return null;
+            var panel=new Grid();
             panel.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
-            var lines = new StackPanel();
-            var host = new TextBlock { Text=u.Authority+" ↗",Foreground=SystemParameters.HighContrast ? Ink : Accent,
-                FontWeight=FontWeights.SemiBold,TextTrimming=TextTrimming.CharacterEllipsis };
-            string path = Uri.UnescapeDataString(u.AbsolutePath.Trim('/')).Replace('-',' ').Replace('_',' ');
-            var title = new TextBlock { Text=path.Length==0 ? "Відкрити у браузері" : PreviewClean(path,140),
-                Foreground=Ink,TextTrimming=TextTrimming.CharacterEllipsis };
-            var detail = new TextBlock { Foreground=Muted,TextTrimming=TextTrimming.CharacterEllipsis,
-                Visibility=Visibility.Collapsed };
-            lines.Children.Add(host);
-            lines.Children.Add(title);
-            lines.Children.Add(detail);
-            var open = ActionButton("Відкрити у браузері " + u.Authority,async delegate {
-                try { await Task.Run(delegate { Process.Start(new ProcessStartInfo(u.AbsoluteUri){UseShellExecute=true}); }); }
-                catch (Exception) { detail.Text="Не вдалося відкрити посилання"; detail.Visibility=Visibility.Visible; }
+            panel.ColumnDefinitions.Add(new ColumnDefinition());
+            var tile=new Border {Width=72,Height=72,CornerRadius=new CornerRadius(7),Margin=new Thickness(0,0,10,0),
+                Visibility=Visibility.Collapsed};
+            panel.Children.Add(tile);
+            var lines=new StackPanel {VerticalAlignment=VerticalAlignment.Center};
+            Grid.SetColumn(lines,1);panel.Children.Add(lines);
+            var host=new TextBlock {Text=u.Authority+" ↗",Foreground=SystemParameters.HighContrast?Ink:Accent,
+                FontSize=12,FontWeight=FontWeights.SemiBold,TextTrimming=TextTrimming.CharacterEllipsis};
+            string path=Uri.UnescapeDataString(u.AbsolutePath.Trim('/')).Replace('-',' ').Replace('_',' ');
+            var title=new TextBlock {Text=path.Length==0?"Відкрити у браузері":PreviewClean(path,140),
+                FontSize=14,FontWeight=FontWeights.SemiBold,Foreground=Ink,TextTrimming=TextTrimming.CharacterEllipsis};
+            var detail=new TextBlock {Foreground=Muted,FontSize=12,TextWrapping=TextWrapping.Wrap,
+                LineHeight=16,MaxHeight=32,TextTrimming=TextTrimming.CharacterEllipsis,Visibility=Visibility.Collapsed};
+            lines.Children.Add(host);lines.Children.Add(title);lines.Children.Add(detail);
+            var open=ActionButton("Відкрити у браузері "+u.Authority,async delegate {
+                try {await Task.Run(delegate {Process.Start(new ProcessStartInfo(u.AbsoluteUri){UseShellExecute=true});});}
+                catch(Exception) {detail.Text="Не вдалося відкрити посилання";detail.Visibility=Visibility.Visible;}
             });
             JournalActionFace(open);
-            open.Content=lines;
-            open.ToolTip=u.AbsoluteUri;
+            open.Content=panel;open.ToolTip=u.AbsoluteUri;
             open.HorizontalContentAlignment=HorizontalAlignment.Stretch;
-            open.Padding=new Thickness(8,4,8,4);
-            panel.Children.Add(open);
-            if (u.Scheme == "https" && u.Port == 443) {
-                Action<string[]> apply=delegate(string[] data) {
-                    if(data[0].Length>0) {title.Text=data[0];title.ToolTip=data[0];}
-                    detail.Text=data[1]; detail.ToolTip=data[1];
-                    detail.Visibility=data[1].Length>0 ? Visibility.Visible : Visibility.Collapsed;
-                };
-                Button load = null;
-                load = ActionButton("Завантажити опис",async delegate {
-                    load.IsEnabled=false;
-                    load.Content="…";
-                    var result = await FetchPreview(u);
-                    if (result == null) {
-                        load.Content="Повторити";
-                        load.ToolTip="Опис недоступний. Повторити запит до " + u.Host;
-                        load.IsEnabled=true;
-                        return;
-                    }
-                    if(linkDetails.Count>=64) linkDetails.Clear();
-                    linkDetails[u.AbsoluteUri]=result;
-                    apply(result);
-                    load.Visibility=Visibility.Collapsed;
-                });
-                load.Content="Опис";
-                load.Padding=new Thickness(8,2,8,2);
-                load.VerticalAlignment=VerticalAlignment.Center;
-                Grid.SetColumn(load,1);
-                string[] cached;
-                if(linkDetails.TryGetValue(u.AbsoluteUri,out cached)) {apply(cached);load.Visibility=Visibility.Collapsed;}
-                load.ToolTip="Запросити назву й опис із " + u.Host;
-                panel.Children.Add(load);
-            }
-            return new Border { Child=panel,Background=Surface,BorderBrush=ChromeEdge,BorderThickness=new Thickness(1),
-                HorizontalAlignment=HorizontalAlignment.Left,CornerRadius=new CornerRadius(10),MaxWidth=360,Margin=new Thickness(0,4,0,4),Padding=new Thickness(2) };
+            open.Padding=new Thickness(7,5,7,5);
+            var card=new Border {Child=open,Background=Surface,BorderBrush=ChromeEdge,BorderThickness=new Thickness(1),
+                CornerRadius=new CornerRadius(10),MaxWidth=360,Height=86,Margin=new Thickness(0,4,0,4)};
+            if(!u.IsDefaultPort) return card;
+            // Upgrade plain HTTP for automatic requests. The click still opens the original URL.
+            Uri target=u.Scheme=="https"?u:new UriBuilder(u){Scheme="https",Port=443}.Uri;
+            bool started=false;
+            ScrollViewer feed=null;
+            Action start=async delegate {
+                if(started || !card.IsVisible || !card.IsLoaded || card.ActualWidth<=0) return;
+                if(feed!=null && feed.IsAncestorOf(card)) {
+                    var bounds=card.TransformToAncestor(feed).TransformBounds(new Rect(card.RenderSize));
+                    if(bounds.Bottom<=0 || bounds.Top>=feed.ActualHeight) return;
+                }
+                started=true;
+                var result=await PreviewFor(target);
+                if(result.Meta==null) return;
+                if(result.Meta[0].Length>0) {title.Text=result.Meta[0];title.ToolTip=title.Text;}
+                detail.Text=result.Meta[1];
+                if(detail.Text.Length>0) {detail.ToolTip=detail.Text;detail.Visibility=Visibility.Visible;}
+                if(result.Image!=null) {
+                    tile.Background=new ImageBrush(result.Image){Stretch=Stretch.UniformToFill};
+                    tile.Visibility=Visibility.Visible;
+                }
+            };
+            ScrollChangedEventHandler scroll=delegate {start();};
+            card.Loaded+=delegate {
+                if(started) return;
+                if(threadScroll!=null && threadScroll.IsAncestorOf(card)) {
+                    feed=threadScroll;
+                    feed.ScrollChanged+=scroll;
+                }
+                start();
+            };
+            card.Unloaded+=delegate {if(feed!=null) feed.ScrollChanged-=scroll;feed=null;};
+            card.IsVisibleChanged+=delegate {start();};
+            card.SizeChanged+=delegate {start();};
+            return card;
         }
     }
 }

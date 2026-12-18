@@ -144,11 +144,13 @@ namespace OfficeChat {
             previewDelay=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(240)};
             previewDelay.Tick+=delegate {
                 previewDelay.Stop();
+                draftPreview.Tag=PreviewUri(composerText.Text);
                 draftPreview.Child=LinkCard(composerText.Text);
                 draftPreview.Visibility=draftPreview.Child==null ? Visibility.Collapsed : Visibility.Visible;
             };
             composerText.TextChanged+=delegate {
                 previewDelay.Stop();
+                if(draftPreview.Child!=null && (Uri)draftPreview.Tag==PreviewUri(composerText.Text)) return;
                 draftPreview.Visibility=Visibility.Collapsed;
                 draftPreview.Child=null;
                 if(composerText.Text.Length>=7) previewDelay.Start();

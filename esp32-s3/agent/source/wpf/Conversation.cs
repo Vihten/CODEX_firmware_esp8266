@@ -30,7 +30,7 @@ namespace OfficeChat {
                 CanRecover=ComposerFlag(row,"can_recover");
                 Targets=DetailRows(row,"targets").ToArray();
                 var serializer=new JavaScriptSerializer {MaxJsonLength=Int32.MaxValue};
-                ContentSignature=serializer.Serialize(new object[] {Entry.Text,Entry.Anonymous,Entry.QuoteId,Entry.QuoteLine,Entry.ForwardFrom,Entry.File,Entry.MissingText,Entry.Items.Select(
+                ContentSignature=serializer.Serialize(new object[] {Thread,Outgoing,Entry.Text,Entry.Anonymous,Entry.QuoteId,Entry.QuoteLine,Entry.ForwardFrom,Entry.File,Entry.MissingText,Entry.Items.Select(
                     item=>new object[] {item.Name,item.Key,item.Directory,item.Legacy,item.Size}).ToArray()});
                 Signature=serializer.Serialize(new object[] {Entry.Unread,Entry.Stamp,Entry.Sender,Entry.States,CanRecover,Targets});
             }
@@ -50,8 +50,11 @@ namespace OfficeChat {
         Dictionary<string,ThreadMessage> threadProgress=new Dictionary<string,ThreadMessage>();
         DateTime threadToday;
         readonly Dictionary<DateTime,TextBlock> threadDays=new Dictionary<DateTime,TextBlock>();
-        string threadPeer, threadRevision, threadProgressRevision;
-        bool threadPainting, threadHasOlder;
+        string threadPeer, threadRevision, threadProgressRevision, historyToken;
+        bool threadPainting;
+        int threadStart;
+        List<ThreadMessage> threadHistory=new List<ThreadMessage>();
+        readonly List<string> threadUnreadReactions=new List<string>();
         bool threadLoading, threadMarking, threadReadScheduled;
         bool threadIntroDone;
         SmoothScroller threadGlide;
@@ -170,7 +173,11 @@ namespace OfficeChat {
             threadScroll.ScrollChanged+=delegate(object sender,ScrollChangedEventArgs e) {
                 if(e.OriginalSource==threadScroll) GreyFeedScrolled(e.VerticalChange);
                 if(e.OriginalSource!=threadScroll || threadPainting) return;
-                if(threadHasOlder && threadScroll.VerticalOffset<=1 && e.VerticalChange<0) PaintThread(false,true);
+                if(e.VerticalChange<0 && threadStart>0 && threadScroll.VerticalOffset<=1)
+                    PaintThread(false,-1);
+                else if(e.VerticalChange>0 && threadStart+ThreadPageSize<threadHistory.Count &&
+                    threadScroll.ScrollableHeight-threadScroll.VerticalOffset<=1)
+                    PaintThread(false,1);
                 ScheduleThreadReads();
             };
             var pane=threadPane;
@@ -219,15 +226,27 @@ namespace OfficeChat {
                 string progressPath=Path.Combine(Root,"incoming-progress.json");
                 string progressVersion=File.GetLastWriteTimeUtc(progressPath).Ticks.ToString(CultureInfo.InvariantCulture);
                 if(revision!=threadRevision) {
+                    // A missed reply or another journal reader invalidates the token.
+                    // The bridge then supplies a complete snapshot instead of a delta.
+                    var token=historyToken;
+                    var previous=threadMessages;
                     var snapshot=await ComposerWork(delegate {
-                        var data=Call("ConversationSnapshot");
+                        var data=String.IsNullOrEmpty(token) ? Call("ConversationSnapshot") : Call("ConversationChanges",token);
+                        var updates=DetailRows(data,"messages").Select(row=>new ThreadMessage(row)).ToList();
+                        if(ComposerFlag(data,"delta")) {
+                            var changed=new HashSet<string>(updates.Select(m=>m.Entry.Id),StringComparer.Ordinal);
+                            foreach(var row in DetailRows(data,"removed")) changed.Add(Detail(row,"id"));
+                            updates.AddRange(previous.Where(m=>!changed.Contains(m.Entry.Id)));
+                        }
                         return new {
-                            Messages=DetailRows(data,"messages").Select(row=>new ThreadMessage(row))
+                            Token=Detail(data,"revision"),
+                            Messages=updates
                                 .OrderBy(m=>m.Entry.Time).ThenBy(m=>m.Entry.Id,StringComparer.Ordinal).ToList(),
                             Conversations=DetailRows(data,"conversations").ToList()
                         };
                     });
                     if(pane!=threadPane || composerExit) return;
+                    historyToken=snapshot.Token;
                     threadMessages=snapshot.Messages;
                     threadUnread.Clear();
                     foreach(var message in threadMessages.Where(m=>m.Entry.Unread && !m.Outgoing))
@@ -282,7 +301,16 @@ namespace OfficeChat {
             return changed;
         }
 
-        List<ThreadMessage> SelectedThread() { return FoldReactions(SelectedThreadRaw()); }
+        List<ThreadMessage> SelectedThread() {
+            var raw=SelectedThreadRaw();
+            // Folded tapbacks have no card. Index unread ones once, outside the scroll path.
+            threadUnreadReactions.Clear();
+            string target,emoji; bool remove;
+            foreach(var m in raw)
+                if(m.Entry.Unread && !m.Outgoing && ParseReaction(m.Entry.RawText,out target,out emoji,out remove))
+                    threadUnreadReactions.Add(m.Entry.Id);
+            return FoldReactions(raw);
+        }
 
         List<ThreadMessage> SelectedThreadRaw() {
             var messages=threadMessages.Where(m=>threadPeer!="" && String.Equals(m.Thread,threadPeer,StringComparison.OrdinalIgnoreCase)).ToList();
@@ -291,27 +319,49 @@ namespace OfficeChat {
                 .OrderBy(m=>m.Entry.Time).ThenBy(m=>m.Entry.Id,StringComparer.Ordinal).ToList();
         }
 
-        void PaintThread(bool switched,bool loadOlder=false) {
+        void PaintThread(bool switched,int direction=0) {
             if(threadPainting) return;
             threadPainting=true;
-            try { LayoutThread(switched,loadOlder); }
+            try { LayoutThread(switched,direction); }
             finally { threadPainting=false; }
         }
 
-        void LayoutThread(bool switched,bool loadOlder) {
-            var messages=SelectedThread();
+        void LayoutThread(bool switched,int direction) {
+            // Moving the window reuses the folded snapshot. Only data changes reselect history.
+            bool paging=direction!=0;
+            var previous=threadHistory;
+            var messages=paging ? previous : SelectedThread();
             if(switched) { threadIntroDone=false; GreyEnterThread(); }
-            bool animate=threadIntroDone && !loadOlder && Motion.Enabled;
+            bool bottom=!paging && (switched || (threadStart+ThreadPageSize>=previous.Count &&
+                threadScroll.ScrollableHeight-threadScroll.VerticalOffset<2));
+            bool animate=threadIntroDone && bottom && Motion.Enabled;
             var fresh=new List<ThreadCard>();
-            bool bottom=!loadOlder && (switched || threadScroll.ScrollableHeight-threadScroll.VerticalOffset<2);
-            ThreadCard first=switched ? null : threadFeed.Children.OfType<ThreadCard>().FirstOrDefault();
-            ThreadCard anchor=bottom ? null : threadFeed.Children.OfType<ThreadCard>().FirstOrDefault(card=>
-                card.TranslatePoint(new Point(),threadScroll).Y+card.ActualHeight>0);
-            double y=anchor==null ? 0 : anchor.TranslatePoint(new Point(),threadScroll).Y;
-            int index=first==null ? -1 : messages.FindIndex(m=>m.Entry.Id==((ThreadMessage)first.Tag).Entry.Id);
-            int threadStart=index<0 ? Math.Max(0,messages.Count-ThreadPageSize) : Math.Max(0,index-(loadOlder ? ThreadPageSize : 0));
-            threadHasOlder=threadStart>0;
-            var visible=messages.Skip(threadStart).ToArray();
+            int last=Math.Max(0,messages.Count-ThreadPageSize);
+            int start=bottom ? last : threadStart+direction*(ThreadPageSize/2);
+            string anchorId=null;
+            double anchorY=0;
+            if(!bottom) {
+                // Use layout coordinates so entrance transforms cannot distort the correction.
+                // Keep the same relative slot on refresh even if rows before it disappeared.
+                int slot=0;
+                foreach(var candidate in threadFeed.Children.OfType<ThreadCard>()) {
+                    double top=VisualTreeHelper.GetOffset(candidate).Y;
+                    string id=((ThreadMessage)candidate.Tag).Entry.Id;
+                    if(top+candidate.ActualHeight+threadFeed.Margin.Top>threadScroll.VerticalOffset) {
+                        int index=paging ? threadStart+slot : messages.FindIndex(m=>m.Entry.Id==id);
+                        if(index>=0) {
+                            anchorId=id;
+                            anchorY=top-threadScroll.VerticalOffset;
+                            if(!paging) start=index-slot;
+                            break;
+                        }
+                    }
+                    slot++;
+                }
+            }
+            threadHistory=messages;
+            threadStart=Math.Max(0,Math.Min(last,start));
+            var visible=messages.GetRange(threadStart,Math.Min(ThreadPageSize,messages.Count-threadStart));
             var keep=new HashSet<string>(visible.Select(m=>m.Entry.Id));
             foreach(string id in threadCards.Keys.Where(id=>!keep.Contains(id)).ToArray()) {
                 threadFeed.Children.Remove(threadCards[id]); threadCards.Remove(id);
@@ -339,9 +389,10 @@ namespace OfficeChat {
                     bool rebuilt=card!=null;
                     if(rebuilt) threadFeed.Children.Remove(card);
                     card=ThreadBubble(m); threadCards[m.Entry.Id]=card;
-                    if(animate && !rebuilt) fresh.Add(card);
+                    if(animate && !rebuilt && !previous.Exists(old=>old.Entry.Id==m.Entry.Id)) fresh.Add(card);
                 }
                 else if(((ThreadMessage)card.Tag).Signature!=m.Signature) UpdateThreadBubble(card,m);
+                else card.Tag=m;
                 ApplyReactionBadge(card,m);
                 PlaceThreadElement(card,position++);
             }
@@ -357,18 +408,21 @@ namespace OfficeChat {
             if (empty && threadEmpty.Visibility!=Visibility.Visible) { threadEmpty.Visibility=Visibility.Visible; Motion.Appear(threadEmpty,0.9,0,12,new Point(0.5,0.6),320,true,true); }
             else if (!empty) threadEmpty.Visibility=Visibility.Collapsed;
             ShowThreadSkeleton(loading);
+            ThreadCard anchor;
             if(bottom) threadScroll.ScrollToEnd();
-            else if(anchor!=null && threadFeed.Children.Contains(anchor)) {
+            else if(anchorId!=null && threadCards.TryGetValue(anchorId,out anchor)) {
                 threadScroll.UpdateLayout();
-                threadScroll.ScrollToVerticalOffset(threadScroll.VerticalOffset+anchor.TranslatePoint(new Point(),threadScroll).Y-y);
+                double offset=VisualTreeHelper.GetOffset(anchor).Y-anchorY;
+                if(Math.Abs(offset-threadScroll.VerticalOffset)>0.01)
+                    threadScroll.ScrollToVerticalOffset(offset);
             }
             if(!threadIntroDone) {
                 // A conversation coming into view fades in as one surface. Only later arrivals get their own entrance.
-                if(visible.Length>0) {
+                if(visible.Count>0) {
                     var cards=threadFeed.Children.OfType<FrameworkElement>().ToList();
                     Motion.Cascade(cards,element=>{ var c=element as ThreadCard; return c!=null && ((ThreadMessage)c.Tag).Outgoing; });
                 }
-                threadIntroDone=visible.Length>0 || threadRevision!=null;
+                threadIntroDone=visible.Count>0 || threadRevision!=null;
             } else if(fresh.Count>0) {
                 foreach(var card in fresh) Motion.Pop(card,((ThreadMessage)card.Tag).Outgoing);
                 foreach(var card in fresh) PlayTextEffect(threadLayers,((ThreadMessage)card.Tag).Entry.Text);
@@ -649,13 +703,7 @@ namespace OfficeChat {
                 bounds.Intersect(new Rect(0,0,threadScroll.ViewportWidth,threadScroll.ViewportHeight));
                 if(!bounds.IsEmpty && bounds.Width>0 && bounds.Height>0) ids.Add(m.Entry.Id);
             }
-            // A tapback has no bubble of its own: it is folded into the badge of the message it reacts to,
-            // so it can never scroll into view. It counts as read once its conversation is open.
-            string target,emoji; bool remove;
-            foreach(var m in threadMessages) {
-                if(m.Thread==threadPeer && m.Entry.Unread && !m.Outgoing && ParseReaction(m.Entry.RawText,out target,out emoji,out remove) &&
-                    !ids.Contains(m.Entry.Id)) ids.Add(m.Entry.Id);
-            }
+            ids.AddRange(threadUnreadReactions);
             if(ids.Count==0) return;
             threadMarking=true;
             try {

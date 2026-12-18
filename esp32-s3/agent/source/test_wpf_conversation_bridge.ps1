@@ -142,6 +142,20 @@ try {
     $record.queued=1700000000
     $record.queued_ms=1700000000789L
     Write-ChatObject "$MailboxRoot/deliveries/$sent.json" $record
+    $full = Action ConversationSnapshot
+    $same = Action ConversationChanges $full.revision
+    Check ($same.delta -and !$same.messages.Count -and !$same.removed.Count) 'Unchanged history was resent'
+    $record.text='Updated'
+    Write-ChatObject "$MailboxRoot/deliveries/$sent.json" $record
+    $changed = Action ConversationChanges $same.revision
+    Check ($changed.delta -and $changed.messages.Count -eq 1 -and $changed.messages[0].text -ceq 'Updated') 'Edited row missing'
+    $fallback = Action ConversationChanges $same.revision
+    Check (!$fallback.delta -and $fallback.messages.Count -eq $full.messages.Count) 'Stale token must resync'
+    [IO.File]::Delete("$MailboxRoot/deliveries/$sent.json")
+    $gone = Action ConversationChanges $fallback.revision
+    Check ($gone.delta -and $gone.removed[0].id -ceq "sent-$sent") 'Deleted row survived'
+    $record.text=($full.messages | Where-Object id -ceq "sent-$sent").text
+    Write-ChatObject "$MailboxRoot/deliveries/$sent.json" $record
     $incoming = @{id=$sent;sender_id=$peer.id;sender_name=$peer.name;text='broadcast'}
     Write-ChatObject "$MailboxRoot\inbox\$sent.json" $incoming
     [IO.File]::SetLastWriteTimeUtc("$MailboxRoot/inbox/$sent.json",[DateTimeOffset]::FromUnixTimeMilliseconds(1699999999123L).UtcDateTime)

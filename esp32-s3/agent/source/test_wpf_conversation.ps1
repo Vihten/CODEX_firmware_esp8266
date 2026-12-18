@@ -60,6 +60,12 @@ $rows=@(foreach($i in 1..46){
     @{id=[guid]::NewGuid().ToString();conversation_id=$peer;sender_name='Робоче місце';text="Повідомлення $i";
       received=([datetimeoffset][datetime]::Today.AddDays(-2).AddHours(12).AddMinutes($i)).ToString('o');unread=$true;outgoing=$false}
 })
+# Older history spans several windows and includes variable-height bubbles.
+$rows[0].received=([datetimeoffset][datetime]::Today.AddDays(-4)).ToString('o')
+$rows+=@(foreach($i in 1..100){
+    @{id=[guid]::NewGuid().ToString();conversation_id=$peer;sender_name='Peer';text=("older $i " * (1+$i%12));
+      received=([datetimeoffset][datetime]::Today.AddDays(-3).AddMinutes($i)).ToString('o');unread=$true;outgoing=$false}
+})
 $rows[44]=@{id='sent-'+[guid]::NewGuid().ToString();conversation_id=$peer;sender_name='Ви';text='Чернетка';
     received=[datetimeoffset]::Now.AddSeconds(-20).ToString('o');outgoing=$true;can_recover=$true;items=@(@{name='archive.zip';kind='file'})}
 $rows+=@{id=$sent;conversation_id=$peer;sender_name='Ви';text=([string][char]0x2063+'⟦a⟧'+[char]0x2063+'Надіслано');received=[datetimeoffset]::Now.ToString('o');
@@ -198,9 +204,57 @@ try {
     Until {!(Field 'threadLoading') -and !(Field 'threadMarking')} 'Retry refresh pending'
     $window.Width=840; $window.UpdateLayout()
     Check ($out.ActualWidth -le 580) 'Wide layout lost its line-length limit'
-    $scroll.ScrollToTop()
-    Until {$cards.ContainsKey($rows[0].id)} 'Ordinary scrolling did not load older history'
-    Check ($scroll.VerticalOffset -gt 0) 'Older batch displaced viewport anchor'
+    $feed=Field 'threadFeed'
+    $limit=$type.GetField('ThreadPageSize','Static,NonPublic').GetRawConstantValue()
+    $tail=Field 'threadStart'
+    Check ($tail -gt 2*$limit) 'Fixture too short to test eviction'
+    $testedRefresh=$false
+    foreach($direction in -1,1,-1,1){
+        $goal=if($direction -lt 0){0}else{$tail}
+        while((Field 'threadStart') -ne $goal){
+            Until {!(Field 'threadLoading') -and !(Field 'threadMarking')} 'Read refresh pending'
+            $window.UpdateLayout()
+            $start=Field 'threadStart'
+            $ordered=@($feed.Children | Where-Object {$_.GetType().Name -eq 'ThreadCard'})
+            $anchor=if($direction -lt 0){$ordered[0]}else{$ordered[-1]}
+            $edge=if($direction -lt 0){0}else{$scroll.ScrollableHeight}
+            $y=[Windows.Media.VisualTreeHelper]::GetOffset($anchor).Y-$edge
+            $scroll.ScrollToVerticalOffset($edge)
+            Until {((Field 'threadStart')-$start)*$direction -gt 0} 'Window did not advance'
+            $window.UpdateLayout(); Pump
+            $actual=[Windows.Media.VisualTreeHelper]::GetOffset($anchor).Y-$scroll.VerticalOffset
+            Check ($anchor.Parent -eq $feed -and [Math]::Abs($actual-$y) -lt 2) "Lost anchor at $start ($y to $actual)"
+            Check ($cards.Count -eq $limit -and $feed.Children.Count -eq $limit+(Field 'threadDays').Count) 'Unbounded or stale visuals'
+            $history=Field 'threadHistory'
+            $first=Field 'threadStart'
+            for($j=0;$j -lt $limit;$j++){
+                $id=$history[$first+$j].Entry.Id
+                Check ($cards[$id].Parent -eq $feed) 'Gap in realized history'
+            }
+        }
+        if($goal -eq 0){
+            Check ($cards.ContainsKey($rows[0].id) -and !$cards.ContainsKey($sent) -and !$out.Parent) 'Tail not evicted'
+            Check (!$read.ContainsKey($rows[0].id)) 'Offscreen older row marked read'
+            if(!$testedRefresh){
+                Until {!(Field 'threadLoading') -and !(Field 'threadMarking')} 'Older window still updating'
+                $anchorId=$anchor.Tag.Entry.Id
+                $changed=$rows | Where-Object {$_.id -eq $anchorId}
+                $changed.text='Edited while reading history'
+                $rows[0].text="Extra line above anchor`nSecond line`nThird line"
+                $type.GetField('threadRevision','Instance,NonPublic').SetValue($app,$null)
+                $app.RefreshConversation()
+                Until {!(Field 'threadLoading') -and !(Field 'threadMarking')} 'Edited history did not settle'
+                $window.UpdateLayout(); Pump
+                $replacement=$cards[$anchorId]
+                Check (!$anchor.Parent -and (ById $replacement 'MessageBody').Text -ceq $changed.text) 'Stale edited bubble'
+                $actual=[Windows.Media.VisualTreeHelper]::GetOffset($replacement).Y-$scroll.VerticalOffset
+                Check ([Math]::Abs($actual-$y) -lt 2 -and !$cards.ContainsKey($sent)) 'Refresh lost the rebuilt anchor'
+                $testedRefresh=$true
+            }
+        } else {
+            Check ($cards.ContainsKey($sent) -and !$cards.ContainsKey($rows[0].id)) 'Tail not restored'
+        }
+    }
     SelectPeer 'all'
     Until {$cards.ContainsKey($group) -and !$cards.ContainsKey($sent)} 'Group contains direct history'
     Check (!$cards.ContainsKey("incoming-$peer-$transferId")) 'Incoming transfer leaked across threads'

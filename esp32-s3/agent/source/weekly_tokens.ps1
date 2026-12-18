@@ -58,7 +58,13 @@ function Read-WeeklyTokenState([string]$Path, [string]$Week) {
     }
 }
 
-function Save-WeeklyTokenState($State, [string]$Path) {
+function Get-TokenCheckpointHash($Source) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [Convert]::ToBase64String($sha.ComputeHash($Source)) }
+    finally { $sha.Dispose() }
+}
+
+function Save-WeeklyTokenState($State, [string]$Path, [hashtable]$Cache) {
     $temporary = "$Path.$PID.tmp"
     try {
         $previousRevision = [long]$State.Revision
@@ -75,11 +81,13 @@ function Save-WeeklyTokenState($State, [string]$Path) {
         }
         $json = $State | ConvertTo-Json -Compress -Depth 32
         $bytes = [Text.UTF8Encoding]::new($false).GetBytes($json)
+        if ($null -ne $Cache) { $digest = Get-TokenCheckpointHash $bytes }
         $stream = [IO.FileStream]::new($temporary, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
         try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) }
         finally { $stream.Dispose() }
         if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temporary, $Path, [NullString]::Value) }
         else { [IO.File]::Move($temporary, $Path) }
+        if ($null -ne $Cache) { $Cache.Hash = $digest }
     }
     catch { $State.Revision = $previousRevision; $State.PublishedSnapshot = $previousPublished; throw }
     finally { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force } }
@@ -282,40 +290,54 @@ function Update-WeeklyTokenState($State, [string]$SessionsRoot, [DateTimeOffset]
     return $changed
 }
 
-function New-WeeklyTokenScanner {
-    return @{ Worker = [PowerShell]::Create(); Pending = $null }
+# Missing logs retain their evidence. Both scanners must have finished every
+# present log, including records deferred by the previous scan-time cutoff.
+function Test-TokenInputsUnchanged($State, [string]$SessionsRoot) {
+    foreach ($file in (Get-ChildItem -LiteralPath $SessionsRoot -Filter '*.jsonl' -File -Recurse -ErrorAction Stop)) {
+        $weekly = $State.Files[$file.FullName]
+        $daily = $State.DailyLedger.Files[$file.FullName]
+        if ($null -eq $weekly -or $null -eq $daily -or $weekly.Offset -ne $file.Length -or
+            $weekly['Deferred'] -or $daily.Signature -cne ('{0}:{1}' -f $file.Length, $file.LastWriteTimeUtc.Ticks)) {
+            return $false
+        }
+    }
+    return $true
 }
 
-function Start-WeeklyTokenScan($Scanner, [string]$HelperPath, [string]$SessionsRoot, [string]$StatePath,
-    [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow, [string]$ReportIdentity = '', [switch]$ClaudeDaily) {
-    if ($null -ne $Scanner.Pending) { return $false }
-    $Scanner.Worker.Commands.Clear()
-    $Scanner.Worker.Streams.Error.Clear()
-    [void]$Scanner.Worker.AddScript({
-        param($HelperPath, $SessionsRoot, $StatePath, $Now, $ReportIdentity, $ClaudeDaily)
-        $ErrorActionPreference = 'Stop'
-        . $HelperPath
-        if ($ClaudeDaily) {
-            $state = Read-ClaudeDailyTokenState $StatePath
-            $changed = Update-ClaudeDailyTokenState $state $SessionsRoot $Now $ReportIdentity
-            if ($changed -and ($state.Files.Count -gt 0 -or $state.LastPath -or (Test-Path -LiteralPath $StatePath))) {
-                Save-DailyTokenState $state $StatePath $script:ClaudeTokenCheckpointBytes
+# Keep separate runspace-local caches for Claude and Codex. Hash committed
+# bytes rather than trusting timestamps, including same-size external edits.
+function Get-TokenCachedState([hashtable]$Cache, [string]$StatePath) {
+    if ($Cache['State'] -and $Cache.Path -ceq $StatePath -and [IO.File]::Exists($StatePath)) {
+        $stream = [IO.File]::Open($StatePath, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+            [IO.FileShare]::Read -bor [IO.FileShare]::Delete)
+        try {
+            if ((Get-TokenCheckpointHash $stream) -ceq $Cache.Hash) { return $Cache.State }
+        } finally { $stream.Dispose() }
+    }
+}
+
+function Invoke-CodexTokenScan([hashtable]$Cache, [string]$SessionsRoot, [string]$StatePath,
+    [DateTimeOffset]$Now, [string]$ReportIdentity) {
+    $day = Get-TokenDay $Now
+    $state = Get-TokenCachedState $Cache $StatePath
+    if ($null -eq $state -or $Cache.Day -cne $day -or $state.ReportIdentity -cne $ReportIdentity -or
+        -not (Test-TokenInputsUnchanged $state $SessionsRoot)) {
+        # Detach before mutation. A failed update or write must retry from disk.
+        $Cache.Clear()
+        if ($null -eq $state) {
+            $state = Read-WeeklyTokenState $StatePath (Get-TokenWeek $Now)
+            $migrating = $null -eq $state.DailyLedger
+            if ($migrating) {
+                # Import retained evidence, including logs no longer on disk. Never
+                # discard a corrupt sidecar and silently replace historical dates.
+                $state.DailyLedger = Read-DailyTokenState "$StatePath.daily-v1.json"
+                if (Test-Path -LiteralPath $StatePath) {
+                    $backup = "$StatePath.pre-dated-weekly.bak"
+                    if (-not (Test-Path -LiteralPath $backup)) { [IO.File]::Copy($StatePath, $backup, $false) }
+                }
             }
-            [pscustomobject]@{ Daily = @($state.Days.Values | Sort-Object Day -Descending); ReportIdentity = $state.ReportIdentity }
-            return
+            Assert-DailyTokenState $state.DailyLedger
         }
-        $state = Read-WeeklyTokenState $StatePath (Get-TokenWeek $Now)
-        $migrating = $null -eq $state.DailyLedger
-        if ($migrating) {
-            # Import retained evidence, including logs no longer on disk. Never
-            # discard a corrupt sidecar and silently replace historical dates.
-            $state.DailyLedger = Read-DailyTokenState "$StatePath.daily-v1.json"
-            if (Test-Path -LiteralPath $StatePath) {
-                $backup = "$StatePath.pre-dated-weekly.bak"
-                if (-not (Test-Path -LiteralPath $backup)) { [IO.File]::Copy($StatePath, $backup, $false) }
-            }
-        }
-        Assert-DailyTokenState $state.DailyLedger
         # Lifetime retains V2 counters/epochs. Only dated weekly attribution is
         # recounted; do not rebuild lifetime or clear dedup/offset checkpoints.
         [void](Update-WeeklyTokenState $state $SessionsRoot $Now)
@@ -332,11 +354,53 @@ function Start-WeeklyTokenScan($Scanner, [string]$HelperPath, [string]$SessionsR
         $state.ReportIdentity = $ReportIdentity
         # One atomic checkpoint contains lifetime, weekly and the exact daily
         # rows returned below. No window with independently committed reports.
-        Save-WeeklyTokenState $state $StatePath
-        $dailyRows = @($state.DailyLedger.Days.Values | Sort-Object Day -Descending)
-        # Only fully scanned, durably committed snapshots cross the boundary.
-        [pscustomobject]@{ Week = $state.Week; Total = $state.Total; LifetimeTotal = $state.LifetimeTotal; Revision = $state.Revision; ReportIdentity = $state.ReportIdentity; Daily = $dailyRows; DailyError = '' }
-    }).AddArgument($HelperPath).AddArgument($SessionsRoot).AddArgument($StatePath).AddArgument($Now).AddArgument($ReportIdentity).AddArgument($ClaudeDaily.IsPresent)
+        Save-WeeklyTokenState $state $StatePath $Cache
+        $Cache.Day = $day
+        $Cache.Path = $StatePath
+        $Cache.State = $state
+    }
+    $dailyRows = @($state.DailyLedger.Days.Values | Sort-Object Day -Descending | ForEach-Object { $_.Clone() })
+    # Only fully scanned, durably committed snapshots cross the boundary.
+    [pscustomobject]@{ Week = $state.Week; Total = $state.Total; LifetimeTotal = $state.LifetimeTotal; Revision = $state.Revision; ReportIdentity = $state.ReportIdentity; Daily = $dailyRows; DailyError = '' }
+}
+
+function New-WeeklyTokenScanner {
+    return @{ Worker = [PowerShell]::Create(); Pending = $null; Cache = @{} }
+}
+
+function Start-WeeklyTokenScan($Scanner, [string]$HelperPath, [string]$SessionsRoot, [string]$StatePath,
+    [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow, [string]$ReportIdentity = '', [switch]$ClaudeDaily) {
+    if ($null -ne $Scanner.Pending) { return $false }
+    $Scanner.Worker.Commands.Clear()
+    $Scanner.Worker.Streams.Error.Clear()
+    [void]$Scanner.Worker.AddScript({
+        param($HelperPath, $SessionsRoot, $StatePath, $Now, $ReportIdentity, $ClaudeDaily, $Cache)
+        $ErrorActionPreference = 'Stop'
+        . $HelperPath
+        if ($ClaudeDaily) {
+            $state = Get-TokenCachedState $Cache $StatePath
+            $hash = $Cache.Hash
+            $Cache.Clear()
+            if (!$state) {
+                $hash = $null
+                $state = Read-ClaudeDailyTokenState $StatePath
+            }
+            $changed = Update-ClaudeDailyTokenState $state $SessionsRoot $Now $ReportIdentity
+            if ($changed -and ($state.Files.Count -gt 0 -or $state.LastPath -or (Test-Path -LiteralPath $StatePath))) {
+                Save-DailyTokenState $state $StatePath $script:ClaudeTokenCheckpointBytes $Cache
+                $hash = $Cache.Hash
+            }
+            if ($hash) {
+                $Cache.State = $state
+                $Cache.Path = $StatePath
+                $Cache.Hash = $hash
+            }
+            [pscustomobject]@{ Daily = @($state.Days.Values | Sort-Object Day -Descending | ForEach-Object { $_.Clone() }); ReportIdentity = $state.ReportIdentity }
+            return
+        }
+        Invoke-CodexTokenScan $Cache $SessionsRoot $StatePath $Now $ReportIdentity
+    }).AddArgument($HelperPath).AddArgument($SessionsRoot).AddArgument($StatePath).AddArgument($Now).AddArgument($ReportIdentity)
+    [void]$Scanner.Worker.AddArgument($ClaudeDaily.IsPresent).AddArgument($Scanner.Cache)
     $Scanner.Pending = $Scanner.Worker.BeginInvoke()
     return $true
 }
@@ -352,6 +416,7 @@ function Receive-WeeklyTokenScan($Scanner) {
     catch {
         # Windows PowerShell can retain failed pipeline state when a worker is
         # reused. Retry in a fresh runspace; keep the durable checkpoint intact.
+        $Scanner.Cache.Clear()
         $Scanner.Worker.Dispose()
         $Scanner.Worker = [PowerShell]::Create()
         throw
@@ -367,7 +432,7 @@ function Stop-WeeklyTokenScanner($Scanner) {
             try { [void]$Scanner.Worker.EndInvoke($Scanner.Pending) } catch { }
         }
     }
-    finally { $Scanner.Pending = $null; $Scanner.Worker.Dispose() }
+    finally { $Scanner.Pending = $null; $Scanner.Worker.Dispose(); $Scanner.Cache.Clear() }
 }
 
 function New-WeeklyTokenPacket($State, [string]$Account, [string]$Client, [string]$Color, [string]$NameHex) {
@@ -676,7 +741,7 @@ function Update-DailyTokenRows($State, [hashtable]$Totals, [DateTimeOffset]$Now,
     return $changed
 }
 
-function Save-DailyTokenState($State, [string]$Path, [long]$MaximumBytes = [long]::MaxValue) {
+function Save-DailyTokenState($State, [string]$Path, [long]$MaximumBytes = [long]::MaxValue, [hashtable]$Cache) {
     $temporary = "$Path.$PID.tmp"
     try {
         $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($State | ConvertTo-Json -Compress -Depth 32))
@@ -685,6 +750,7 @@ function Save-DailyTokenState($State, [string]$Path, [long]$MaximumBytes = [long
         try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
         if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temporary, $Path, [NullString]::Value) }
         else { [IO.File]::Move($temporary, $Path) }
+        if ($null -ne $Cache) { $Cache.Hash = Get-TokenCheckpointHash $bytes }
     } finally { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force } }
 }
 

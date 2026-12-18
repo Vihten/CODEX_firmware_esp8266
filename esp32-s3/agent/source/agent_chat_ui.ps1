@@ -2615,14 +2615,26 @@ function Get-JournalFiles {
 }
 
 function Get-JournalMessages($files,$cache,$roster = (Get-TrustRoster)) {
+    $entries = Get-JournalEntries $files $cache
+    Resolve-JournalEntries $entries $roster
+}
+
+function Get-JournalEntries($files,$cache,$batch) {
     $entries = @{}
     $drafts = @{}
-    $labels = @{pending='очікує';delivered='доставлено';failed='не доставлено';uncertain='доставку не підтверджено'}
     foreach ($file in $files) {
         $version = "$($file.Length)/$($file.LastWriteTimeUtc.Ticks)"
         $cached = if ($null -ne $cache) { $cache[$file.FullName] }
         if ($cached -and $cached.Version -eq $version) { $m = $cached.Message } else {
-            try { $m = Read-ChatJson $file.FullName } catch { continue }
+            try {
+                if ($null -ne $batch -and $file.Directory.Name -eq 'deliveries') {
+                    $m = Read-ChatObject $file.FullName 2MB
+                    if ($m.id -ceq $file.BaseName) { $batch.records[$m.id] = $m }
+                } else { $m = Read-ChatJson $file.FullName }
+            } catch {
+                if ($null -ne $batch) { $batch.failed[$file.BaseName]=$true }
+                continue
+            }
             if ($null -ne $cache) { $cache[$file.FullName] = @{Version=$version;Message=$m} }
         }
         if ($file.BaseName -notmatch $chatUuid -or $file.BaseName -ne $m.id) { continue }
@@ -2655,6 +2667,11 @@ function Get-JournalMessages($files,$cache,$roster = (Get-TrustRoster)) {
             received=$when;peers=@($targets | ForEach-Object id);targetNames=$names;targets=@($targets);status=@();attachment_name=$attachmentName
             missingText=($m.text -isnot [string] -and !$draft)}
     }
+    return $entries
+}
+
+function Resolve-JournalEntries($entries,$roster) {
+    $labels = @{pending='очікує';delivered='доставлено';failed='не доставлено';uncertain='доставку не підтверджено'}
     $ordered = @($entries.Values | Sort-Object received,id)
     $names = @{board='Табло'}
     foreach ($m in $ordered) {

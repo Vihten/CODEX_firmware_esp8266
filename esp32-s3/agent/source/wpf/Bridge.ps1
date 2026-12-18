@@ -731,11 +731,60 @@ function Get-WpfPreviewPath([string]$rowId,[string]$key) {
     } finally { $stream.Dispose() }
 }
 
-function Get-WpfJournal {
+# Mailbox writes replace files atomically. A draft, its delivery and its receipts
+# form one revision. Keep only current entries in this UI runspace.
+$script:wpfHistory = $null
+function Get-WpfJournal([switch]$Unsorted) {
     $unread = Get-UnreadJournalIds
-    $files = @(Get-JournalFiles | Where-Object { $_.BaseName -cmatch $chatUuid -and $_.Length -le 2MB -and
-        !(($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) })
-    $messages = foreach ($m in (Get-JournalMessages $files $null)) {
+    $old = $script:wpfHistory
+    if (!$old -or $old.root -cne $MailboxRoot) { $old = @{versions=@{};entries=@{};rows=@{}} }
+    $versions = @{}
+    $files = [Collections.Generic.List[object]]::new()
+    foreach ($folder in 'inbox','seen','recovered','outbox','failed','deliveries') {
+        $dir = [IO.DirectoryInfo]::new([IO.Path]::Combine($MailboxRoot,$folder))
+        if (!$dir.Exists -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        foreach ($f in $dir.EnumerateFiles('*.json')) {
+            $id = [IO.Path]::GetFileNameWithoutExtension($f.Name)
+            if ($id -cnotmatch $chatUuid -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $f.Length -gt 2MB) { continue }
+            $versions[$id] += "/$folder/$($f.Length)/$($f.LastWriteTimeUtc.Ticks)"
+            $files.Add($f)
+        }
+    }
+    $receipts = [IO.DirectoryInfo]::new([IO.Path]::Combine($MailboxRoot,'peer-read'))
+    if ($receipts.Exists -and !($receipts.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        foreach ($dir in $receipts.EnumerateDirectories()) {
+            if ($versions.ContainsKey($dir.Name)) { $versions[$dir.Name] += "/read/$($dir.LastWriteTimeUtc.Ticks)" }
+        }
+    }
+    $dirty = @{}
+    foreach ($id in $versions.Keys) {
+        if ($versions[$id] -cne $old.versions[$id]) { $dirty[$id]=$true }
+    }
+    $entries = @{}
+    foreach ($key in $old.entries.Keys) {
+        $id = $key.Replace('sent-','')
+        if ($versions.ContainsKey($id) -and !$dirty[$id]) { $entries[$key]=$old.entries[$key] }
+    }
+    $batch = @{records=@{};failed=@{}}
+    if ($dirty.Count) {
+        $changed = @(foreach ($f in $files) { if ($dirty.ContainsKey($f.BaseName)) { $f } })
+        $updates = Get-JournalEntries $changed $null $batch
+        foreach ($key in $updates.Keys) { $entries[$key]=$updates[$key] }
+        # Do not cache an unsuccessful parse, including transient file races.
+        foreach ($id in $dirty.Keys) {
+            if ($batch.failed[$id] -or (!$entries.ContainsKey($id) -and !$entries.ContainsKey("sent-$id"))) { $versions.Remove($id) }
+        }
+    }
+    $rows = @{}
+    $messages = foreach ($m in (Resolve-JournalEntries $entries (Get-TrustRoster))) {
+        $cached = $old.rows[$m.id]
+        if ($cached -and !$dirty[$m.id.Replace('sent-','')] -and $cached.unread -eq $unread.ContainsKey($m.id) -and
+            $cached.sender_name -ceq $m.sender_name -and ($cached.peers -join ',') -ceq ($m.peers -join ',') -and
+            ($cached.targetNames -join [char]0) -ceq ($m.targetNames -join [char]0)) {
+            $rows[$m.id]=$cached
+            $cached
+            continue
+        }
         $outgoing = $m.id.StartsWith('sent-')
         if (!$outgoing -and (Test-ChatBoardNotice $m)) { continue }
         if ($outgoing) {
@@ -745,29 +794,32 @@ function Get-WpfJournal {
         }
         $record = $null
         $items = if (!$outgoing) { Get-WpfReceivedItems $m } else {
-            $journal = Join-Path $MailboxRoot "deliveries/$($m.id.Substring(5)).json"
-            if ([IO.File]::Exists($journal)) {
-                $record = Read-ChatObject $journal 2MB
-                if ($record.id -ceq $m.id.Substring(5)) {
-                    for ($i=0; $i -lt $record.items.Count; $i++) {
-                        $item = $record.items[$i]
-                        if ((Test-ChatAttachmentName $item.name) -and $item.kind -cin 'file','directory') {
-                            $row = @{name=$item.name;kind=$item.kind;size=(Get-WpfByteSize $item.size)}
-                            if ($record.local_sources.Count -eq $record.items.Count -and $record.local_sources[$i].Name -ceq $item.name) {
-                                $row.key = [string]$i
-                                $source = $record.local_sources[$i]
-                                if ($null -eq $row.size -and $item.kind -ceq 'file' -and $source.Kind -ceq 'file') {
-                                    $row.size = Get-WpfByteSize $source.size
-                                }
-                            }
-                            if ($null -eq $row.size -and $item.kind -ceq 'file' -and $record.items.Count -eq 1) {
-                                $row.size = Get-WpfByteSize ($record.targets | Select-Object -First 1).file_total
-                            }
-                            $row
-                        }
-                    }
-                } else { $record = $null }
+            $deliveryId = $m.id.Substring(5)
+            $record = $batch.records[$deliveryId]
+            # A roster rename may require a new presentation of an unchanged record.
+            if (!$dirty[$deliveryId]) {
+                $journal = [IO.Path]::Combine($MailboxRoot,'deliveries',"$deliveryId.json")
+                if ([IO.File]::Exists($journal)) { $record = Read-ChatObject $journal 2MB }
             }
+            if ($record -and $record.id -ceq $deliveryId) {
+                for ($i=0; $i -lt $record.items.Count; $i++) {
+                    $item = $record.items[$i]
+                    if ((Test-ChatAttachmentName $item.name) -and $item.kind -cin 'file','directory') {
+                        $row = @{name=$item.name;kind=$item.kind;size=(Get-WpfByteSize $item.size)}
+                        if ($record.local_sources.Count -eq $record.items.Count -and $record.local_sources[$i].Name -ceq $item.name) {
+                            $row.key = [string]$i
+                            $source = $record.local_sources[$i]
+                            if ($null -eq $row.size -and $item.kind -ceq 'file' -and $source.Kind -ceq 'file') {
+                                $row.size = Get-WpfByteSize $source.size
+                            }
+                        }
+                        if ($null -eq $row.size -and $item.kind -ceq 'file' -and $record.items.Count -eq 1) {
+                            $row.size = Get-WpfByteSize ($record.targets | Select-Object -First 1).file_total
+                        }
+                        $row
+                    }
+                }
+            } else { $record = $null }
         }
         $file = !$outgoing -and (Test-ChatAttachmentDescriptor $m.attachment)
         $rawId = if ($outgoing) { $m.id.Substring(5) } else { $m.id }
@@ -787,11 +839,15 @@ function Get-WpfJournal {
             if ($record) { Get-WpfTargetRows $record } else { Get-WpfTargetRows @{targets=$m.targets} }
         }
         $recover = $outgoing -and !$record.digest -and [IO.File]::Exists((Join-Path $MailboxRoot "failed/$rawId.json"))
-        @{id=$m.id;can_recover=[bool]$recover;conversation_id=$(if (!$outgoing -and (Test-ChatAnonymousText $m.text)) { 'anon' } else { Get-WpfConversationId $rawId $m.peers });outgoing=$outgoing;targets=@($targets | Where-Object {$_});sender_name=$m.sender_name;text=$m.text;received=$received.ToString('o');received_ms=$received.ToUnixTimeMilliseconds()
+        $row = @{id=$m.id;can_recover=[bool]$recover;conversation_id=$(if (!$outgoing -and (Test-ChatAnonymousText $m.text)) { 'anon' } else { Get-WpfConversationId $rawId $m.peers });outgoing=$outgoing;targets=@($targets | Where-Object {$_});sender_name=$m.sender_name;text=$m.text;received=$received.ToString('o');received_ms=$received.ToUnixTimeMilliseconds()
           peers=@($m.peers);targetNames=@($m.targetNames);status=@($m.status | Where-Object {$_})
           missingText=[bool]$m.missingText;unread=$unread.ContainsKey($m.id);has_file=[bool]($file -or (!$outgoing -and $items));items=@($items | Where-Object {$_})
           attachment_size=$legacySize;attachment_name=$(if ($outgoing) {$m.attachment_name} elseif ($file) {$m.attachment.name})}
+        $rows[$m.id]=$row
+        $row
     }
+    $script:wpfHistory = @{root=$MailboxRoot;versions=$versions;entries=$entries;rows=$rows;token=[guid]::NewGuid().ToString('N')}
+    if ($Unsorted) { return @{messages=@($messages)} }
     @{messages=@($messages | Sort-Object { $_.received_ms },{ $_.id })}
 }
 
@@ -842,7 +898,8 @@ function Save-WpfConversation([string]$selection) {
     @{id=$id}
 }
 
-function Get-WpfConversationSnapshot {
+function Get-WpfConversationSnapshot($since) {
+    $previous = $script:wpfHistory
     $roster = Get-WpfSeatRoster
     $threads = @{}
     foreach ($saved in (Get-WpfSavedConversations)) { $threads[$saved.id] = $saved }
@@ -853,7 +910,8 @@ function Get-WpfConversationSnapshot {
             $threads[$seat.id] = New-WpfConversationRow $seat.id $seat.name @($seat.id)
         }
     }
-    $messages = (Get-WpfJournal).messages
+    $delta = $since -and $previous -and $previous.root -ceq $MailboxRoot -and $previous.token -ceq $since
+    $messages = (Get-WpfJournal -Unsorted:$delta).messages
     # Listed only once something arrived anonymously; it can be read but never written to.
     if (@($messages | Where-Object conversation_id -ceq 'anon').Count) { $threads['anon'] = New-WpfConversationRow 'anon' 'Анонімні повідомлення' @() }
     $unread = 0
@@ -866,7 +924,16 @@ function Get-WpfConversationSnapshot {
         $threads[$id].last_message = [Math]::Max([long]$threads[$id].last_message,[long]$m.received_ms)
         if ($m.unread -and !$m.outgoing) { $threads[$id].unread++; $unread++ }
     }
-    @{messages=$messages;conversations=@($threads.Values | Sort-Object @{Expression={ $_.last_message };Descending=$true},{ $_.id });unread_count=$unread}
+    $removed = @()
+    if ($delta) {
+        $messages = @(foreach ($row in $messages) {
+            if (![object]::ReferenceEquals($previous.rows[$row.id],$row)) { $row }
+        })
+        $removed = @(foreach ($key in $previous.rows.Keys) {
+            if (!$script:wpfHistory.rows.ContainsKey($key)) { @{id=$key} }
+        })
+    }
+    @{revision=$script:wpfHistory.token;delta=[bool]$delta;removed=$removed;messages=$messages;conversations=@($threads.Values | Sort-Object @{Expression={ $_.last_message };Descending=$true},{ $_.id });unread_count=$unread}
 }
 
 function Get-WpfNextInbox {
@@ -945,7 +1012,7 @@ function Invoke-WpfChatAction {
     $lock = $null
     try {
         $arity = @{'composer-roster'=0;'composer-load'=0;'composer-clear'=0;'composer-save'=1;'composer-send'=1
-            ConversationSnapshot=0;ConversationEnsure=1;'composer-recover-id'=1;'composer-delivery'=1;'composer-recover'=0;'composer-retry'=2;'composer-cancel'=2;ItemPath=2;ImagePreviewPath=2;IncomingProgress=0;Journal=0;InboxNext=0;InboxShown=1
+            ConversationSnapshot=0;ConversationChanges=1;ConversationEnsure=1;'composer-recover-id'=1;'composer-delivery'=1;'composer-recover'=0;'composer-retry'=2;'composer-cancel'=2;ItemPath=2;ImagePreviewPath=2;IncomingProgress=0;Journal=0;InboxNext=0;InboxShown=1
             MarkRead=1;UnreadCount=0;Reply=2;FilePath=1;peers=0;approve=5;'replace-peer'=6;diagnostic=2;probe=1;TypingStart=2;TypingSnapshot=2
             'update-status'=0;'update-check'=0;restart=0;'board-pair'=0
             'giphy-owner'=0;'giphy-save'=1;'giphy-clear'=0;'giphy-refresh'=0}
@@ -1026,6 +1093,7 @@ function Invoke-WpfChatAction {
             }
             'ConversationEnsure' { $data = Save-WpfConversation $first }
             'ConversationSnapshot' { $data = Get-WpfConversationSnapshot }
+            'ConversationChanges' { $data = Get-WpfConversationSnapshot $first }
             'TypingStart' {
                 if (Test-WpfSignalPeer $first $second) {
                     Write-ChatObject (Join-Path $MailboxRoot 'typing-outgoing.json') @{

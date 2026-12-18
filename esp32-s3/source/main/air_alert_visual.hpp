@@ -89,6 +89,14 @@ inline bool iconPixel(uint8_t level, unsigned x, unsigned y) {
   return glyph && glyph[y][x] == '#';
 }
 
+inline bool isSilhouette(uint8_t level) { return level == 1 || level == 2; }
+
+// Use the exact same mirrored mask on the scene, chat and service screens.
+inline bool silhouettePixel(uint8_t level, unsigned x, unsigned y, unsigned width, unsigned height) {
+  if (!isSilhouette(level) || !cornerPixel(x, y, width, height)) return false;
+  return iconPixel(level, x < width / 2 ? x : width - 1 - x, y);
+}
+
 inline bool iconBackdrop(uint8_t level, unsigned x, unsigned y) {
   if (x >= kIconWidth || y >= kIconHeight) return false;
   for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx)

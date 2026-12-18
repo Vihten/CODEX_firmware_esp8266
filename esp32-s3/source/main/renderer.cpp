@@ -1288,29 +1288,34 @@ void drawBlackHole() {
     }
 }
 
-void drawAirAlertIndicator(bool alternateScreen, bool procedural = false) {
+void drawAirAlertIndicator(uint32_t now, bool alternateScreen, bool procedural = false) {
   const auto overlay = airAlertVisual.overlay();
   if (!air_alert::indicatorVisible(overlay.amount, control.on,
           control.maintenance != Maintenance::None, control.brightness)) return;
-  const float amount = overlay.amount * air_alert::cityBlinkGain(control.airAlertBlink, millis());
+  const float amount = overlay.amount * air_alert::cityBlinkGain(control.airAlertBlink, now);
   uint8_t *pixels = strip.getPixels();
   if (!pixels) return;
+  const auto level = airAlertVisual.glyphLevel();
+  if (amount <= 0) return;
   for (unsigned y = 0; y < air_alert::kIconHeight && y < MATRIX_HEIGHT; ++y)
     for (unsigned x = 0; x < MATRIX_WIDTH; ++x) {
       if (!air_alert::cornerPixel(x, y, MATRIX_WIDTH, MATRIX_HEIGHT)) continue;
-      const unsigned index = y * MATRIX_WIDTH + x;
-      const bool fixed = pgm_read_byte(&ENTRANCE_FIXED[index]) != 0;
-      // Service screens retain compact corners rather than covering their text.
-      if (alternateScreen && !fixed) continue;
-      const unsigned paneWidth = min(air_alert::kIconWidth, unsigned(MATRIX_WIDTH / 2));
-      const auto level = airAlertVisual.glyphLevel();
-      unsigned localX = x < MATRIX_WIDTH / 2 ? x : x - (MATRIX_WIDTH - paneWidth);
-      if (x >= MATRIX_WIDTH / 2 && (level == 1 || level == 2 || level == air_alert::kStaleWarningGlyph))
-        localX = paneWidth - 1 - localX;
-      const bool ink = alternateScreen || air_alert::iconPixel(level, localX, y);
-      if (!ink && !air_alert::iconBackdrop(level, localX, y)) continue;
-      // Preserve bright objects around the silhouette, but never punch holes in it.
-      if (!ink && !fixed && !procedural && effectMask[index]) continue;
+      bool ink = true;
+      if (air_alert::isSilhouette(level)) {
+        if (!air_alert::silhouettePixel(level, x, y, MATRIX_WIDTH, MATRIX_HEIGHT)) continue;
+      } else {
+        // Keep the existing contrast treatment for unknown/stale status only.
+        const unsigned index = y * MATRIX_WIDTH + x;
+        const bool fixed = pgm_read_byte(&ENTRANCE_FIXED[index]) != 0;
+        if (alternateScreen && !fixed) continue;
+        const unsigned paneWidth = min(air_alert::kIconWidth, unsigned(MATRIX_WIDTH / 2));
+        unsigned localX = x < MATRIX_WIDTH / 2 ? x : x - (MATRIX_WIDTH - paneWidth);
+        if (x >= MATRIX_WIDTH / 2 && level == air_alert::kStaleWarningGlyph)
+          localX = paneWidth - 1 - localX;
+        ink = alternateScreen || air_alert::iconPixel(level, localX, y);
+        if (!ink && (!air_alert::iconBackdrop(level, localX, y) ||
+                     (!fixed && !procedural && effectMask[index]))) continue;
+      }
       uint8_t *grb = pixels + physicalIndex(x, y) * 3;
       grb[0] = air_alert::composite(grb[0], ink ? overlay.green : 0, amount, control.brightness);
       grb[1] = air_alert::composite(grb[1], ink ? overlay.red : 0, amount, control.brightness);
@@ -1480,8 +1485,9 @@ bool showSceneWithChat(bool &sampled, uint32_t now) {
   });
   if (!sampled) return showFrame();
   static uint8_t background[height][MATRIX_WIDTH][3];
-  // Preserve both corner indicators through the whole blink and fade cycle.
-  const bool reserveCorners = airAlertVisual.overlay().amount > 0;
+  const auto level = airAlertVisual.glyphLevel();
+  const bool alertVisible = airAlertVisual.overlay().amount > 0 &&
+      air_alert::cityBlinkGain(control.airAlertBlink, now) > 0;
   uint8_t *pixels = strip.getPixels();
   uint8_t brightestInk = 0;
   const bool awaiting = chatScroll.awaitingDisplay();
@@ -1490,7 +1496,9 @@ bool showSceneWithChat(bool &sampled, uint32_t now) {
     for (int x = 0; x < MATRIX_WIDTH; ++x) {
       const unsigned index = physicalIndex(x, y + top);
       std::memcpy(background[y][x], pixels + 3 * index, 3);
-      if (reserveCorners && air_alert::cornerPixel(x, y + top, MATRIX_WIDTH, MATRIX_HEIGHT)) continue;
+      if (alertVisible && (air_alert::isSilhouette(level)
+          ? air_alert::silhouettePixel(level, x, y + top, MATRIX_WIDTH, MATRIX_HEIGHT)
+          : air_alert::cornerPixel(x, y + top, MATRIX_WIDTH, MATRIX_HEIGHT))) continue;
       const auto color = (names[x] & mask) ? strip.Color(110, 210, 255) :
                          (ink[x] & mask) ? strip.Color(255, 248, 215) : 0;
       strip.setPixelColor(index, color);
@@ -1823,7 +1831,7 @@ void renderTask(void *) {
             strip.setPixelColor(physicalIndex(x, y), strip.Color(color.red, color.green, color.blue));
           }, control.brightness);
         }
-        drawAirAlertIndicator(true);
+        drawAirAlertIndicator(now, true);
         const bool shown = showFrame();
         if (memorialExiting && memorialPosition == 0 && shown) {
           memorialExiting = false;
@@ -1878,7 +1886,7 @@ void renderTask(void *) {
           const uint8_t ipAlpha = uint8_t(std::lround(std::sqrt(255.0f * opacity)));
           if (ipTransition.fadingSky()) fadeIpBackdrop(ipAlpha, ipTransition.skyBrightness);
           else drawIpAddress(ipTransition.shown, ipAlpha);
-          drawAirAlertIndicator(true);
+          drawAirAlertIndicator(now, true);
           if (showFrame()) {
             // Keep rendering the final black IP frame until its output succeeds.
             if (!wantsIp && ipTransition.hidden(ipNow)) ipTransition.reset();
@@ -1895,7 +1903,7 @@ void renderTask(void *) {
             sceneTimelineAt = millis();
           }
           if (renderScene(animationFile, effectMaskFile, frame, flying)) {
-            drawAirAlertIndicator(false, blackHoleAmount() != 0);
+            drawAirAlertIndicator(now, false, blackHoleAmount() != 0);
             const bool allowChat = chatAllowed(requestedOn, memorialTransition);
             if (allowChat ? showSceneWithChat(chatSampled, now) : showFrame()) ipTransition.reset();
           }

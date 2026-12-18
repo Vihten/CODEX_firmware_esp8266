@@ -201,6 +201,31 @@ try {
     Check ($gifAck -ceq $gifId) 'No GIF acknowledgement'
     Check ((Action ImagePreviewPath @("sent-$gifId",'0')).path -ceq $pinned) 'Lost sender GIF preview'
     Check ((Get-FileHash (ReceivedPreview $gifId '0')).Hash -ceq $gifHash) 'GIF changed on delivery'
+    $gifReceipt=Read-ChatObject "$remote/inbox/$gifId.json"
+    $receivedGif=$gifReceipt.attachments[0].path
+    $cachedGif=Join-Path $remote ("received-media/"+$gifHash.ToLowerInvariant()+'.gif')
+    Check ([IO.File]::Exists($cachedGif)) 'GIF missing from receiver cache'
+    $locked=[IO.File]::Open($receivedGif,'Open','ReadWrite','None')
+    try {
+        Check ((ReceivedPreview $gifId '0') -ceq $cachedGif) 'Exclusive lock hid GIF'
+    } finally { $locked.Dispose() }
+    [IO.File]::Move($receivedGif,"$base/moved.gif")
+    [IO.File]::Move("$remote/inbox/$gifId.json","$remote/seen/$gifId.json")
+    Check ((ReceivedPreview $gifId '0') -ceq $cachedGif) 'Moved GIF disappeared from history'
+    & {
+        $MailboxRoot=$remote
+        Check ((Action ItemPath @($gifId,'0')).path -ceq $cachedGif) 'Moved GIF cannot be opened or dragged'
+    }
+    [IO.File]::WriteAllBytes($cachedGif,$bytes)
+    Reject { ReceivedPreview $gifId '0' } 'Modified cache exposed to preview'
+    $batchPhoto=$batchReceipt.attachments[$receivedImage]
+    $cachedPhoto=Join-Path $remote ("received-media/"+$batchPhoto.sha256+'.png')
+    [IO.File]::Delete($cachedPhoto)
+    Check ((ReceivedPreview $batchId ([string]$receivedImage)) -ceq $batchPhoto.path) 'Old preview did not resolve'
+    Check ([IO.File]::Exists($cachedPhoto)) 'Older photo did not backfill'
+    [IO.File]::Move($batchPhoto.path,"$base/moved.png")
+    Check ((ReceivedPreview $batchId ([string]$receivedImage)) -ceq $cachedPhoto) 'Moved batch PNG unavailable'
+    'PASS: locked, moved, archived, backfilled and tampered receiver media'
     [IO.File]::WriteAllBytes($gifPath,$bytes)
     Reject { Select-File $gifPath } 'PNG with GIF name'
     $nested=[IO.Directory]::CreateDirectory("$cache/nested").FullName

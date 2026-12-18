@@ -221,6 +221,13 @@ try {
         }
         Check (!(FindControl $toast 'AttachmentName').IsVisible) 'Photo still has file caption'
         Close-FixtureToast
+        # Only the verified receiver cache can supply the next presentation.
+        $downloaded=Join-Path $downloads 'Офісний чат/photo.png'
+        [IO.File]::Move($downloaded,(Join-Path $fixture 'moved-photo.png'))
+        $type.GetMethod('ShowInboxToast',$flags).Invoke($app,@((Make-Entry $row)))
+        $toast=$type.GetField('inboxToast',$flags).GetValue($app)
+        Check-Media
+        Close-FixtureToast
         $toast=Show-QuietUrgent $row
         Check-Media
         Close-FixtureToast

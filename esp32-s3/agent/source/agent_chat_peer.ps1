@@ -1522,6 +1522,7 @@ public sealed class PeerWireV1 : IDisposable {
                     throw new FileFailure("remote-integrity");
                 f.Flush(true);
             }
+            CacheReceivedMedia(root,staging,receipt.attachment.name,receipt.attachment.size,receipt.attachment.sha256);
             lock (gate) {
                 Require(AssertBinding(receipt.sender_id,receipt.sender_fingerprint)==receipt.sender_name,"Sender binding changed");
                 FileInboxSpace();
@@ -2436,6 +2437,57 @@ public sealed class PeerWireV1 : IDisposable {
         string ending=" ("+suffix.ToString(CultureInfo.InvariantCulture)+")";
         return directory ? leaf+ending : Path.GetFileNameWithoutExtension(leaf)+ending+Path.GetExtension(leaf);
     }
+    // Downloads is user-owned. Keep a bounded, independently verified local
+    // copy for the history, without ever failing a transfer on a cache miss.
+    static readonly object mediaGate=new object();
+    const long MediaBudget=256L*1024*1024;
+    public static void CacheReceivedMedia(string mailbox,string path,string name,long size,string digest) {
+        if(size<=0 || size>16L*1024*1024 || String.IsNullOrEmpty(digest) ||
+            !Regex.IsMatch(digest,@"\A[0-9a-f]{64}\z")) return;
+        try {
+            string ext=Path.GetExtension(name).ToLowerInvariant();
+            if(!Regex.IsMatch(ext,@"\A\.(gif|png|jpe?g|bmp|tiff?)\z")) return;
+            string dir=Path.Combine(mailbox,"received-media");
+            string target=Path.Combine(dir,digest+ext);
+            lock(mediaGate) {
+                EnsureFolder(dir);
+                WithDirectory(dir,()=>{
+                    if(File.Exists(target)) {
+                        using(var existing=OpenPlain(target,false,false,false,true))
+                        using(var sha=SHA256.Create())
+                            if(existing.Length==size && Hex(sha.ComputeHash(existing))==digest) return;
+                    }
+                    ulong available,total,free;
+                    if(!GetDiskFreeSpaceEx(dir,out available,out total,out free) || available<(ulong)size+64UL*1024*1024) return;
+                    string tmp=Path.Combine(dir,Guid.NewGuid().ToString("N")+".tmp");
+                    using(var src=OpenPlain(path,false,false,false,true)) {
+                        if(src.Length!=size) return;
+                        var dest=new FileStream(tmp,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None);
+                        try {
+                            using(dest)
+                            using(var sha=SHA256.Create()) {
+                                src.CopyTo(dest);
+                                dest.Position=0;
+                                if(dest.Length!=size || Hex(sha.ComputeHash(dest))!=digest) return;
+                            }
+                            if(File.Exists(target)) File.Replace(tmp,target,null);
+                            else File.Move(tmp,target);
+                        } finally { File.Delete(tmp); }
+                    }
+                    long bytes=0;
+                    int count=0;
+                    foreach(var file in new DirectoryInfo(dir).EnumerateFiles().OrderByDescending(f=>f.LastWriteTimeUtc)) {
+                        if(!Regex.IsMatch(file.Name,@"\A[0-9a-f]{64}\.(gif|png|jpe?g|bmp|tiff?)\z")) continue;
+                        bytes+=file.Length;
+                        if(++count>1024 || bytes>MediaBudget) {
+                            try { file.Delete(); } catch(IOException) {} catch(UnauthorizedAccessException) {}
+                        }
+                    }
+                });
+            }
+        } catch(IOException) {} catch(UnauthorizedAccessException) {} catch(InvalidDataException) {}
+          catch(ArgumentException) {} catch(NotSupportedException) {} catch(System.Security.SecurityException) {}
+    }
     static BatchReceipt MakeReceipt(BatchTransfer x,string senderName,string pin,string manifest,string destination,
                                    string[] roots,string[] hashes) {
         var descriptors=new Dictionary<string,BatchRoot>(StringComparer.OrdinalIgnoreCase);
@@ -2595,6 +2647,8 @@ public sealed class PeerWireV1 : IDisposable {
             if (!moved) throw new FileFailure("remote-save-io");
         }
         var receipt=MakeReceipt(x,senderName,pin,identity,journal.destination,roots,hashes);
+        foreach(var item in receipt.attachments)
+            if(!item.directory) CacheReceivedMedia(root,item.path,item.name,item.size,item.sha256);
         lock (gate) {
             Require(AssertBinding(x.Sender,pin)==senderName,"Sender binding changed");
             FileInboxSpace();

@@ -144,7 +144,13 @@ namespace OfficeChat {
                 if (!panel.IsLoaded || !panel.IsVisible) {release(); return;}
                 if (scroll!=null && scroll.IsAncestorOf(panel)) {
                     double y=panel.TranslatePoint(new Point(),scroll).Y;
-                    if (y>scroll.ViewportHeight+300 || y+panel.ActualHeight< -300) {release(); return;}
+                    if (y>scroll.ViewportHeight+300 || y+panel.ActualHeight< -300) {
+                        release();
+                        // A transient lock must not permanently suppress this row.
+                        // Retry on re-entry, without polling while it is off screen.
+                        failed=false; attempts=0;
+                        return;
+                    }
                 }
                 if (failed || pending!=null || retry!=null || image.Source!=null) return;
                 if (item.Size.HasValue && item.Size.Value>PreviewByteLimit) {

@@ -132,10 +132,12 @@ function Test-WpfReplySender($message) {
 
 function Get-WpfIncoming($id) {
     Assert-WpfUuid $id
-    foreach ($folder in 'seen','inbox') {
+    # A toast may move the record between the first two probes.
+    foreach ($folder in 'seen','inbox','seen') {
         $path = Join-Path $MailboxRoot "$folder/$id.json"
         if ([IO.File]::Exists($path)) {
-            $m = Read-ChatObject $path 2MB
+            try { $m = Read-ChatObject $path 2MB }
+            catch [IO.FileNotFoundException] { continue }
             if ($m.id -ceq $id -and $m.sender_name -is [string] -and $m.text -is [string]) { return $m }
         }
     }
@@ -700,6 +702,20 @@ function Get-WpfLegacySentPreview($id,$record) {
     } finally { $stream.Dispose() }
 }
 
+function Get-WpfMediaCopy($item) {
+    if (!$item -or $item.directory -or !(Test-ChatAttachmentDescriptor $item) -or
+        !(Test-WpfPreviewImageName $item.name) -or $item.size -gt 16MB) { return }
+    $ext = [IO.Path]::GetExtension($item.name).ToLowerInvariant()
+    $path = [IO.Path]::Combine($MailboxRoot,'received-media',($item.sha256+$ext))
+    if (!(Test-WpfLocalPreviewPath $path)) { return }
+    $stream = Open-WpfPreviewFile $path
+    try {
+        if ($stream.Length -eq $item.size -and (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ieq $item.sha256) {
+            return $path
+        }
+    } finally { $stream.Dispose() }
+}
+
 function Get-WpfPreviewPath([string]$rowId,[string]$key) {
     $legacy = $key -ceq 'legacy'
     if (!$legacy) {
@@ -715,7 +731,11 @@ function Get-WpfPreviewPath([string]$rowId,[string]$key) {
 
     Assert-WpfUuid $rowId
     $m = Get-WpfPreviewRecord 'seen' $rowId
-    if (!$m) { $m = Get-WpfPreviewRecord 'inbox' $rowId }
+    if (!$m) {
+        try { $m = Get-WpfPreviewRecord 'inbox' $rowId }
+        catch [IO.FileNotFoundException] { $m = $null }
+    }
+    if (!$m) { $m = Get-WpfPreviewRecord 'seen' $rowId }
     if ($m.sender_name -isnot [string] -or $m.text -isnot [string]) { return }
     if ($legacy) {
         if ($m.attachments) { return }
@@ -726,17 +746,29 @@ function Get-WpfPreviewPath([string]$rowId,[string]$key) {
     }
     if ($item.directory -or !(Test-ChatAttachmentDescriptor $item) -or !(Test-WpfPreviewImageName $item.name) -or
         $item.size -gt 16MB) { return }
-    $localDownloads = Get-WpfPreviewDownloads
-    if (!(Test-WpfLocalPreviewPath $localDownloads) -or !(Test-WpfLocalPreviewPath $item.path)) { return }
-    # Reuse the transfer validators without invoking the interactive resolver,
-    # which may create or follow a redirected Downloads directory.
-    function Get-ChatDownloadsDirectory { $localDownloads }
-    $path = if ($legacy) { Get-ChatAttachmentPath $MailboxRoot $rowId $item -Received } else { Get-ChatReceivedItemPath $m $index }
-    if (!$path) { return }
-    $stream = Open-WpfPreviewFile $path
     try {
-        if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ieq $item.sha256) { return $path }
-    } finally { $stream.Dispose() }
+        $localDownloads = Get-WpfPreviewDownloads
+        if ((Test-WpfLocalPreviewPath $localDownloads) -and (Test-WpfLocalPreviewPath $item.path)) {
+            function Get-ChatDownloadsDirectory { $localDownloads }
+            $path = if ($legacy) { Get-ChatAttachmentPath $MailboxRoot $rowId $item -Received } else { Get-ChatReceivedItemPath $m $index }
+            if (!$path) { return }
+            $stream = Open-WpfPreviewFile $path
+            try {
+                if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ine $item.sha256) { return }
+                # Backfill older receipts while the original is still available.
+                $ext = [IO.Path]::GetExtension($item.name).ToLowerInvariant()
+                $copy = [IO.Path]::Combine($MailboxRoot,'received-media',($item.sha256+$ext))
+                if (![IO.File]::Exists($copy)) {
+                    try {
+                        Initialize-ChatPeerWire
+                        [CodexLan.PeerWireV1]::CacheReceivedMedia($MailboxRoot,$path,$item.name,$item.size,$item.sha256)
+                    } catch { }
+                }
+                return $path
+            } finally { $stream.Dispose() }
+        }
+    } catch [IO.IOException] { } catch [UnauthorizedAccessException] { }
+    Get-WpfMediaCopy $item
 }
 
 # Mailbox writes replace files atomically. A draft, its delivery and its receipts
@@ -1096,6 +1128,7 @@ function Invoke-WpfChatAction {
                 }
                 $m = Get-WpfIncoming $first
                 $path = Get-ChatReceivedItemPath $m ([int]$second)
+                if (!$path -and [int]$second -lt $m.attachments.Count) { $path = Get-WpfMediaCopy $m.attachments[[int]$second] }
                 if (!$path) { throw 'Вкладення недоступне.' }
                 $data = @{path=$path}
             }
@@ -1166,11 +1199,13 @@ function Invoke-WpfChatAction {
                 $m = Get-WpfIncoming $first
                 if ($m.attachments) {
                     $path = Get-ChatReceivedItemPath $m 0
+                    if (!$path) { $path = Get-WpfMediaCopy $m.attachments[0] }
                     if (!$path) { throw 'Вкладення недоступне.' }
                     $data = @{path=$path}
                     break
                 }
                 $path = Get-ChatAttachmentPath $MailboxRoot $first $m.attachment -Received
+                if (!$path) { $path = Get-WpfMediaCopy $m.attachment }
                 if (!$path) { throw 'Файл недоступний.' }
                 $data = @{path=$path}
             }

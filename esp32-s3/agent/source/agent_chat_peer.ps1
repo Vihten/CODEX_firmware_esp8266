@@ -2090,29 +2090,68 @@ public sealed class PeerWireV1 : IDisposable {
         }
     }
     static JavaScriptSerializer BatchJson() { return new JavaScriptSerializer {MaxJsonLength=ManifestLimit,RecursionLimit=8}; }
-    // Only WPF's content-addressed PNG cache is a selectable source inside
+    // Only WPF's content-addressed PNG/GIF cache is a selectable source inside
     // the mailbox. A cached manifest goes through the same rule on replay.
     static string ClipboardDigest(string mailbox,string path,bool directory) {
         string prefix=Path.GetFullPath(mailbox).TrimEnd(Path.DirectorySeparatorChar)+Path.DirectorySeparatorChar;
         Require(!prefix.StartsWith(path.TrimEnd(Path.DirectorySeparatorChar)+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase),
             "Invalid attachment source");
         if (!path.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)) return null;
-        var match=Regex.Match(Path.GetFileName(path),@"\AЗображення-([0-9A-F]{64})\.png\z");
+        var match=Regex.Match(Path.GetFileName(path),@"\A(?:Зображення-(?<sha>[0-9A-F]{64})\.png|GIF-(?<sha>[0-9A-F]{64})\.gif)\z");
         Require(!directory && match.Success && String.Equals(Path.GetDirectoryName(path),
             Path.Combine(prefix,"clipboard-images"),StringComparison.OrdinalIgnoreCase),"Invalid clipboard image source");
-        return match.Groups[1].Value;
+        return match.Groups["sha"].Value;
+    }
+    static void CheckGif(Stream stream) {
+        Require(stream.Length>=27 && stream.Length<=16*1024*1024,"Invalid GIF size");
+        var signature=Encoding.ASCII.GetString(Exact(stream,6));
+        Require(signature=="GIF89a" || signature=="GIF87a","Invalid GIF header");
+        stream.Position=stream.Length-1;
+        Require(stream.ReadByte()==0x3b,"Incomplete GIF");
+        stream.Position=0;
+    }
+    // Picker IDs are not content hashes. Pin bytes once per distinct GIF, including
+    // drafts saved by older versions. Keep provider names in the user-facing message.
+    public static string PinPickerGif(string mailbox,string path) {
+        string folder=Path.Combine(Path.GetFullPath(mailbox),"clipboard-images");
+        Require(Path.GetFullPath(path)==path && String.Equals(Path.GetDirectoryName(path),folder,StringComparison.OrdinalIgnoreCase) &&
+            Regex.IsMatch(Path.GetFileName(path),@"\A(?:giphy-[a-zA-Z0-9]{1,64}|Noto-[a-z0-9-]{1,64}|Commons-[0-9]{1,20})\.gif\z"),
+            "Invalid GIF source");
+        using (var input=OpenPlain(path,false,false,false,true))
+        using (var sha=SHA256.Create()) {
+            CheckGif(input);
+            string digest=BitConverter.ToString(sha.ComputeHash(input)).Replace("-","");
+            string target=Path.Combine(folder,"GIF-"+digest+".gif");
+            WithDirectory(folder,()=>{
+                if (File.Exists(target)) return;
+                string temp=Path.Combine(folder,Guid.NewGuid().ToString("N")+".tmp");
+                var output=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None);
+                try {
+                    using (output) {
+                        input.Position=0;
+                        input.CopyTo(output);
+                    }
+                    try { File.Move(temp,target); }
+                    catch (IOException) { if (!File.Exists(target)) throw; }
+                } finally { File.Delete(temp); }
+            });
+            return target;
+        }
     }
     static FileStream OpenVerifiedClipboard(string path,string digest) {
         var stream=OpenPlain(path,false,false,false,true);
         try {
-            byte[] header={137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82};
-            byte[] end={0,0,0,0,73,69,78,68,174,66,96,130};
-            Require(stream.Length>=57 && Exact(stream,header.Length).SequenceEqual(header),"Invalid clipboard PNG");
-            stream.Position=stream.Length-end.Length;
-            Require(Exact(stream,end.Length).SequenceEqual(end),"Invalid clipboard PNG");
+            if (path.EndsWith(".gif",StringComparison.Ordinal)) CheckGif(stream);
+            else {
+                byte[] header={137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82};
+                byte[] end={0,0,0,0,73,69,78,68,174,66,96,130};
+                Require(stream.Length>=57 && Exact(stream,header.Length).SequenceEqual(header),"Invalid clipboard PNG");
+                stream.Position=stream.Length-end.Length;
+                Require(Exact(stream,end.Length).SequenceEqual(end),"Invalid clipboard PNG");
+            }
             stream.Position=0;
             using (var hash=SHA256.Create())
-                Require(BitConverter.ToString(hash.ComputeHash(stream)).Replace("-","")==digest,"Clipboard PNG digest mismatch");
+                Require(BitConverter.ToString(hash.ComputeHash(stream)).Replace("-","")==digest,"Clipboard image digest mismatch");
             stream.Position=0;
             return stream;
         } catch { stream.Dispose(); throw; }

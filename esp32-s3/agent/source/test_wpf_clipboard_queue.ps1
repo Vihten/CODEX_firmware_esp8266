@@ -178,6 +178,39 @@ try {
     function Select-File($candidate) {
         New-ChatSourceReferences $MailboxRoot @(@{Path=$candidate;Name=[IO.Path]::GetFileName($candidate);Kind='file'})
     }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $library=[IO.Compression.ZipFile]::OpenRead("$PSScriptRoot/wpf/gif-library.zip")
+    $gifPath=Join-Path $cache 'giphy-Fixture123.gif'
+    try { [IO.Compression.ZipFileExtensions]::ExtractToFile($library.GetEntry('cat.gif'),$gifPath) }
+    finally { $library.Dispose() }
+    $gifHash=(Get-FileHash $gifPath).Hash
+    $pinned=Join-Path $cache "GIF-$gifHash.gif"
+    foreach ($alias in 'Noto-cat.gif','Commons-123.gif') {
+        $other=Join-Path $cache $alias
+        [IO.File]::Copy($gifPath,$other)
+        Check ((Select-File $other).Path -ceq $pinned) 'Different GIF pin for identical bytes'
+    }
+    $gifDraft=@{text='';conversation_id=$bid;recipients=@(@{id=$bid;fingerprint=$b.Pin;seat=$null})
+        attachments=@(@{Path=$gifPath;Name='giphy-Fixture123.gif';Kind='file'});delivery_id=$null;recovered_id=$null}
+    $gifId=(Action composer-send (ConvertTo-Json $gifDraft -Depth 6 -Compress)).id
+    $gifMessage=Read-ChatObject "$MailboxRoot/outbox/$gifId.json"
+    $gifJournal=Read-ChatObject "$MailboxRoot/deliveries/$gifId.json"
+    Write-ChatSourceManifest $MailboxRoot $gifMessage $gifJournal.digest
+    $gifManifest=Read-ChatObject "$MailboxRoot/attempts/$gifId.manifest"
+    $gifAck=$a.StartFile2($bid,$gifId,$gifManifest.manifest,'').GetAwaiter().GetResult()
+    Check ($gifAck -ceq $gifId) 'No GIF acknowledgement'
+    Check ((Action ImagePreviewPath @("sent-$gifId",'0')).path -ceq $pinned) 'Lost sender GIF preview'
+    Check ((Get-FileHash (ReceivedPreview $gifId '0')).Hash -ceq $gifHash) 'GIF changed on delivery'
+    [IO.File]::WriteAllBytes($gifPath,$bytes)
+    Reject { Select-File $gifPath } 'PNG with GIF name'
+    $nested=[IO.Directory]::CreateDirectory("$cache/nested").FullName
+    [IO.File]::Copy($pinned,(Join-Path $nested 'giphy-1.gif'))
+    Reject { Select-File (Join-Path $nested 'giphy-1.gif') } 'Nested GIF'
+    $altered=[IO.File]::ReadAllBytes($pinned)
+    $altered[20]=$altered[20] -bxor 1
+    [IO.File]::WriteAllBytes($pinned,$altered)
+    Reject { Select-File $pinned } 'Modified cached GIF'
+    'PASS: picker GIF queue, loopback delivery, previews, content pin and tamper rejection.'
     $badHash=Join-Path $cache ('Зображення-'+('0'*64)+'.png')
     [IO.File]::WriteAllBytes($badHash,$bytes)
     $notPng=[Text.Encoding]::UTF8.GetBytes('Not a PNG')
@@ -185,7 +218,6 @@ try {
     try { $notPngName='Зображення-'+[BitConverter]::ToString($sha.ComputeHash($notPng)).Replace('-','')+'.png' } finally { $sha.Dispose() }
     $notPngPath=Join-Path $cache $notPngName
     [IO.File]::WriteAllBytes($notPngPath,$notPng)
-    $nested=[IO.Directory]::CreateDirectory("$cache/nested").FullName
     $wrongDir=Join-Path $nested $name
     [IO.File]::WriteAllBytes($wrongDir,$bytes)
     foreach ($invalid in $badHash,$notPngPath,$wrongDir,"$MailboxRoot\roster.json") {

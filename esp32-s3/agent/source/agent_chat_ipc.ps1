@@ -1684,6 +1684,10 @@ function New-ChatSourceReferences($Root,$Selection) {
             $mailbox.StartsWith(($path.TrimEnd('\')+'\'),[StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid attachment source' }
         if ($path.StartsWith($mailbox,[StringComparison]::OrdinalIgnoreCase)) {
             Initialize-ChatPeerWire
+            if ($item.Kind -ceq 'file' -and $path.EndsWith('.gif',[StringComparison]::Ordinal) -and
+                ![IO.Path]::GetFileName($path).StartsWith('GIF-',[StringComparison]::Ordinal)) {
+                $path = [CodexLan.PeerWireV1]::PinPickerGif($Root,$path)
+            }
             [CodexLan.PeerWireV1]::CheckClipboardSource($Root,$path,($item.Kind -ceq 'folder'))
         }
         # Reserve explicit names before allocating aliases so selecting an actual

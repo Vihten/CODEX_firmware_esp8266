@@ -1994,9 +1994,38 @@ function Invoke-ChatCycle($Root,$EndpointPath,$Context) {
     try { Update-ChatPeerProbe $Root $Context } catch { }
     try { Publish-ChatDiagnostics $Root $Context } catch { }
 }
+# Keep the EXE out of the PowerShell AST, script cache and suspended tray stack.
+function Get-OfficeChatScript([string]$Directory) {
+    $path = Join-Path $Directory 'agent_chat_ui.ps1'
+    $stream = [IO.File]::OpenRead($path)
+    try {
+        $reader = [IO.BinaryReader]::new($stream)
+        $head = [Text.Encoding]::UTF8.GetString($reader.ReadBytes(160)).TrimStart([char]0xfeff)
+        if ($head -cnotmatch '\A# LFUI1 (\d{1,6}) (\d{1,8}) ([0-9A-F]{64})\n') {
+            # Unpacked development tree or a pre-index upgrade.
+            return $path
+        }
+        $start = 3 + $Matches[0].Length + [int]$Matches[1]
+        $length = [int]$Matches[2]
+        $hash = $Matches[3]
+        $end = $start + $length
+        if ($length % 4 -or $end -gt $stream.Length -or $stream.Length-$end -gt 2MB) { throw 'Invalid UI index' }
+        $stream.Position = 3
+        $prefix = $chatUtf8.GetString($reader.ReadBytes($start-3))
+        $stream.Position = $end
+        $suffix = $chatUtf8.GetString($reader.ReadBytes($stream.Length-$end))
+        if (!$prefix.EndsWith(" = '") -or !$suffix.StartsWith("'")) { throw 'Invalid UI offset' }
+        $source = $prefix + "LFUI1:$start`:$length`:$hash" + $suffix
+        $errors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseInput($source,$path,[ref]$null,[ref]$errors)
+        if ($errors.Count) { throw 'Invalid UI source' }
+        return $ast.GetScriptBlock()
+    } finally { $stream.Dispose() }
+}
+
 function Show-AgentChatPairing($Root,$EndpointPath) {
     if (-not (Get-Command Get-ChatFont -CommandType Function -ErrorAction SilentlyContinue)) {
-        . (Join-Path $PSScriptRoot 'agent_chat_ui.ps1') -MailboxRoot $Root
+        . (Get-OfficeChatScript $PSScriptRoot) -MailboxRoot $Root
     }
     $ep = Get-ChatEndpoint $EndpointPath
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -2099,7 +2128,7 @@ function Start-ChatTrayRole($Directory,$Root,$Stop) {
         $handles = [Threading.WaitHandle[]]@($Stop,$open)
         $showComposer = $false
         while (-not $Stop.WaitOne(0)) {
-            & (Join-Path $Directory 'agent_chat_ui.ps1') -MailboxRoot $Root -ChatStopEvent $Stop -ChatOpenEvent $open -ShowComposer:$showComposer
+            & (Get-OfficeChatScript $Directory) -MailboxRoot $Root -ChatStopEvent $Stop -ChatOpenEvent $open -ShowComposer:$showComposer
             # Exit returned the message pump. Only this background tray role waits.
             if ([Threading.WaitHandle]::WaitAny($handles) -eq 0) { break }
             $showComposer = $true

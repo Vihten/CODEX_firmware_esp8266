@@ -4,16 +4,48 @@ param([string]$MailboxRoot = (Join-Path $env:LOCALAPPDATA 'CodexLanAgent\chat'),
       [Threading.WaitHandle]$ChatOpenEvent, [switch]$ShowComposer)
 
 . (Join-Path $PSScriptRoot 'agent_update.ps1')
-. (Join-Path $PSScriptRoot 'agent_chat_ipc.ps1')
+if (-not (Get-Command Get-OfficeChatScript -CommandType Function -ErrorAction Ignore)) {
+    . (Join-Path $PSScriptRoot 'agent_chat_ipc.ps1')
+}
 # wpf/build.ps1 replaces these two markers in the release staging copy only.
+function Read-OfficeChatExecutable([long]$Offset,[int]$Length) {
+    $stream = [IO.File]::OpenRead((Join-Path $PSScriptRoot 'agent_chat_ui.ps1'))
+    try {
+        $stream.Position = $Offset
+        $reader = [IO.StreamReader]::new($stream,[Text.Encoding]::ASCII,$false,32768)
+        $block = [char[]]::new(32768)
+        $stream.Position = $Offset + $Length - 2
+        $padding = [int]($stream.ReadByte() -eq 61) + [int]($stream.ReadByte() -eq 61)
+        $stream.Position = $Offset
+        $output = [byte[]]::new(($Length / 4) * 3 - $padding)
+        $used = 0
+        while ($Length -gt 0) {
+            $n = [Math]::Min($Length,$block.Length)
+            if ($reader.ReadBlock($block,0,$n) -ne $n) { throw 'Truncated Office Chat executable' }
+            $bytes = [Convert]::FromBase64CharArray($block,0,$n)
+            [Array]::Copy($bytes,0,$output,$used,$bytes.Length)
+            $used += $bytes.Length
+            $Length -= $n
+        }
+        if ($used -ne $output.Length) { throw 'Invalid Office Chat length' }
+        return ,$output
+    } finally { $stream.Dispose() }
+}
+
 function Start-PackedOfficeChat([string]$exe64,[string]$bridge64) {
     $root = [IO.Path]::GetFullPath($MailboxRoot).TrimEnd('\')
     Initialize-ChatMailbox $root
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
-        $payload = [ordered]@{'OfficeChat.exe'=[Convert]::FromBase64String($exe64);'Bridge.ps1'=[Convert]::FromBase64String($bridge64)}
-        $hashes = @{}
-        foreach ($name in $payload.Keys) { $hashes[$name] = [BitConverter]::ToString($sha.ComputeHash($payload[$name])).Replace('-','') }
+        $payload = [ordered]@{'OfficeChat.exe'=$null;'Bridge.ps1'=[Convert]::FromBase64String($bridge64)}
+        $hashes = @{'Bridge.ps1'=[BitConverter]::ToString($sha.ComputeHash($payload['Bridge.ps1'])).Replace('-','')}
+        if ($exe64 -cmatch '^LFUI1:(\d+):(\d+):([0-9A-F]{64})$') {
+            $offset = [long]$Matches[1]; $length = [int]$Matches[2]
+            $hashes['OfficeChat.exe'] = $Matches[3]
+        } else {
+            $payload['OfficeChat.exe'] = [Convert]::FromBase64String($exe64)
+            $hashes['OfficeChat.exe'] = [BitConverter]::ToString($sha.ComputeHash($payload['OfficeChat.exe'])).Replace('-','')
+        }
         $cache = Join-Path $root ("wpf\" + $hashes['OfficeChat.exe'].Substring(0,20) + '-' + $hashes['Bridge.ps1'].Substring(0,20))
         Assert-AgentPlainPath $cache
         [void][IO.Directory]::CreateDirectory($cache)
@@ -26,11 +58,20 @@ function Start-PackedOfficeChat([string]$exe64,[string]$bridge64) {
                 $path = Join-Path $cache $name
                 Assert-AgentPlainPath $path
                 if (-not [IO.File]::Exists($path) -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -cne $hashes[$name]) {
-                    Write-AgentDurable $path $payload[$name]
+                    $data = $payload[$name]
+                    if ($null -eq $data) {
+                        $data = Read-OfficeChatExecutable $offset $length
+                        if ([BitConverter]::ToString($sha.ComputeHash($data)).Replace('-','') -cne $hashes[$name]) {
+                            throw 'Office Chat payload changed during extraction'
+                        }
+                    }
+                    Write-AgentDurable $path $data
+                    $data = $null
                 }
             }
         } finally { if ($held) { $lock.ReleaseMutex() }; $lock.Dispose() }
     } finally { $sha.Dispose() }
+    $payload = $null
     $stopName = 'Local\OfficeChatStop-' + [guid]::NewGuid().ToString('N')
     $signal = [Threading.EventWaitHandle]::new($false,'ManualReset',$stopName)
     $app = $null

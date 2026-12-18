@@ -35,6 +35,7 @@ namespace OfficeChat {
                 using(var stream=typeof(AeroCaption).Assembly.GetManifestResourceStream("OfficeChat.NeoAero")) {
                     if(stream==null) return AeroTheme.Horizon;
                     image.BeginInit(); image.CacheOption=BitmapCacheOption.OnLoad;
+                    image.DecodePixelWidth=1920;
                     image.StreamSource=stream; image.EndInit();
                 }
                 image.Freeze();

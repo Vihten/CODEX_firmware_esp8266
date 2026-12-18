@@ -47,6 +47,14 @@ try {
     & $csc /nologo /langversion:5 /target:winexe /platform:anycpu /optimize+ /codepage:65001 "/out:$exe" "/win32icon:$ico" @resources @refs @files
     if ($LASTEXITCODE -ne 0) { throw "WPF compilation failed ($LASTEXITCODE)" }
     $wrapper = [IO.File]::ReadAllText((Join-Path $source 'agent_chat_ui.ps1'))
+    # Keep the legacy single-file installer, but index the large literal so
+    # long-lived runspaces can parse only the script around it.
+    $start = $wrapper.IndexOf('@@OFFICE_CHAT_EXE@@',[StringComparison]::Ordinal)
+    $prefix = [Text.Encoding]::UTF8.GetByteCount($wrapper.Substring(0,$start))
+    $size = (Get-Item -LiteralPath $exe).Length
+    $encodedLength = 4 * [math]::Ceiling($size / 3)
+    $digest = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+    $wrapper = "# LFUI1 $prefix $encodedLength $digest`n" + $wrapper
     foreach ($entry in @{OFFICE_CHAT_EXE=[IO.File]::ReadAllBytes($exe);OFFICE_CHAT_BRIDGE=$bridge}.GetEnumerator()) {
         $marker = '@@' + $entry.Key + '@@'
         if ([regex]::Matches($wrapper,[regex]::Escape($marker)).Count -ne 1) { throw "Expected one $marker in UI wrapper" }

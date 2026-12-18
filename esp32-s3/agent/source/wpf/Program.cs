@@ -132,7 +132,8 @@ namespace OfficeChat {
                 backend.SessionStateProxy.SetVariable("MailboxRoot",Root);
                 backend.SessionStateProxy.SetVariable("BridgePath",Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"Bridge.ps1"));
                 Execute(s=>s.AddScript(@"$ErrorActionPreference='Stop'
-. (Join-Path $InstallDirectory 'agent_chat_ui.ps1') -MailboxRoot $MailboxRoot
+. (Join-Path $InstallDirectory 'agent_chat_ipc.ps1')
+. (Get-OfficeChatScript $InstallDirectory) -MailboxRoot $MailboxRoot
 . $BridgePath",false));
                 BuildTray();
                 signals=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(80)};

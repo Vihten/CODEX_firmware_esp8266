@@ -516,25 +516,32 @@ function Read-NewSessionContent([System.IO.FileInfo]$File) {
         [void]$stream.Seek($offset, [System.IO.SeekOrigin]::Begin)
         $reader = [System.IO.StreamReader]::new($stream)
         try {
-            $text = $reader.ReadToEnd()
+            # Follow large appends without retaining the entire delta. A null tail
+            # means discard through the next newline, including across poll cycles.
+            $buffer = [char[]]::new(16384)
+            $tail = $remainders[$path]
+            while (($count = $reader.Read($buffer,0,$buffer.Length)) -gt 0) {
+                $chunk = [string]::new($buffer,0,$count)
+                $start = 0
+                while ($start -lt $count) {
+                    $end = $chunk.IndexOf("`n",$start)
+                    if ($end -lt 0) { $end = $count }
+                    if ($null -ne $tail) {
+                        if ($tail.Length + $end - $start -gt 262144) { $tail = $null }
+                        else { $tail += $chunk.Substring($start,$end-$start) }
+                    }
+                    if ($end -lt $count) {
+                        if ($null -ne $tail) { Apply-SessionLine $path $tail.TrimEnd("`r") $true }
+                        $tail = ''
+                    }
+                    $start = $end + 1
+                }
+            }
+            $remainders[$path] = $tail
             $offsets[$path] = $stream.Position
-        }
-        finally {
-            $reader.Dispose()
-        }
-    }
-    finally {
-        $stream.Dispose()
-    }
-
-    if ([string]::IsNullOrEmpty($text)) { return }
-    $sessionLastWrite[$path] = $File.LastWriteTime
-    $combined = [string]$remainders[$path] + $text
-    $lines = $combined -split "`n"
-    $remainders[$path] = $lines[-1]
-    for ($index = 0; $index -lt $lines.Count - 1; $index++) {
-        Apply-SessionLine $path $lines[$index].TrimEnd("`r") $true
-    }
+            $sessionLastWrite[$path] = $File.LastWriteTime
+        } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
 }
 
 function Get-CurrentActivity {

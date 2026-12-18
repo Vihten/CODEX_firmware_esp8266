@@ -683,12 +683,42 @@ function Test-DailyTokenDate([string]$Day) {
         [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$date))
 }
 
-function Read-DailyTokenFile([string]$Path, [DateTimeOffset]$Now, [string]$Oldest) {
+# Only resume a dated ledger after verifying the complete old prefix. File length
+# alone can't distinguish append from log replacement or session fork rewrites.
+function Get-DailyPrefixDigest([IO.Stream]$Stream,[long]$Count) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $Stream.Position = 0
+        $block = [byte[]]::new(65536)
+        while ($Count -gt 0) {
+            $n = $Stream.Read($block,0,[int][Math]::Min($Count,[long]$block.Length))
+            if (!$n) { return '' }
+            [void]$sha.TransformBlock($block,0,$n,$null,0)
+            $Count -= $n
+        }
+        [void]$sha.TransformFinalBlock($block,0,0)
+        return [Convert]::ToBase64String($sha.Hash)
+    } finally { $sha.Dispose() }
+}
+
+function Read-DailyTokenFile([string]$Path, [DateTimeOffset]$Now, [string]$Oldest, $Cached=$null) {
     $result = @{ SessionId = ''; Parent = ''; Events = @{}; Deferred = $false }
     $seen = $false; $previousInput = [long]0; $previousOutput = [long]0; $previousTicks = [long]0
     $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read,
         [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
     try {
+        $size = $stream.Length
+        $cursor = $Cached.Cursor
+        $offset = 0L
+        if ($cursor -and $Cached.Signature -and $cursor.Offset -gt 0 -and $cursor.Offset -lt $size -and
+            $cursor.Digest -and (Get-DailyPrefixDigest $stream $cursor.Offset) -ceq $cursor.Digest) {
+            $offset = [long]$cursor.Offset
+            $result.SessionId = $Cached.SessionId; $result.Parent = $Cached.Parent
+            $result.Events = $Cached.Events.Clone()
+            $seen = [bool]$cursor.Seen; $previousInput = [long]$cursor.Input
+            $previousOutput = [long]$cursor.Output; $previousTicks = [long]$cursor.Ticks
+        }
+        $stream.Position = $offset
         $reader = [IO.StreamReader]::new($stream)
         try {
             # Bounded record storage: skip oversized lines without retaining them.
@@ -760,6 +790,14 @@ function Read-DailyTokenFile([string]$Path, [DateTimeOffset]$Now, [string]$Oldes
                 if ($remainder.Length -gt $script:WeeklyTokenRecordLimit) { $remainder = ''; $skipping = $true }
             }
             if (-not $skipping -and $remainder) { . $consume $remainder }
+            # Never resume inside an unfinished UTF-8 record, or past future evidence.
+            if (!$result.Deferred -and $size -gt 0 -and $stream.Length -eq $size) {
+                $stream.Position = $size - 1
+                if ($stream.ReadByte() -eq 10) {
+                    $result.Cursor = @{ Offset=$size; Digest=(Get-DailyPrefixDigest $stream $size)
+                        Seen=$seen; Input=$previousInput; Output=$previousOutput; Ticks=$previousTicks }
+                }
+            }
         } finally { $reader.Dispose() }
     } finally { $stream.Dispose() }
     return $result
@@ -774,7 +812,7 @@ function Update-DailyTokenState($State, [string]$SessionsRoot, [DateTimeOffset]$
         $signature = '{0}:{1}' -f $file.Length, $file.LastWriteTimeUtc.Ticks
         $cached = $State.Files[$path]
         if ($null -ne $cached -and $cached.Signature -ceq $signature) { continue }
-        $parsed = Read-DailyTokenFile $path $Now $oldest
+        $parsed = Read-DailyTokenFile $path $Now $oldest $cached
         $file.Refresh()
         # A writer may append during the read. Never cache a moving signature.
         if ($parsed.Deferred -or $signature -cne ('{0}:{1}' -f $file.Length, $file.LastWriteTimeUtc.Ticks)) {

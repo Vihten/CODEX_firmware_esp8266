@@ -157,6 +157,7 @@ namespace OfficeChat {
                 index++;
             }
             AddMessageActions(row,message,popup);
+            AddPinAction(row,message,popup);
             tapbackBar=popup;
             popup.IsOpen=true;
             if (Motion.Enabled) Motion.Appear(bar,0.6,0,10,new Point(0.15,1),Motion.Bubble,true,false);

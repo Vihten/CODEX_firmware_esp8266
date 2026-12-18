@@ -147,6 +147,7 @@ namespace OfficeChat {
             DockPanel.SetDock(threadError,Dock.Bottom); threadPane.Children.Add(threadError);
             threadHint=JournalLabel("",Ink); BackThreadLabel(threadHint,HorizontalAlignment.Left); threadHint.Margin=new Thickness(16,10,16,10);
             DockPanel.SetDock(threadHint,Dock.Top); threadPane.Children.Add(threadHint);
+            BuildPins();
             threadFeed=new StackPanel {Margin=new Thickness(18,10,18,12)};
             threadScroll=JournalId(new ScrollViewer {Content=threadFeed,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled},"ConversationScroll");
@@ -319,16 +320,17 @@ namespace OfficeChat {
                 .OrderBy(m=>m.Entry.Time).ThenBy(m=>m.Entry.Id,StringComparer.Ordinal).ToList();
         }
 
-        void PaintThread(bool switched,int direction=0) {
+        void PaintThread(bool switched,int direction=0,int jumpIndex=-1) {
             if(threadPainting) return;
             threadPainting=true;
-            try { LayoutThread(switched,direction); }
+            try { LayoutThread(switched,direction,jumpIndex); }
             finally { threadPainting=false; }
         }
 
-        void LayoutThread(bool switched,int direction) {
+        void LayoutThread(bool switched,int direction,int jumpIndex) {
             // Moving the window reuses the folded snapshot. Only data changes reselect history.
-            bool paging=direction!=0;
+            bool jumping=jumpIndex>=0;
+            bool paging=direction!=0 || jumping;
             var previous=threadHistory;
             var messages=paging ? previous : SelectedThread();
             if(switched) { threadIntroDone=false; GreyEnterThread(); }
@@ -337,10 +339,10 @@ namespace OfficeChat {
             bool animate=threadIntroDone && bottom && Motion.Enabled;
             var fresh=new List<ThreadCard>();
             int last=Math.Max(0,messages.Count-ThreadPageSize);
-            int start=bottom ? last : threadStart+direction*(ThreadPageSize/2);
+            int start=jumping ? jumpIndex-ThreadPageSize/2 : bottom ? last : threadStart+direction*(ThreadPageSize/2);
             string anchorId=null;
             double anchorY=0;
-            if(!bottom) {
+            if(!bottom && !jumping) {
                 // Use layout coordinates so entrance transforms cannot distort the correction.
                 // Keep the same relative slot on refresh even if rows before it disappeared.
                 int slot=0;
@@ -360,6 +362,7 @@ namespace OfficeChat {
                 }
             }
             threadHistory=messages;
+            UpdatePins(messages);
             threadStart=Math.Max(0,Math.Min(last,start));
             var visible=messages.GetRange(threadStart,Math.Min(ThreadPageSize,messages.Count-threadStart));
             var keep=new HashSet<string>(visible.Select(m=>m.Entry.Id));
@@ -589,6 +592,8 @@ namespace OfficeChat {
                 var body=JournalId(JournalBody(entry.MissingText ? "Текст не збережено" : entry.Text.TrimEnd()),"MessageBody");
                 body.Foreground=ThreadInk(message.Outgoing);
                 body.Margin=new Thickness(0,4,0,2); stack.Children.Add(body);
+                var link=LinkCard(entry.Text);
+                if(link!=null) stack.Children.Add(link);
             }
             if(entry.Items.Length>0) {
                 stack.Children.Add(JournalFiles(entry,false));

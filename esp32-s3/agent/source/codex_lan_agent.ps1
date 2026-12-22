@@ -52,6 +52,7 @@ $lastTokenSendWasWeekly = $false
 $claudePoller = $null
 $claudeHttpSender = $null
 $originHttpSender = $null
+$directHttpPool = $null
 $resetHttpSenders = @{}
 $nextResetReportAt = [DateTime]::MinValue
 $codexResetQuota = $null
@@ -1318,7 +1319,10 @@ function Update-ClaudeQuotaPoller($State, [DateTimeOffset]$Now = [DateTimeOffset
                 }
                 $State.LastSource = $source
                 $State.LastFailure = ''; $State.HttpStatus = 0; $State.RetrySeconds = 0; $State.LastStatus = 'ok'
-                $State.NextPoll = $Now.AddSeconds($State.PollSeconds)
+                # Retry delays apply only to failures. Refresh successful reads before their 90s TTL.
+                $State.PollSeconds = 60
+                $State.NextPoll = $result.FetchedAt.AddSeconds($State.PollSeconds)
+                if ($State.NextPoll -lt $Now.AddSeconds(5)) { $State.NextPoll = $Now.AddSeconds(5) }
             }
             else { Set-ClaudePollFailure $State $result $Now }
         }
@@ -1406,6 +1410,7 @@ function Start-ClaudeHttpSend($State, [byte[]]$Bytes, [string]$Address, [int]$Ht
     if ($null -eq $State -or $null -ne $State.Worker) { return }
     $State.Worker = [PowerShell]::Create()
     try {
+        if ($null -ne $script:directHttpPool) { $State.Worker.RunspacePool = $script:directHttpPool }
         [void]$State.Worker.AddScript("function Send-DirectHttpPacket { $((Get-Item 'function:Send-DirectHttpPacket').Definition) }")
         [void]$State.Worker.AddScript({
             param($Bytes, $Address, $HttpPort)
@@ -1826,6 +1831,15 @@ try {
     Write-AgentStatus "Agent name: $($metadata.Name); color: $($metadata.ColorHex6)"
     Write-AgentStatus 'Transmitting client identity, activity, remaining limit, and display metadata.'
 
+    # Four independent HTTP reporters, one in-flight request each. Reuse their
+    # PowerShell environments instead of creating up to four every five seconds.
+    try {
+        $directHttpPool = [RunspaceFactory]::CreateRunspacePool(1,4)
+        $directHttpPool.Open()
+    } catch {
+        if ($directHttpPool) { $directHttpPool.Dispose(); $directHttpPool = $null }
+        Write-AgentStatus 'HTTP pool unavailable; using individual workers.'
+    }
     $originHttpSender = @{ Worker=$null; Pending=$null; Stopping=$null; Started=[DateTimeOffset]::MinValue }
     foreach ($provider in @('codex', 'claude')) {
         $resetHttpSenders[$provider] = @{ Worker=$null; Pending=$null; Stopping=$null; Started=[DateTimeOffset]::MinValue }
@@ -1960,6 +1974,7 @@ finally {
     if ($null -ne $claudeHttpSender) { Stop-ClaudeQuotaWorker $claudeHttpSender }
     if ($null -ne $originHttpSender) { Stop-ClaudeQuotaWorker $originHttpSender }
     foreach ($sender in $resetHttpSenders.Values) { Stop-ClaudeQuotaWorker $sender }
+    if ($directHttpPool) { $directHttpPool.Dispose() }
     Stop-WeeklyTokenScanner $tokenScanner
     Stop-WeeklyTokenScanner $claudeDailyScanner
     $udp.Dispose()

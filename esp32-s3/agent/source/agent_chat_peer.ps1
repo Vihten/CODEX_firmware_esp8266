@@ -963,7 +963,7 @@ public sealed class PeerWireV1 : IDisposable {
         Require((dir.Attributes & FileAttributes.ReparsePoint)==0, "Invalid chime directory");
         return Path.Combine(dir.FullName,device+"-"+sender+"-"+uuid+".json");
     }
-    static void CreateRecord(string path, object record,bool replace=false) {
+    static void CreateRecord(string path, object record,bool replace=false,DateTime? dueUtc=null) {
         string temp = Path.Combine(Path.GetDirectoryName(path),Guid.NewGuid().ToString("N")+".tmp");
         try {
             byte[] data = Utf8.GetBytes(new JavaScriptSerializer().Serialize(record));
@@ -971,6 +971,8 @@ public sealed class PeerWireV1 : IDisposable {
                 f.Write(data,0,data.Length);
                 f.Flush(true);
             }
+            // Publish the retry deadline and attempt count together.
+            if (dueUtc.HasValue) File.SetLastWriteTimeUtc(temp,dueUtc.Value);
             if (replace) File.Replace(temp,path,null);
             else File.Move(temp,path);
         } finally { File.Delete(temp); }
@@ -1752,6 +1754,7 @@ public sealed class PeerWireV1 : IDisposable {
                 .FirstOrDefault(f=>File.GetLastWriteTimeUtc(f)<=now);
             if (path==null) return;
             if (File.GetCreationTimeUtc(path)<now.AddDays(-7)) { File.Delete(path); return; }
+            bool scheduled=false;
             try {
                 var r=ReadFileRecord<Signal>(path);
                 string uuid=Path.GetFileNameWithoutExtension(path);
@@ -1764,14 +1767,15 @@ public sealed class PeerWireV1 : IDisposable {
                 }
                 // Reserve the attempt durably before I/O, even if we lose power after sending.
                 r.attempts++;
-                CreateRecord(path,new {r.messageId,r.senderId,r.senderPin,r.attempts},true);
-                File.SetLastWriteTimeUtc(path,now.AddSeconds(30*(1 << (r.attempts-1))));
+                CreateRecord(path,new {r.messageId,r.senderId,r.senderPin,r.attempts},true,
+                    now.AddSeconds(30*(1 << (r.attempts-1))));
+                scheduled=true;
                 IPAddress target;
                 Exchange(r.senderId,uuid,null,out target,"READ1",null,r.senderPin,1800);
                 File.Delete(path);
             } catch (Exception) {
                 // The timestamp persists retry pacing across process restarts and skips unavailable peers.
-                if (File.Exists(path) && File.GetLastWriteTimeUtc(path)<=now)
+                if (!scheduled && File.Exists(path) && File.GetLastWriteTimeUtc(path)<=now)
                     File.SetLastWriteTimeUtc(path,now.AddSeconds(30));
             }
         });

@@ -151,7 +151,7 @@ try {
     [IO.File]::WriteAllBytes($staged,$changed)
     Reject { Action ImagePreviewPath @("sent-$legacyId",'legacy') } 'Tampered staged file'
     [IO.File]::WriteAllBytes($legacyReceipt.attachment.path,$changed)
-    Reject { ReceivedPreview $legacyId 'legacy' } 'Modified Downloads file with the same length'
+    Check ((Get-FileHash (ReceivedPreview $legacyId 'legacy')).Hash -ieq $digest) 'Modified FILE1 should resolve verified cache'
     $wrong=Join-Path $base $name
     [IO.File]::WriteAllBytes($wrong,$bytes)
     $legacyReceipt.attachment.path=$wrong
@@ -205,6 +205,20 @@ try {
     $receivedGif=$gifReceipt.attachments[0].path
     $cachedGif=Join-Path $remote ("received-media/"+$gifHash.ToLowerInvariant()+'.gif')
     Check ([IO.File]::Exists($cachedGif)) 'GIF missing from receiver cache'
+    $originalGif=[IO.File]::ReadAllBytes($receivedGif)
+    $replacement=$originalGif.Clone()
+    $replacement[0]=0
+    foreach ($length in $originalGif.Length,1) {
+        [IO.File]::WriteAllBytes($receivedGif,[byte[]]$replacement[0..($length-1)])
+        Check ((ReceivedPreview $gifId '0') -ceq $cachedGif) 'Replaced GIF hid verified preview'
+        & {
+            function Get-ChatDownloadsDirectory { "$base\b-downloads" }
+            $MailboxRoot=$remote
+            Check ((Action ItemPath @($gifId,'0')).path -ceq $cachedGif) 'Replacement used for open or drag'
+            Check ((Action FilePath @($gifId)).path -ceq $cachedGif) 'Replacement used for FilePath'
+        }
+    }
+    [IO.File]::WriteAllBytes($receivedGif,$originalGif)
     $locked=[IO.File]::Open($receivedGif,'Open','ReadWrite','None')
     try {
         Check ((ReceivedPreview $gifId '0') -ceq $cachedGif) 'Exclusive lock hid GIF'

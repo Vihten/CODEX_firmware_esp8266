@@ -35,9 +35,25 @@ function Get-LocalAgentUpdateStatus([switch]$Request) {
     } catch { return -1 }
 }
 
+# ReplaceFile can briefly deny opens even when readers share deletion.
+function Wait-ChatFileLock([Exception]$Failure,[int]$Attempt) {
+    $cause = $Failure.GetBaseException()
+    if ($Attempt -ge 5 -or $cause -isnot [IO.IOException] -or
+        $cause.HResult.ToString('X8') -notin '80070020','80070021') { return $false }
+    Start-Sleep -Milliseconds (10 -shl $Attempt)
+    return $true
+}
+
 function Read-ChatObject([string]$Path,[int]$MaximumBytes=16384) {
     Assert-AgentPlainPath $Path
-    $stream = [IO.File]::Open($Path,'Open','Read',[IO.FileShare]'Read,Delete')
+    for ($attempt=0; ; $attempt++) {
+        try {
+            $stream = [IO.File]::Open($Path,'Open','Read',[IO.FileShare]'Read,Delete')
+            break
+        } catch {
+            if (!(Wait-ChatFileLock $_.Exception $attempt)) { throw }
+        }
+    }
     try {
         if ($stream.Length -gt $MaximumBytes) { throw 'Mailbox record too large' }
         $length = [int]$stream.Length
@@ -48,7 +64,15 @@ function Read-ChatObject([string]$Path,[int]$MaximumBytes=16384) {
 }
 
 function Write-ChatObject($Path,$Value) {
-    Write-AgentDurable $Path ($chatUtf8.GetBytes((ConvertTo-Json -InputObject $Value -Depth 5 -Compress)))
+    $bytes = $chatUtf8.GetBytes((ConvertTo-Json -InputObject $Value -Depth 5 -Compress))
+    for ($attempt=0; ; $attempt++) {
+        try {
+            Write-AgentDurable $Path $bytes
+            return
+        } catch {
+            if (!(Wait-ChatFileLock $_.Exception $attempt)) { throw }
+        }
+    }
 }
 
 $script:ChatGiphyOwnerId = '5708924E'

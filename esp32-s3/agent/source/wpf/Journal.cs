@@ -432,10 +432,12 @@ namespace OfficeChat {
             };
             // Automatic image rendering uses only the local preview resolver.
             // Keep the interactive resolver on the actual buttons for images.
-            if (!inlineImage)
+            // Resolving a received file verifies its bytes. Never scan large files on hover.
+            bool probeOnHover=!inlineImage && (item.Directory || item.Size<=16L*1024*1024);
+            if (probeOnHover)
                 row.MouseEnter+=delegate {if(!journalDragging) availability();};
             open.PreviewKeyDown+=delegate {dragged=false;};
-            if(item.Legacy && !inlineImage) availability();
+            if(item.Legacy && probeOnHover) availability();
             Point? down = null;
             open.PreviewMouseLeftButtonDown += delegate(object sender,MouseButtonEventArgs e) {
                 down = e.GetPosition(open); dragged = false;

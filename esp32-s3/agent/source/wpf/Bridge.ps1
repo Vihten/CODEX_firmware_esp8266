@@ -719,6 +719,22 @@ function Get-WpfMediaCopy($item) {
     } finally { $stream.Dispose() }
 }
 
+# WPF open, copy and drag must resolve the same verified bytes as inline previews.
+function Resolve-WpfReceivedFile($item,$path) {
+    if (!$item -or $item.directory) { return $path }
+    if ($path -and $item.sha256 -cmatch '\A[0-9a-fA-F]{64}\z') {
+        try {
+            $stream = [IO.File]::Open($path,'Open','Read','Read')
+            try {
+                if ($stream.Length -eq $item.size -and (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ieq $item.sha256) {
+                    return $path
+                }
+            } finally { $stream.Dispose() }
+        } catch [IO.IOException] { } catch [UnauthorizedAccessException] { }
+    }
+    Get-WpfMediaCopy $item
+}
+
 function Get-WpfPreviewPath([string]$rowId,[string]$key) {
     $legacy = $key -ceq 'legacy'
     if (!$legacy) {
@@ -754,10 +770,15 @@ function Get-WpfPreviewPath([string]$rowId,[string]$key) {
         if ((Test-WpfLocalPreviewPath $localDownloads) -and (Test-WpfLocalPreviewPath $item.path)) {
             function Get-ChatDownloadsDirectory { $localDownloads }
             $path = if ($legacy) { Get-ChatAttachmentPath $MailboxRoot $rowId $item -Received } else { Get-ChatReceivedItemPath $m $index }
-            if (!$path) { return }
+            if (!$path) {
+                if ($item.path.StartsWith($localDownloads.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)) {
+                    return Get-WpfMediaCopy $item
+                }
+                return
+            }
             $stream = Open-WpfPreviewFile $path
             try {
-                if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ine $item.sha256) { return }
+                if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ine $item.sha256) { return Get-WpfMediaCopy $item }
                 # Backfill older receipts while the original is still available.
                 $ext = [IO.Path]::GetExtension($item.name).ToLowerInvariant()
                 $copy = [IO.Path]::Combine($MailboxRoot,'received-media',($item.sha256+$ext))
@@ -1131,7 +1152,7 @@ function Invoke-WpfChatAction {
                 }
                 $m = Get-WpfIncoming $first
                 $path = Get-ChatReceivedItemPath $m ([int]$second)
-                if (!$path -and [int]$second -lt $m.attachments.Count) { $path = Get-WpfMediaCopy $m.attachments[[int]$second] }
+                if ([int]$second -ge 0 -and [int]$second -lt $m.attachments.Count) { $path = Resolve-WpfReceivedFile $m.attachments[[int]$second] $path }
                 if (!$path) { throw 'Вкладення недоступне.' }
                 $data = @{path=$path}
             }
@@ -1202,13 +1223,13 @@ function Invoke-WpfChatAction {
                 $m = Get-WpfIncoming $first
                 if ($m.attachments) {
                     $path = Get-ChatReceivedItemPath $m 0
-                    if (!$path) { $path = Get-WpfMediaCopy $m.attachments[0] }
+                    $path = Resolve-WpfReceivedFile $m.attachments[0] $path
                     if (!$path) { throw 'Вкладення недоступне.' }
                     $data = @{path=$path}
                     break
                 }
                 $path = Get-ChatAttachmentPath $MailboxRoot $first $m.attachment -Received
-                if (!$path) { $path = Get-WpfMediaCopy $m.attachment }
+                $path = Resolve-WpfReceivedFile $m.attachment $path
                 if (!$path) { throw 'Файл недоступний.' }
                 $data = @{path=$path}
             }

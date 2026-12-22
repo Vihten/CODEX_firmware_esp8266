@@ -53,7 +53,7 @@ try {
     Write-ChatObject $journal @{id=$uuid;targets=@(@{id=$ids[1];pin='0'*64})}
     $action = Invoke-WpfChatAction MarkRead @($uuid) | ConvertFrom-Json
     if (!$action.ok) { throw $action.error }
-    Await 'reject wrong journal pin and retain for retry' { [IO.File]::GetLastWriteTimeUtc($intent) -gt [datetime]::UtcNow.AddSeconds(2) }
+    Await 'reject wrong journal pin and retain for retry' { $a.LastReceiveError -like '*Unknown delivery target*' -and [IO.File]::GetLastWriteTimeUtc($intent) -gt [datetime]::UtcNow.AddSeconds(2) }
     if (Test-Path $marker) { throw 'Wrong pin accepted' }
     Write-ChatObject $journal @{id=$uuid;targets=@(@{id=$ids[1];pin=$b.Pin})}
     [IO.File]::SetLastWriteTimeUtc($intent,[datetime]::UtcNow.AddSeconds(-1))
@@ -63,6 +63,8 @@ try {
     Stop-ChatPeerRuntime $a
     Stop-ChatPeerRuntime $b
     Write-ChatObject $intent $data
+    # Keep replay pending until both peers have reconnected.
+    [IO.File]::SetLastWriteTimeUtc($intent,[datetime]::UtcNow.AddMinutes(1))
     $a = Start-ChatPeerRuntime $ad $ids[0] Alice 127.0.0.2 127.0.0.3 $port 0
     $b = Start-ChatPeerRuntime $bd $ids[1] Bob 127.0.0.3 127.0.0.2 $port 0
     $a.Trust($ids[1],'Bob',$b.Pin)
@@ -80,7 +82,10 @@ try {
     $invalid = [guid]::NewGuid().ToString()
     $exhausted = "$bd/read-outgoing/$invalid.json"
     Write-ChatObject $exhausted @{messageId=$invalid;senderId=$ids[0];senderPin=$a.Pin;attempts=7}
-    Await 'eighth failed attempt recorded' { (Read-ChatObject $exhausted).attempts -eq 8 }
+    Await 'eighth failed attempt recorded' {
+        (Read-ChatObject $exhausted).attempts -eq 8 -and
+            [IO.File]::GetLastWriteTimeUtc($exhausted) -gt [datetime]::UtcNow.AddMinutes(30)
+    }
     [IO.File]::SetLastWriteTimeUtc($exhausted,[datetime]::UtcNow.AddSeconds(-1))
     Await 'exhausted receipt retired' { !(Test-Path $exhausted) }
     if (Test-Path "$ad/peer-read/$invalid") { throw 'Unknown message acknowledged' }

@@ -16,12 +16,14 @@ function Wait-For([scriptblock]$condition,[string]$failure) {
         $frame=[Windows.Threading.DispatcherFrame]::new()
         [void]$dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::ApplicationIdle,[Action]{$frame.Continue=$false})
         [Windows.Threading.Dispatcher]::PushFrame($frame)
+        $app.PollComposer()
         if(& $condition){return}
         Start-Sleep -Milliseconds 25
     } while($clock.Elapsed.TotalSeconds -lt 10)
-    throw "$failure ($((Field $app 'threadError').Text))"
+    throw "$failure ($($app.ConversationId) $((Field $app 'composerStatus').Text) $((Field $app 'threadError').Text))"
 }
 function FindControl($element,[string]$id) {
+    if($id -eq 'JournalItemsList' -and $element.GetType().Name -eq 'JournalItemsList'){return $element}
     if([Windows.Automation.AutomationProperties]::GetAutomationId($element) -eq $id){ return $element }
     for($i=0;$i -lt [Windows.Media.VisualTreeHelper]::GetChildrenCount($element);$i++){
         $found=FindControl ([Windows.Media.VisualTreeHelper]::GetChild($element,$i)) $id
@@ -35,11 +37,31 @@ try {
         $exe=Join-Path $fixture 'OfficeChat.exe'
         $encoded=[regex]::Match($packed,"(?m)^\s*\`$packedExe = '([A-Za-z0-9+/=]+)'").Groups[1].Value
         [IO.File]::WriteAllBytes($exe,[Convert]::FromBase64String($encoded))
-        & (Join-Path $PSHOME 'powershell.exe') -STA -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -FixtureDirectory $fixture
-        if($LASTEXITCODE){throw "WPF fixture failed ($LASTEXITCODE)"}
+        $launch={
+            $ErrorActionPreference='Stop'
+            # Isolate WPF's dispatcher from the console host's message loop.
+            $ui=[RunspaceFactory]::CreateRunspace()
+            $ui.ApartmentState='STA'
+            $ui.ThreadOptions='ReuseThread'
+            $runner=[PowerShell]::Create()
+            try {
+                $ui.Open()
+                $runner.Runspace=$ui
+                [void]$runner.AddCommand($env:LF_JOURNAL_SCRIPT).AddParameter('FixtureDirectory',$env:LF_JOURNAL_FIXTURE)
+                $runner.Invoke()
+                if ($runner.HadErrors) { throw ($runner.Streams.Error -join [Environment]::NewLine) }
+            } finally { $runner.Dispose(); $ui.Dispose() }
+        }
+        $env:LF_JOURNAL_SCRIPT=$PSCommandPath
+        $env:LF_JOURNAL_FIXTURE=$fixture
+        try {
+            & (Join-Path $PSHOME 'powershell.exe') -MTA -NoProfile -ExecutionPolicy Bypass -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($launch.ToString())))
+            if($LASTEXITCODE){throw "WPF fixture failed ($LASTEXITCODE)"}
+        } finally { $env:LF_JOURNAL_SCRIPT=$null; $env:LF_JOURNAL_FIXTURE=$null }
         return
     }
     $dispatcher=[Windows.Threading.Dispatcher]::CurrentDispatcher
+    $previousContext=[Threading.SynchronizationContext]::Current
     [Threading.SynchronizationContext]::SetSynchronizationContext([Windows.Threading.DispatcherSynchronizationContext]::new($dispatcher))
     $asm=[Reflection.Assembly]::LoadFrom((Join-Path $fixture 'OfficeChat.exe'))
     $type=$asm.GetType('OfficeChat.ChatApp')
@@ -59,6 +81,9 @@ try {
         . (Join-Path $InstallDirectory 'agent_chat_ui.ps1') -MailboxRoot $MailboxRoot
         . (Join-Path $InstallDirectory 'wpf/Bridge.ps1')
         Initialize-ChatMailbox $MailboxRoot
+        $peer=@{id='12345678';name='Peer';fingerprint=('A'*64);trusted=$true;online=$true}
+        Write-ChatObject "$MailboxRoot/roster.json" @{self_id='FFFFFFFF';self_name='Me';self_fingerprint=('C'*64);agents=@($peer);candidates=@()}
+        Write-ChatObject "$MailboxRoot/trusted/12345678.json" $peer
         # Redirect only the Downloads location through the production resolver's fixture argument.
         $global:downloadsResolver=(Get-Command Get-ChatDownloadsDirectory).ScriptBlock
         function global:Get-ChatDownloadsDirectory { & $global:downloadsResolver $fixtureDownloads }
@@ -106,14 +131,14 @@ try {
     Check ([IO.File]::Exists((Join-Path $mailbox "seen/$id.json"))) 'InboxShown did not acknowledge receipt'
     Check ([IO.File]::Exists((Join-Path $mailbox "unread/$id.json"))) 'Toast did not create an unread ticket'
     Check ((Field $app 'transfers').Count -eq 0) 'Receipt must supersede its progress snapshot immediately'
-    $list=$group.Content.Child.Children | Where-Object {$_ -is [Windows.Controls.ListBox]}
+    $list=FindControl $group 'JournalItemsList'
     Check ($list.Items.Count -eq 2) 'Expected two roots in one toast'
     foreach($index in 0,1) {
         $item=$list.Items[$index]
         $list.ScrollIntoView($item)
         $list.UpdateLayout()
         $container=$list.ItemContainerGenerator.ContainerFromIndex($index)
-        Check ($container.Content.Children.Count -eq 3) 'Missing copy, reveal, or open control'
+        Check ($container.Content.Children.Count -eq 1) 'Toast uses a single attachment action'
         $name=FindControl $container 'AttachmentName'
         $open=FindControl $container 'OpenAttachment'
         $kind=if($index -eq 0){'FileGlyph'}else{'FolderGlyph'}
@@ -142,10 +167,21 @@ try {
         $suffix=$name.ContentEnd.GetPositionAtOffset(-4).GetCharacterRect([Windows.Documents.LogicalDirection]::Forward)
         Check ([Math]::Abs($suffix.Top-$end.Top) -lt 1) 'Filename extension split across lines'
         Check ($end.Right -le $name.ActualWidth+1 -and $end.Bottom -le $name.ActualHeight+1) 'Wrapped extension clipped'
-        $reveal=FindControl $container 'RevealAttachment'
-        Check ($reveal.Content -is [Windows.Shapes.Path] -and $reveal.ToolTip -ceq 'Показати в папці' -and
-            [Windows.Automation.AutomationProperties]::GetName($reveal) -ceq $reveal.ToolTip) 'Reveal needs an icon, tooltip and accessible name'
     }
+
+    $sender=FindControl $group 'ToastSender'
+    $sender.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+    $chat=Field $app 'composerWindow'
+    Wait-For { $chat.IsVisible -and $app.ConversationId -ceq '12345678' -and (FindControl $chat $id) } 'Toast did not open receipt in its conversation'
+    Check (!$group.IsVisible) 'Navigating to sender left receipt toast open'
+    $card=FindControl $chat $id
+    $roots=FindControl $card 'JournalItemsList'
+    Check ($roots.Items.Count -eq 2) 'Conversation split the transfer or lost roots'
+    $list=$roots
+    $list.UpdateLayout()
+    $reveal=FindControl ($list.ItemContainerGenerator.ContainerFromIndex(0)) 'RevealAttachment'
+    Check ($reveal.Content -is [Windows.Shapes.Path] -and $reveal.ToolTip -ceq 'Показати в папці' -and
+            [Windows.Automation.AutomationProperties]::GetName($reveal) -ceq $reveal.ToolTip) 'Reveal needs an icon, tooltip and accessible name'
     # Reveal a generated file without opening it. Verify the shell selection using Explorer automation.
     $shell=New-Object -ComObject Shell.Application
     $existing=@($shell.Windows() | ForEach-Object { $_.HWND })
@@ -166,7 +202,7 @@ try {
     } while($timer.Elapsed.TotalSeconds -lt 10)
     Check ($selected -contains $file) 'Explorer did not select the received file'
     $list.ScrollIntoView($list.Items[1])
-    $group.UpdateLayout()
+    $list.UpdateLayout()
     $folderOpen=FindControl ($list.ItemContainerGenerator.ContainerFromIndex(1)) 'OpenAttachment'
     $folderOpen.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
     $timer.Restart()
@@ -183,14 +219,6 @@ try {
         if(!$openedFolder){Start-Sleep -Milliseconds 100}
     } while(!$openedFolder -and $timer.Elapsed.TotalSeconds -lt 10)
     Check $openedFolder 'Open action did not open received folder'
-    $sender=FindControl $group 'ToastSender'
-    $sender.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
-    $chat=Field $app 'composerWindow'
-    Wait-For { $chat.IsVisible -and $app.ConversationId -ceq '12345678' -and (FindControl $chat $id) } 'Toast did not open receipt in its conversation'
-    Check (!$group.IsVisible) 'Navigating to sender left receipt toast open'
-    $card=FindControl $chat $id
-    $roots=$card.Child.Children | Where-Object {$_ -is [Windows.Controls.ListBox]}
-    Check ($roots.Items.Count -eq 2) 'Conversation split the transfer or lost roots'
     [IO.File]::SetLastWriteTimeUtc($progress,[datetime]::UtcNow.AddSeconds(2))
     $app.PollInbox()
     Check (!(Field $app 'inboxToast')) 'Completed transfer toast reappeared'
@@ -198,11 +226,13 @@ try {
     [IO.File]::Delete($progress)
     $app.PollInbox()
     Check ((Field $app 'transfers').Count -eq 0) 'Mailbox retained stale transfer after snapshot removal'
+    # Explorer took focus. Only an active conversation can send read receipts.
+    [void]$chat.Activate()
     Wait-For { [IO.File]::Exists((Join-Path $mailbox "read/$id.json")) } 'Visible conversation did not mark receipt read'
     $legacyId=[guid]::NewGuid().ToString()
     $legacyPath=Join-Path $downloads 'legacy (1).txt'
     [IO.File]::WriteAllText($legacyPath,'test')
-    $legacy=@{id=$legacyId;sender_name='Peer';sender_id='12345678';text='';
+    $legacy=@{id=$legacyId;sender_fingerprint=('A'*64);sender_name='Peer';sender_id='12345678';text='';
         attachment=@{name='legacy.txt';path=$legacyPath;size=4;sha256=$hash}}
     [IO.File]::WriteAllText((Join-Path $mailbox "inbox/$legacyId.json"),(ConvertTo-Json $legacy -Depth 5))
     $app.PollInbox()
@@ -234,6 +264,7 @@ try {
     if($fixtureExplorer -and $fixtureExplorer.Document.Folder.Self.Path -ieq $batch){$fixtureExplorer.Quit()}
     if($bootstrap){$bootstrap.Dispose()}
     if($rs){$rs.Dispose()}
+    if($FixtureDirectory){[Threading.SynchronizationContext]::SetSynchronizationContext($previousContext)}
     if(!$FixtureDirectory){
         $actual=[IO.Path]::GetFullPath($fixture)
         if([IO.Path]::GetDirectoryName($actual) -ine [IO.Path]::GetTempPath().TrimEnd('\') -or

@@ -238,7 +238,7 @@ try {
     $commitNow=[DateTimeOffset]::UtcNow
     Update-ClaudeQuotaPoller $poller $commitNow
     Assert ($null -ne $poller.Quota -and $poller.Quota.Remaining -eq 100 -and $null -eq $poller.Quota.ResetAt) 'Poller commits unused null-reset quota'
-    Assert (($poller.NextPoll-$commitNow).TotalSeconds -eq 60) 'Successful poll schedules 60 seconds'
+    Assert (($poller.NextPoll-$poller.Quota.FetchedAt).TotalSeconds -eq 60) 'Successful poll schedules 60 seconds'
     $observed=$poller.Quota.FetchedAt
     Assert ((New-ClaudeQuotaPacket $poller '53197668' '12345678' $observed) -like 'LFC2,53197668,12345678,100,*,90000') 'Poller unused result reaches bounded LFC2'
     $poller.NextPoll=$observed.AddHours(1)
@@ -276,7 +276,8 @@ try {
     Assert ($poller.Quota.Remaining -eq 66) 'Runspace result committed'
     Assert ($poller.VerifiedProfile.GrantDigest -ceq $verified.GrantDigest) 'Worker receives verified cache through AddArgument'
     Assert ($poller.VerifiedProfile.CheckedAt -eq $verified.CheckedAt) 'Worker preserves verification timestamp'
-    Assert (($poller.NextPoll - [DateTimeOffset]::UtcNow).TotalSeconds -gt 175 -and $poller.PollSeconds -eq 180) 'Success retains learned interval'
+    Assert ($poller.PollSeconds -eq 60 -and $poller.NextPoll -gt [DateTimeOffset]::UtcNow -and
+        (Test-ClaudeQuotaFresh $poller.Quota $poller.NextPoll.AddSeconds(20))) 'Recovery schedules refresh within TTL including worker timeout'
     Assert ($null -eq $poller.Worker) 'Worker disposed'
     Assert ($poller.LastFailure -eq '' -and $poller.HttpStatus -eq 0 -and $poller.Failures -eq 0) 'Recovery clears failure state'
     Assert ($script:quotaMessages[$script:quotaMessages.Count - 1] -eq 'Claude quota recovered (source=cli, remaining=66%).') 'Recovery logged once with curated source and quota'
@@ -346,6 +347,23 @@ try {
     Update-ClaudeHttpSender $sender
     Assert ($null -ne $sender.Stopping) 'HTTP cancellation after 750ms'
 } finally { Stop-ClaudeQuotaWorker $sender }
+# Reused reporter workers must not carry over the preceding packet or endpoint.
+$script:directHttpPool=[RunspaceFactory]::CreateRunspacePool(1,1)
+$script:directHttpPool.Open()
+function Send-DirectHttpPacket($Bytes) { $Bytes[0]=$DirectHttpPort }
+try {
+    foreach ($marker in 55,66,77) {
+        $packet=[byte[]]@(0)
+        Start-ClaudeHttpSend $sender $packet '127.0.0.1' $marker
+        Assert ($sender.Pending.AsyncWaitHandle.WaitOne(3000)) 'Pooled send stalled'
+        Update-ClaudeHttpSender $sender
+        Assert ($null -eq $sender.Worker -and $packet[0] -eq $marker) 'Stale pooled HTTP arguments'
+    }
+} finally {
+    Stop-ClaudeQuotaWorker $sender
+    $script:directHttpPool.Dispose()
+    $script:directHttpPool=$null
+}
 # Use the established heartbeat harness to preserve LFA3 assertions and inspect routing.
 . (Join-Path $PSScriptRoot 'test_quota_identity.ps1')
 $node = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Send-Heartbeat' }, $true)

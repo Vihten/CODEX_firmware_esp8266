@@ -592,26 +592,67 @@ function Test-ChatStatsFormat($Value) {
         $Value -cmatch '\A[0-9]{8}(?:,(?:-1|[0-9]{1,16})){4}(?:,(?:-1|[0-9]{1,2}|100)){2},[0-9]{10}\z')
 }
 
+# Merge only counters from the same pinned agent. Missing is -1; zero
+# and downward corrections are real measurements. Never refresh a cached quota.
+function Merge-ChatStats($Cache,$Id,$Pin,$Data,$Times='') {
+    $old = $Cache[$Id]
+    if ($old -and $old.pin -cne $Pin) { $Cache.Remove($Id); $old=$null }
+    if (!(Test-ChatStatsFormat $Data)) { return $old }
+    if ($old -and $old.raw -ceq $Data) { return $old }
+    $v=$Data.Split(',')
+    $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if ([long]$v[7] -gt $now+120) { return $old }
+    if ($old) {
+        $prior=$old.data.Split(',')
+        if ([long]$prior[7] -gt [long]$v[7]) { return $old }
+        $previousTimes=$old.times.Split(',')
+    }
+    $at=@($v[7],$v[7],$v[7],$v[7])
+    if ($Times -cmatch '^\d{10}(,\d{10}){3}$') { $at=$Times.Split(',') }
+    for ($i=1;$i -le 4;$i++) {
+        if ($old -and $v[$i] -eq '-1' -and ($i -gt 2 -or $prior[0] -ceq $v[0])) {
+            $v[$i]=$prior[$i]
+            $at[$i-1]=$previousTimes[$i-1]
+        }
+    }
+    $record=@{pin=$Pin;raw=$Data;data=($v -join ',');times=($at -join ',')}
+    $Cache[$Id]=$record
+    return $record
+}
+
+function Import-ChatStats($Cache,$Snapshot,$Client,$Pin) {
+    if (!$Pin -or $Snapshot.self_id -cne $Client -or $Snapshot.self_fingerprint -cne $Pin) { return }
+    foreach ($entry in $Snapshot.agents) {
+        if ($entry.id -ceq $Client) { $key=$Pin }
+        elseif ($entry.trusted -eq $true -and !$entry.key_changed -and
+            (Test-ChatPeerFields $entry.id $entry.name $entry.fingerprint)) { $key=$entry.fingerprint }
+        else { continue }
+        [void](Merge-ChatStats $Cache $entry.id $key $entry.ai_stats $entry.ai_token_at)
+    }
+}
+
 function Publish-ChatRoster($Root,$Context,$EndpointPath) {
     $Context.Online = @{}
     $working = [long]$Context.Transport.AiWorkingUntil -gt [Diagnostics.Stopwatch]::GetTimestamp()
     $rows = @([ordered]@{id=$Context.Client;name=$Context.Name;online=$true})
     $stats = $Context.Transport.AiStats
-    if (Test-ChatStatsFormat $stats) { $rows[0].ai_stats = $stats } else { $stats = '' }
-    # Retain the last authenticated sample for offline peers across a restart.
-    if (!$Context.StatsCache) {
-        $Context.StatsCache = @{}
-        try {
-            $previous = Read-ChatObject ([IO.Path]::Combine($Root,'roster.json')) 65536
-            if ($previous.self_id -ceq $Context.Client -and $previous.self_fingerprint -ceq $Context.Peer.Pin) {
-                foreach ($entry in $previous.agents) {
-                    if ($entry.trusted -and (Test-ChatStatsFormat $entry.ai_stats)) {
-                        $Context.StatsCache[$entry.id] = @{pin=$entry.fingerprint;data=$entry.ai_stats}
-                    }
-                }
-            }
-        } catch { }
+    if (!(Test-ChatStatsFormat $stats)) { $stats = '' }
+    if ($null -eq $Context.StatsCache) { $Context.StatsCache=@{} }
+    if ($Context.Peer.Pin -and !$Context.StatsLoaded) {
+        foreach ($file in 'ai-history.json','roster.json') {
+            try {
+                $previous=Read-ChatObject (Join-Path $Root $file) 65536
+                Import-ChatStats $Context.StatsCache $previous $Context.Client $Context.Peer.Pin
+            } catch { }
+        }
+        Import-ChatStats $Context.StatsCache $Context.Transport.PreviousRoster $Context.Client $Context.Peer.Pin
+        $Context.Transport.PreviousRoster=$null
+        $Context.StatsLoaded=$true
     }
+    if ($Context.Peer.Pin) {
+        $mine=Merge-ChatStats $Context.StatsCache $Context.Client $Context.Peer.Pin $stats
+        if ($mine) { $rows[0].ai_stats=$mine.data; $rows[0].ai_token_at=$mine.times }
+    } elseif ($stats) { $rows[0].ai_stats=$stats }
     $candidates = @()
     $replacements = @()
     if ($Context.Peer) {
@@ -657,11 +698,8 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
                 }
                 $sameIdentity = $peer.pin -ceq $binding.fingerprint -and $peer.name -ceq $binding.name
                 if ($sameIdentity -and !$row.key_changed) {
-                    if (Test-ChatStatsFormat $peer.ai_stats) {
-                        $Context.StatsCache[$peer.id] = @{pin=$peer.pin;data=$peer.ai_stats}
-                    }
-                    $lastStats = $Context.StatsCache[$peer.id]
-                    if ($lastStats -and $lastStats.pin -ceq $peer.pin) { $row.ai_stats=$lastStats.data }
+                    $lastStats=Merge-ChatStats $Context.StatsCache $peer.id $peer.pin $peer.ai_stats
+                    if ($lastStats) { $row.ai_stats=$lastStats.data; $row.ai_token_at=$lastStats.times }
                 } else { $Context.StatsCache.Remove($peer.id) }
                 $row.ai_working = $sameIdentity -and $peer.online -is [bool] -and $peer.online -and
                     $peer.ai_working -is [bool] -and $peer.ai_working
@@ -690,6 +728,16 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
     $refresh = $refresh -or ($Context.RosterClock -and $Context.RosterClock.Elapsed.TotalSeconds -ge 20)
     if ($json -cne $Context.LastSnapshot -or $refresh) {
         Write-AgentDurable (Join-Path $Root 'roster.json') ($chatUtf8.GetBytes($json))
+        # Keep a separate bounded restart snapshot, never replaying presence.
+        if ($Context.StatsLoaded -and (!$Context.StatsClock -or $Context.StatsClock.Elapsed.TotalMinutes -ge 2)) {
+            try {
+                $history=@($rows | Where-Object { $_.ai_stats } | Select-Object id,name,trusted,fingerprint,ai_stats,ai_token_at)
+                if ($history.Count) {
+                    Write-ChatObject (Join-Path $Root 'ai-history.json') @{self_id=$Context.Client;self_fingerprint=$Context.Peer.Pin;agents=$history}
+                    $Context.StatsClock=[Diagnostics.Stopwatch]::StartNew()
+                }
+            } catch { }
+        }
         $Context.LastSnapshot = $json
         $Context.RosterClock = [Diagnostics.Stopwatch]::StartNew()
     }
@@ -2150,6 +2198,9 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
     $transport = [hashtable]::Synchronized(@{AiWorkingUntil=0L})
     $session.Transport = $transport
     try {
+        # Clear live presence immediately, but pass the last counters to the
+        # transport runspace until it can check the local certificate and bindings.
+        try { $transport.PreviousRoster=Read-ChatObject (Join-Path $Root 'roster.json') 65536 } catch { }
         Write-ChatObject (Join-Path $Root 'roster.json') @{self_id=$Client;agents=@()}
         foreach ($role in 'transport','board','tray','speaker') {
             $space = [RunspaceFactory]::CreateRunspace()

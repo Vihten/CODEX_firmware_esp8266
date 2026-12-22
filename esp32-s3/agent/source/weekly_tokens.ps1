@@ -465,7 +465,7 @@ function Invoke-CodexTokenScan([hashtable]$Cache, [string]$SessionsRoot, [string
         $Cache.Path = $StatePath
         $Cache.State = $state
     }
-    $dailyRows = @($state.DailyLedger.Days.Values | Sort-Object Day -Descending | ForEach-Object { $_.Clone() })
+    $dailyRows = @($state.DailyLedger.Days.Values | Sort-Object { $_.Day } -Descending | ForEach-Object { $_.Clone() })
     # Only fully scanned, durably committed snapshots cross the boundary.
     [pscustomobject]@{ Week = $state.Week; Total = $state.Total; LifetimeTotal = $state.LifetimeTotal; Revision = $state.Revision; ReportIdentity = $state.ReportIdentity; Daily = $dailyRows; DailyError = '' }
 }
@@ -888,13 +888,21 @@ function Update-DailyTokenRows($State, [hashtable]$Totals, [DateTimeOffset]$Now,
 function Save-DailyTokenState($State, [string]$Path, [long]$MaximumBytes = [long]::MaxValue, [hashtable]$Cache) {
     $temporary = "$Path.$PID.tmp"
     try {
-        $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($State | ConvertTo-Json -Compress -Depth 32))
-        if ($bytes.LongLength -gt $MaximumBytes) { throw 'Daily token checkpoint size limit exceeded' }
-        $stream = [IO.FileStream]::new($temporary, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
-        try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        $stream = [IO.FileStream]::new($temporary, [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        try {
+            if ($State.Evidence -is [hashtable] -and (Enable-TokenCheckpointCodec)) {
+                [OfficeChat.TokenCheckpoint]::Save($stream,$State)
+            } else {
+                $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($State | ConvertTo-Json -Compress -Depth 32))
+                $stream.Write($bytes,0,$bytes.Length)
+            }
+            if ($stream.Length -gt $MaximumBytes) { throw 'Daily token checkpoint size limit exceeded' }
+            $stream.Flush($true)
+            if ($null -ne $Cache) { $stream.Position=0; $digest=Get-TokenCheckpointHash $stream }
+        } finally { $stream.Dispose() }
         if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temporary, $Path, [NullString]::Value) }
         else { [IO.File]::Move($temporary, $Path) }
-        if ($null -ne $Cache) { $Cache.Hash = Get-TokenCheckpointHash $bytes }
+        if ($null -ne $Cache) { $Cache.Hash = $digest }
     } finally { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force } }
 }
 
@@ -916,8 +924,8 @@ function New-DailyTokenPacket($Day, [string]$Account, [string]$Client, [string]$
 }
 
 $script:ClaudeTokenFileLimit = 8192
-$script:ClaudeTokenEvidenceLimit = 65536
-$script:ClaudeTokenCheckpointBytes = 32MB
+$script:ClaudeTokenEvidenceLimit = 262144
+$script:ClaudeTokenCheckpointBytes = 48MB
 $script:ClaudeTokenSliceBytes = 1MB
 $script:ClaudeTokenScanBytes = 8MB
 $script:ClaudeTokenScanFiles = 128
@@ -932,7 +940,12 @@ function Read-ClaudeDailyTokenState([string]$Path) {
     }
     try {
         if ([IO.FileInfo]::new($Path).Length -gt $script:ClaudeTokenCheckpointBytes) { throw 'Checkpoint size limit' }
-        $state = ConvertTo-DailyTokenMap (Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json)
+        # Large Claude histories exceed the legacy JSON reader on some desktops.
+        if (Enable-TokenCheckpointCodec) {
+            $state = [OfficeChat.TokenCheckpoint]::Read($Path)
+        } else {
+            $state = ConvertTo-DailyTokenMap (Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json)
+        }
         Assert-DailyTokenRows $state
         if ($state.Version -ne 1 -or $state.Files -isnot [hashtable] -or $state.Evidence -isnot [hashtable] -or
             $state.LastPath -isnot [string] -or $state.Files.Count -gt $script:ClaudeTokenFileLimit -or
@@ -1103,7 +1116,7 @@ function New-ClaudeTokenSnapshot($State, [DateTimeOffset]$Now) {
     }
     $known = $State.Days.Count -gt 0 -or $lifetime -gt 0
     [pscustomobject]@{
-        Daily = @($State.Days.Values | Sort-Object Day -Descending | ForEach-Object { $_.Clone() })
+        Daily = @($State.Days.Values | Sort-Object { $_.Day } -Descending | ForEach-Object { $_.Clone() })
         ReportIdentity = $State.ReportIdentity
         Week = $week
         Total = if ($known -and $weekly -le [long]::MaxValue) { [long]$weekly } else { -1 }

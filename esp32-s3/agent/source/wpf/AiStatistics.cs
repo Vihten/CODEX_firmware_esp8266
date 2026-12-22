@@ -17,7 +17,13 @@ namespace OfficeChat {
             public string Id, Name;
             public long Codex=-1, Claude=-1, TotalCodex=-1, TotalClaude=-1;
             public int LimitCodex=-1, LimitClaude=-1;
-            public long Stamp;
+            public long Stamp, TokenStamp;
+            public bool Offline, HasOlder;
+            public bool SavedCodex, SavedClaude;
+            public bool SavedWeek(int service) {
+                return service==1 ? SavedCodex : service==2 ? SavedClaude : SavedCodex || SavedClaude;
+            }
+            public bool Cached { get { return Offline || HasOlder; } }
             public long Value(int service, bool lifetime=false) {
                 long a=lifetime ? TotalCodex : Codex, b=lifetime ? TotalClaude : Claude;
                 if(service==1) return a;
@@ -57,11 +63,24 @@ namespace OfficeChat {
                 if(!valid || n[5]>100 || n[6]>100 || age < -120 || n[7]<1) continue;
                 var sent=DateTimeOffset.FromUnixTimeSeconds(n[7]);
                 if(AiMonday(sent).ToString("yyyyMMdd",CultureInfo.InvariantCulture)!=fields[0]) continue;
-                item.Stamp=n[7];
+                item.Stamp=item.TokenStamp=n[7];
+                item.Offline=Detail(seat,"status")=="Поза мережею";
+                var times=Detail(seat,"ai_token_at").Split(',');
+                if(times.Length==4) for(int i=0;i<4;i++) {
+                    long at;
+                    if(n[i+1]>=0 && (i>=2 || fields[0]==week) &&
+                        long.TryParse(times[i],out at) && at>0 && at<item.TokenStamp)
+                        item.TokenStamp=at;
+                }
+                item.HasOlder=item.TokenStamp<item.Stamp || age>180;
                 item.TotalCodex=n[3]; item.TotalClaude=n[4];
                 if(fields[0]!=week) continue;
                 item.Codex=n[1]; item.Claude=n[2];
-                if(age<=180) { item.LimitCodex=(int)n[5]; item.LimitClaude=(int)n[6]; }
+                bool expired=item.Offline || age>180;
+                long recorded;
+                item.SavedCodex=n[1]>=0 && (expired || (times.Length==4 && long.TryParse(times[0],out recorded) && recorded<n[7]));
+                item.SavedClaude=n[2]>=0 && (expired || (times.Length==4 && long.TryParse(times[1],out recorded) && recorded<n[7]));
+                if(!item.Offline && age<=180) { item.LimitCodex=(int)n[5]; item.LimitClaude=(int)n[6]; }
             }
             return users;
         }
@@ -152,7 +171,7 @@ namespace OfficeChat {
             var summary=AiText("Місце за тиждень: "+(rank==0 ? "—" : "№"+rank)+"   ·   Загалом: "+
                 (overall==0 ? "—" : "№"+overall),13,Accent,true);
             summary.Margin=new Thickness(0,7,0,5); body.Children.Add(summary);
-            body.Children.Add(AiText("Дані на "+DateTimeOffset.FromUnixTimeSeconds(person.Stamp).LocalDateTime.ToString("dd.MM, HH:mm")+
+            body.Children.Add(AiText((person.Cached ? "Найстаріші дані " : "Дані на ")+DateTimeOffset.FromUnixTimeSeconds(person.TokenStamp).LocalDateTime.ToString("dd.MM, HH:mm")+
                 (person.Partial(false)||person.Partial(true) ? "  ·  * Неповна сума" : ""),12,Muted));
             return body;
         }
@@ -176,7 +195,7 @@ namespace OfficeChat {
             var users=AiUsers();
             var monday=AiMonday(DateTimeOffset.UtcNow);
             var key=aiService+"|"+rosterSelfId+"|"+monday.Ticks+"|"+String.Join("|",users.Select(x=>
-                x.Id+":"+x.Name+":"+x.Codex+":"+x.Claude+":"+x.TotalCodex+":"+x.TotalClaude+":"+x.LimitCodex+":"+x.LimitClaude+":"+x.Stamp/60));
+                x.Id+":"+x.Name+":"+x.Codex+":"+x.Claude+":"+x.TotalCodex+":"+x.TotalClaude+":"+x.LimitCodex+":"+x.LimitClaude+":"+x.Stamp/60+":"+x.TokenStamp/60+":"+x.Cached+":"+x.SavedCodex+":"+x.SavedClaude));
             if(key==aiDisplayKey) return;
             aiDisplayKey=key;
             aiBody.Children.Clear();
@@ -213,7 +232,8 @@ namespace OfficeChat {
                 var rank=AiText(pos>0 ? pos.ToString() : "—",14,Muted,true);
                 rank.Width=28; rank.TextAlignment=TextAlignment.Center;
                 DockPanel.SetDock(rank,Dock.Left); row.Children.Add(rank);
-                var total=AiText(TokenCount(value)+(aiService==0 && user.Partial(false) ? "*" : ""),14,Ink,true);
+                var total=AiText(TokenCount(value)+(aiService==0 && user.Partial(false) ? "*" : "")+
+                    (user.SavedWeek(aiService) && value>=0 ? " ◷" : ""),14,Ink,true);
                 total.Margin=new Thickness(10,0,4,0);
                 DockPanel.SetDock(total,Dock.Right); row.Children.Add(total);
                 var labels=new StackPanel {VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(6,0,6,0)};
@@ -233,9 +253,10 @@ namespace OfficeChat {
             if(max<0) notes.Add("Очікуємо статистику від агентів");
             else if(ordered.Any(u=>u.Value(aiService)<0)) notes.Add("— немає даних");
             if(aiService==0 && ordered.Any(u=>u.Partial(false))) notes.Add("* дані одного сервісу");
+            if(ordered.Any(u=>u.SavedWeek(aiService) && u.Value(aiService)>=0)) notes.Add("◷ збережені дані");
             if(max>=0) notes.Insert(0,"Токени за київським часом");
             var foot=AiText(String.Join("   ·   ",notes),12,Muted);
-            foot.Margin=new Thickness(4,9,0,0);aiBody.Children.Add(foot);
+            foot.TextWrapping=TextWrapping.Wrap; foot.Margin=new Thickness(4,9,0,0);aiBody.Children.Add(foot);
         }
 
         Button BuildAiStatsButton() {

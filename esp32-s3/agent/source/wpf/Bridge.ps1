@@ -64,6 +64,9 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
         } else { 0L }
         if (($bound -or $peer.id -ceq $roster.self_id) -and (Test-ChatStatsFormat $peer.ai_stats)) {
             $seat.ai_stats=$peer.ai_stats
+            if ($peer.ai_token_at -is [string] -and $peer.ai_token_at -cmatch '\A[0-9]{10}(,[0-9]{10}){3}\z') {
+                $seat.ai_token_at=$peer.ai_token_at
+            }
         }
         $seat.ai_working = [bool]($expires -and $bound -and $peer.online -and $peer.ai_working -is [bool] -and $peer.ai_working)
         if ($bound -and $peer.avatar_style -is [string] -and $peer.avatar_style.Length -le 40 -and

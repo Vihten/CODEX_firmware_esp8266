@@ -1,16 +1,16 @@
 {
-  "version": 1797582977330,
+  "version": 1797929333276,
   "board": "esp32-s3-n16r8",
   "appProject": "led_forge_s3",
   "firmwareUrl": "https://api.github.com/repos/Vihten/CODEX_firmware_esp8266/contents/esp32-s3/firmware.bin?ref=main",
   "compression": "none",
-  "sha256": "1d3bf37db72344043a488a157c69da8003518b449d786b47b555221b000a2832",
-  "size": 5795136,
+  "sha256": "0e294bf1f04bf029c6da816a01a4a840d5efd086da389f36a9073b10d019d726",
+  "size": 5799248,
   "ledDataPin": 18,
   "ledTransport": "rmt-dma",
   "targetFps": 30,
   "outputFps": 27,
   "maximumAgents": 12,
   "accountCredentialsIncluded": false,
-  "publishedAt": "2026-12-18T08:37:28.368936Z"
+  "publishedAt": "2026-12-22T08:54:19.421979Z"
 }

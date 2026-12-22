@@ -67,6 +67,13 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "psa/crypto.h"
+#include "ota_transfer.hpp"
+#include "ota_metrics.hpp"
+
+namespace ota_metrics {
+RTC_NOINIT_ATTR Record last;
+portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+}
 
 // One translation unit intentionally owns Model, queues, snapshots and maintenance.
 // Implementation units below share private state without exporting mutable globals.

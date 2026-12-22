@@ -16,6 +16,23 @@ constexpr bool sameEventLevel(Level previous, Level next) {
 enum class Failure : uint8_t { None, Memory, Dns, Tls, Write, Read, Http, Payload, Timeout };
 
 constexpr uint32_t kPollBudgetMs = 8000;
+namespace detail {
+constexpr int64_t kParseBudgetUs = 500000;
+
+// Only fresh body progress can borrow time from the poll. Never revive an
+// expired read or shorten a later page's already tight deadline.
+constexpr int64_t municipalReadDeadline(int64_t deadline, int64_t pageDeadline,
+                                        int64_t pollDeadline, int64_t now) {
+  if (now >= deadline) return deadline;
+  // Keep the original 100 ms margin when pagination has less time left.
+  const int64_t pageLimit = pageDeadline - 100000;
+  const int64_t pollLimit = pollDeadline - kParseBudgetUs;
+  const int64_t limit = pageLimit > pollLimit ? pageLimit : pollLimit;
+  const int64_t next = now + 750000 < limit ? now + 750000 : limit;
+  return next > deadline ? next : deadline;
+}
+}  // namespace detail
+
 constexpr bool usableTelegramAddress(uint8_t first, uint8_t second) {
   return first != 0 && first != 127 && first < 224 && (first != 169 || second != 254);
 }

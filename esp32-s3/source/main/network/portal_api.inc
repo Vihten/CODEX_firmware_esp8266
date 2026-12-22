@@ -939,29 +939,61 @@ esp_err_t agentUpdatePost(httpd_req_t *request, bool (*grantArtifact)(httpd_req_
   httpd_resp_set_status(request, "303 See Other"); httpd_resp_set_hdr(request, "Location", "/agents");
   return httpd_resp_send(request, nullptr, 0);
 }
+bool validHttpTelemetry(const char *packet) {
+  if (!std::strncmp(packet, "LFT", 3)) {
+    weekly::Entry entry; uint32_t week;
+    return parseWeeklyTelemetry(packet, entry, week);
+  }
+  if (!std::strncmp(packet, "LFD", 3)) return daily_runtime::validPacket(packet);
+  if (!std::strncmp(packet, "LFC", 3)) {
+    quota_provider::Packet sample;
+    return quota_provider::parse(packet, PROJECT_ACCOUNT_FINGERPRINT, sample);
+  }
+  if (!std::strncmp(packet, "LFR", 3)) {
+    quota_metadata::Packet metadata;
+    return quota_metadata::parse(packet, PROJECT_ACCOUNT_FINGERPRINT, metadata);
+  }
+  AgentInput agent; bool legacy; uint8_t remaining, activity;
+  return parseTelemetry(packet, agent, legacy, remaining, activity);
+}
+esp_err_t telemetryError(httpd_req_t *request, TelemetryFailure failure) {
+  constexpr auto unavailable = "503 Service Unavailable";
+  switch (failure) {
+    case TelemetryFailure::Maintenance: return error(request, unavailable, "Controller maintenance; retry.");
+    case TelemetryFailure::Timeout: return error(request, unavailable, "Telemetry owner busy; retry.");
+    case TelemetryFailure::Full: return error(request, unavailable, "Agent table full; retry.");
+    case TelemetryFailure::Clock: return error(request, unavailable, "Controller clock unavailable; retry.");
+    case TelemetryFailure::Ranking: return error(request, unavailable, "Ranking storage unavailable.");
+    case TelemetryFailure::Merge: return error(request, unavailable, "Weekly ranking merge failed.");
+    case TelemetryFailure::Daily: return error(request, unavailable, "Daily ledger merge failed.");
+    case TelemetryFailure::Week: return error(request, "409 Conflict", "Report week differs from controller week.");
+    case TelemetryFailure::Dependency: return error(request, "409 Conflict", "Send current heartbeat or verified quota sample first.");
+    case TelemetryFailure::Invalid: return error(request, "400 Bad Request", "Invalid telemetry.");
+  }
+  return error(request, unavailable, "Unknown telemetry failure.");
+}
 esp_err_t telemetryPost(httpd_req_t *request) {
   HandlerScope scope;
-  View view;
-  if (!snapshot(view) || view.control.maintenance == Maintenance::Ota || view.control.maintenance == Maintenance::Restart)
-    return error(request, "503 Service Unavailable", "Controller maintenance; retry.");
+  if (xSemaphoreTake(viewMutex, pdMS_TO_TICKS(20)) != pdTRUE)
+    return error(request, "503 Service Unavailable", "Controller busy; retry.");
+  const auto maintenance = sharedView.control.maintenance;
+  const bool restarting = sharedView.restarting;
+  xSemaphoreGive(viewMutex);
+  if (restarting || maintenance == Maintenance::Ota || maintenance == Maintenance::Restart)
+    return telemetryError(request, TelemetryFailure::Maintenance);
   TelemetryRequest command{}; command.id = ++requestSequence;
-  if (!readBody(request, command.packet, sizeof(command.packet))) return error(request, "400 Bad Request", "Invalid telemetry.");
-  AgentInput agent; bool legacy; uint8_t remaining, activity;
-  weekly::Entry weeklyEntry; uint32_t week = 0;
-  quota_provider::Packet claudePacket;
-  quota_metadata::Packet metadataPacket;
-  if (!parseTelemetry(command.packet, agent, legacy, remaining, activity) &&
-      !parseWeeklyTelemetry(command.packet, weeklyEntry, week) &&
-      !daily_runtime::validPacket(command.packet) &&
-      !quota_provider::parse(command.packet, PROJECT_ACCOUNT_FINGERPRINT, claudePacket) &&
-      !quota_metadata::parse(command.packet, PROJECT_ACCOUNT_FINGERPRINT, metadataPacket)) return error(request, "400 Bad Request", "Invalid telemetry.");
+  if (!readBody(request, command.packet, sizeof(command.packet)) || !validHttpTelemetry(command.packet))
+    return telemetryError(request, TelemetryFailure::Invalid);
   command.receivedAt = uptimeMs();
   if (xQueueSend(telemetryQueue, &command, 0) != pdTRUE) return error(request, "503 Service Unavailable", "Telemetry queue full.");
-  const uint32_t start = uptimeMs(); TelemetryReply reply{};
-  while (uptimeMs() - start < 500) {
-    if (xQueueReceive(telemetryReplies, &reply, pdMS_TO_TICKS(20)) != pdTRUE) continue;
+  TelemetryReply reply{};
+  for (;;) {
+    const uint32_t elapsed = uptimeMs() - command.receivedAt;
+    if (elapsed >= 500) break;
+    const TickType_t wait = pdMS_TO_TICKS(500 - elapsed);
+    if (xQueueReceive(telemetryReplies, &reply, wait ? wait : 1) != pdTRUE) continue;
     if (reply.id != command.id) continue;
-    if (!reply.accepted) return error(request, "503 Service Unavailable", "Agent table full; retry.");
+    if (!reply.accepted) return telemetryError(request, static_cast<TelemetryFailure>(reply.ack[0]));
     httpd_resp_set_type(request, "text/plain"); httpd_resp_set_hdr(request, "Cache-Control", "no-store");
     return httpd_resp_send(request, reply.ack, HTTPD_RESP_USE_STRLEN);
   }

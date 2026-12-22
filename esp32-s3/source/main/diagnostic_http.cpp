@@ -1,8 +1,12 @@
 #include "diagnostic_http.hpp"
+#include "ota_metrics.hpp"
 #include "diagnostics.hpp"
 #include "diagnostic_persistence.hpp"
 #include "network_progress.hpp"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include <memory>
+#include <new>
 #include "lwip/sockets.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -69,6 +73,43 @@ public:
   ExportTransport &operator=(const ExportTransport &) = delete;
   bool ready() const { return active_; }
 };
+using Psram = std::unique_ptr<void, decltype(&heap_caps_free)>;
+Psram allocateExport(size_t bytes) {
+  return Psram(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT), heap_caps_free);
+}
+
+// Amortize HTTP chunk framing and socket calls. Under memory pressure the
+// original line buffer still works without consuming internal heap.
+class ExportBatch {
+  static constexpr size_t kBytes = 8192;
+  httpd_req_t *request_;
+  Psram storage_ = allocateExport(kBytes);
+  size_t used_ = 0;
+public:
+  explicit ExportBatch(httpd_req_t *request) : request_(request) {}
+  esp_err_t flush() {
+    if (!used_) return ESP_OK;
+    const auto result = httpd_resp_send_chunk(request_, static_cast<char *>(storage_.get()), used_);
+    used_ = 0;
+    return result;
+  }
+  esp_err_t append(const char *text, size_t length) {
+    if (!storage_ || length > kBytes - used_) {
+      const auto result = flush();
+      if (result != ESP_OK) return result;
+      if (!storage_ || length > kBytes) return httpd_resp_send_chunk(request_, text, length);
+    }
+    std::memcpy(static_cast<char *>(storage_.get()) + used_, text, length);
+    used_ += length;
+    return ESP_OK;
+  }
+  esp_err_t finish(const char *notice = nullptr) {
+    auto result = flush();
+    if (result == ESP_OK && notice)
+      result = httpd_resp_send_chunk(request_, notice, HTTPD_RESP_USE_STRLEN);
+    return result == ESP_OK ? httpd_resp_send_chunk(request_, nullptr, 0) : result;
+  }
+};
 const char *moduleName(diagnostics::Module value) {
   switch (value) {
     case diagnostics::Module::Wifi: return "wifi";
@@ -125,6 +166,11 @@ esp_err_t diagnosticJournal(httpd_req_t *request) {
   if (header < 0 || header >= int(sizeof(line))) return ESP_FAIL;
   esp_err_t result = httpd_resp_send_chunk(request, line, header);
   if (result != ESP_OK) return result;
+  const int metrics = ota_metrics::format(line, sizeof line);
+  if (metrics > 0 && metrics < int(sizeof line) &&
+      (result = httpd_resp_send_chunk(request, line, metrics)) != ESP_OK) return result;
+
+  ExportBatch batch(request);
   if (metadata.previous_boot_valid) {
     const auto &previous = metadata.previous_boot;
     const int count = std::snprintf(line, sizeof(line),
@@ -133,7 +179,7 @@ esp_err_t diagnosticJournal(httpd_req_t *request) {
         (unsigned long long)previous.version, (unsigned long)previous.uptime_ms,
         (unsigned long)previous.heap_min, (unsigned long)previous.network_stage);
     if (count < 0 || count >= int(sizeof(line))) return ESP_FAIL;
-    if ((result = httpd_resp_send_chunk(request, line, count)) != ESP_OK) return result;
+    if ((result = batch.append(line, count)) != ESP_OK) return result;
   }
   // Both adapters copy values before formatting or network I/O.
   const auto sendEntry = [&](const diagnostics::Entry& entry) -> esp_err_t {
@@ -155,60 +201,75 @@ esp_err_t diagnosticJournal(httpd_req_t *request) {
         unsigned(s.wifi_connected), int(s.wifi_rssi), unsigned(s.agents),
         (unsigned long)s.context_uptime_ms, unsigned(s.view_valid));
     if (count < 0 || count >= int(sizeof(line))) return ESP_FAIL;
-    return httpd_resp_send_chunk(request, line, count);
+    return batch.append(line, count);
   };
-  uint64_t after = 0;
-  bool archiveInterrupted = false;
-  if (archiveOkay && archive.available) {
-    for (unsigned read = 0; read < 256 && after < archive.newest; ++read) {
-      if (esp_timer_get_time() - started >= 3000000) return ESP_FAIL;
-      diagnostic_archive::Record record;
-      if (!diagnostic_persistence::readAfter(after, archive.newest, record) ||
-          record.serial <= after || record.serial > archive.newest) {
-        archiveInterrupted = true;
-        result = httpd_resp_send_chunk(request,
-            "\nArchive export interrupted: unavailable/busy or history changed; retry.\n", HTTPD_RESP_USE_STRLEN);
-        break;
-      }
-      after = record.serial;
-      if (record.boot_id == metadata.boot_id &&
-          record.entry.sequence >= cursor.next && record.entry.sequence <= cursor.until) continue;
-      const int count = std::snprintf(line, sizeof(line),
-          "\narchive serial=%llu firmware=%llu boot=%lu reset_reason=%lu\n",
-          (unsigned long long)record.serial, (unsigned long long)record.firmware_version,
-          (unsigned long)record.boot_id, (unsigned long)record.reset_cause);
-      if (count < 0 || count >= int(sizeof(line))) return ESP_FAIL;
-      if ((result = httpd_resp_send_chunk(request, line, count)) != ESP_OK) return result;
-      if ((result = sendEntry(record.entry)) != ESP_OK) return result;
-    }
-    if (result != ESP_OK) return result;
-    if (!archiveInterrupted && after < archive.newest) {
-      result = httpd_resp_send_chunk(request,
-          "\nArchive export interrupted: bounded history may be incomplete.\n", HTTPD_RESP_USE_STRLEN);
-      if (result != ESP_OK) return result;
-    }
+  // Leave time for the last batch, an explicit notice and the chunk terminator.
+  // The absolute transport deadline still bounds a peer that stops reading.
+  const auto expired = [started] { return esp_timer_get_time() - started >= 2500000; };
+  constexpr char timeout[] = "\nExport incomplete: time limit reached; retry.\n";
+  if (cursor.next > cursor.until) {
+    constexpr char empty[] = "\nNo warnings or errors recorded in this boot.\n";
+    if ((result = batch.append(empty, sizeof(empty) - 1)) != ESP_OK) return result;
   }
-  if (!metadata.count && (result = httpd_resp_send_chunk(request,
-      "\nNo warnings or errors recorded in this boot.\n", HTTPD_RESP_USE_STRLEN)) != ESP_OK) return result;
-  // A frozen upper sequence bounds this export even when events arrive. Copy
-  // one entry at a time: no ring mutex is held during formatting or socket I/O.
-  for (unsigned read = 0; read < diagnostics::kCapacity; ++read) {
-    // Downloads must not monopolize the single HTTP dispatcher for a slow peer.
-    if (esp_timer_get_time() - started >= 3000000) return ESP_FAIL;
+
+  // Read one frozen sequence at a time, newest first. Only suppress archive
+  // duplicates in the range actually copied, even if the ring rolls over.
+  uint64_t oldestSent = 0;
+  for (uint64_t seq = cursor.until; seq && seq >= cursor.next; --seq) {
+    if (expired()) return batch.finish(timeout);
+    diagnostics::Cursor single{seq, seq};
     diagnostics::Entry entry;
     diagnostics::Page page;
-    if (!diagnostics::readAfter(cursor, entry, page)) {
-      result = httpd_resp_send_chunk(request, "\nExport interrupted: journal busy; retry.\n", HTTPD_RESP_USE_STRLEN);
+    if (!diagnostics::readAfter(single, entry, page))
+      return batch.finish("\nExport interrupted: journal busy; retry.\n");
+    if (!page.count) {
+      const int count = std::snprintf(line, sizeof(line), "\n%llu entries overwritten during export.\n",
+          (unsigned long long)(seq - cursor.next + 1));
+      if (count < 0 || count >= int(sizeof(line))) return ESP_FAIL;
+      if ((result = batch.append(line, count)) != ESP_OK) return result;
       break;
     }
-    if (page.lost) {
-      const int count = std::snprintf(line, sizeof(line), "\n%llu entries overwritten during export.\n", (unsigned long long)page.lost);
-      if ((result = httpd_resp_send_chunk(request, line, count)) != ESP_OK) return result;
-    }
-    if (page.count) {
-      if ((result = sendEntry(entry)) != ESP_OK) return result;
-    }
-    if (page.done) break;
+    if ((result = sendEntry(entry)) != ESP_OK) return result;
+    oldestSent = seq;
   }
-  return result == ESP_OK ? httpd_resp_send_chunk(request, nullptr, 0) : result;
+  if (!archiveOkay || !archive.available || !archive.newest) return batch.finish();
+  if ((result = batch.flush()) != ESP_OK) return result;
+
+  using Record = diagnostic_archive::Record;
+  const auto sendArchived = [&](const Record& record) -> esp_err_t {
+    const int count = std::snprintf(line, sizeof(line),
+        "\narchive serial=%llu firmware=%llu boot=%lu reset_reason=%lu\n",
+        (unsigned long long)record.serial, (unsigned long long)record.firmware_version,
+        (unsigned long)record.boot_id, (unsigned long)record.reset_cause);
+    if (count < 0 || count >= int(sizeof(line))) return ESP_FAIL;
+    const auto status = batch.append(line, count);
+    return status == ESP_OK ? sendEntry(record.entry) : status;
+  };
+
+  // Archive serials can have gaps. Snapshot the forward-only iterator in
+  // PSRAM for reverse output, or stream forward if allocation fails.
+  constexpr size_t capacity = diagnostic_archive::kCapacity;
+  struct History { Record records[capacity]; };
+  auto storage = allocateExport(sizeof(History));
+  auto *history = storage ? new (storage.get()) History : nullptr;
+  size_t saved = 0;
+  uint64_t after = 0;
+  for (size_t read = 0; read < capacity && after < archive.newest; ++read) {
+    if (expired()) return batch.finish(timeout);
+    Record record;
+    if (!diagnostic_persistence::readAfter(after, archive.newest, record) ||
+        record.serial <= after || record.serial > archive.newest) break;
+    after = record.serial;
+    if (oldestSent && record.boot_id == metadata.boot_id &&
+        record.entry.sequence >= oldestSent && record.entry.sequence <= cursor.until) continue;
+    if (history) {
+      history->records[saved++] = record;
+    } else if ((result = sendArchived(record)) != ESP_OK) return result;
+  }
+  while (saved) {
+    if (expired()) return batch.finish(timeout);
+    if ((result = sendArchived(history->records[--saved])) != ESP_OK) return result;
+  }
+  return batch.finish(after < archive.newest ?
+      "\nArchive export interrupted: unavailable/busy or history changed; retry.\n" : nullptr);
 }

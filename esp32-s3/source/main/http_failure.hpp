@@ -9,7 +9,8 @@ enum class Cause : uint16_t {
   General = 100, BusyView, PreviewUnavailable, PreviewBusy, PreviewDraining,
   PreviewStart, PreviewWarmup, Memory, Serialization, Maintenance, AgentRelease,
   AgentUpdate, Authentication, TelemetryQueue, TelemetryRejected,
-  TelemetryTimeout, CommandQueue, OutputUnavailable
+  TelemetryTimeout, CommandQueue, OutputUnavailable,
+  Clock, RankingStorage, RankingMerge, DailyMerge
 };
 
 enum class Route : uint8_t {
@@ -42,6 +43,10 @@ inline Cause classify(const char *text) noexcept {
     {"Telemetry queue full.", Cause::TelemetryQueue},
     {"Agent table full; retry.", Cause::TelemetryRejected},
     {"Telemetry owner busy; retry.", Cause::TelemetryTimeout},
+    {"Controller clock unavailable; retry.", Cause::Clock},
+    {"Ranking storage unavailable.", Cause::RankingStorage},
+    {"Weekly ranking merge failed.", Cause::RankingMerge},
+    {"Daily ledger merge failed.", Cause::DailyMerge},
     {"Command queue full; retry.", Cause::CommandQueue},
     {"Виходи підсвітки недоступні.", Cause::OutputUnavailable},
     {"Звуковий вихід недоступний. Спробуйте ще раз.", Cause::OutputUnavailable},
@@ -124,6 +129,10 @@ inline const char *name(Cause value) noexcept {
     case Cause::TelemetryRejected: return "telemetry_rejected";
     case Cause::TelemetryTimeout: return "telemetry_timeout";
     case Cause::CommandQueue: return "command_queue";
+    case Cause::Clock: return "clock_unavailable";
+    case Cause::RankingStorage: return "ranking_storage";
+    case Cause::RankingMerge: return "ranking_merge";
+    case Cause::DailyMerge: return "daily_merge";
     case Cause::OutputUnavailable: return "output_unavailable";
   }
   return "general";

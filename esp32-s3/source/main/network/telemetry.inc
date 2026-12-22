@@ -186,14 +186,28 @@ bool parseWeeklyTelemetry(const char *packet, weekly::Entry &entry, uint32_t &we
   if (!entry.name[0]) std::snprintf(entry.name, sizeof(entry.name), "%08lX", (unsigned long)entry.clientId);
   return true;
 }
+// On failure the existing reply buffer carries a reason instead of an ACK.
+// OTA drains replies with zero-initialized buffers.
+enum class TelemetryFailure : uint8_t {
+  Maintenance = 0, Dependency, Full, Clock, Week, Ranking, Merge, Daily, Timeout, Invalid
+};
+bool rejectTelemetry(char (&ack)[64], TelemetryFailure failure) {
+  ack[0] = static_cast<char>(failure);
+  return false;
+}
 bool acceptWeeklyTelemetry(const char *packet, char (&ack)[64]) {
   weekly::Entry entry; uint32_t week = 0; uint64_t lifetimeTokens = 0;
-  if (model.rankingReadFailed) return false;
-  if (!parseWeeklyTelemetry(packet, entry, week, &lifetimeTokens) || !week || week != currentWeek()) return false;
-  if (const auto *override = findOverride(entry.clientId)) entry.rgb = override->rgb;
+  if (model.rankingReadFailed) return rejectTelemetry(ack, TelemetryFailure::Ranking);
+  if (!parseWeeklyTelemetry(packet, entry, week, &lifetimeTokens)) return rejectTelemetry(ack, TelemetryFailure::Invalid);
+  const uint32_t current = currentWeek();
+  if (!current) return rejectTelemetry(ack, TelemetryFailure::Clock);
+  if (week != current) return rejectTelemetry(ack, TelemetryFailure::Week);
+  // Keep the wire RGB in the revisioned snapshot. overlayRanking applies
+  // display overrides to the published copy, independently of agent revisions.
   bool changed = false, allChanged = false;
   if (weekly::v2(entry)) {
-    if (!weekly::mergeV2(model.weekly, model.lifetime, week, entry, lifetimeTokens, changed, allChanged)) return false;
+    if (!weekly::mergeV2(model.weekly, model.lifetime, week, entry, lifetimeTokens, changed, allChanged))
+      return rejectTelemetry(ack, TelemetryFailure::Merge);
   } else {
     // Lifetime's marker persists when the weekly table rolls over.
     for (const auto &all : model.lifetime.entries)
@@ -202,7 +216,7 @@ bool acceptWeeklyTelemetry(const char *packet, char (&ack)[64]) {
         return true;
       }
     serviceWeekly();
-    if (!weekly::merge(model.weekly, week, entry, changed)) return false;
+    if (!weekly::merge(model.weekly, week, entry, changed)) return rejectTelemetry(ack, TelemetryFailure::Merge);
   }
   model.weeklyDirty |= changed;
   model.lifetimeDirty |= allChanged;
@@ -217,7 +231,7 @@ bool acceptTelemetry(const char *packet, char (&ack)[64], uint32_t receivedAt) {
   const uint64_t quotaAt = quotaNow - std::min<uint64_t>(quotaNow, uint32_t(now - receivedAt));
   if (!std::strncmp(packet, "LFR1,", 5)) {
     quota_metadata::Packet incoming;
-    if (!quota_metadata::parse(packet, PROJECT_ACCOUNT_FINGERPRINT, incoming)) return false;
+    if (!quota_metadata::parse(packet, PROJECT_ACCOUNT_FINGERPRINT, incoming)) return rejectTelemetry(ack, TelemetryFailure::Invalid);
     for (size_t i = 0; i < kAgentCapacity; ++i) {
       const auto &agent = model.control.agents[i];
       if (!agent.present || agent.clientId != incoming.clientId || now - agent.seenAt >= kAgentTimeout) continue;
@@ -225,23 +239,26 @@ bool acceptTelemetry(const char *packet, char (&ack)[64], uint32_t receivedAt) {
       const auto &sample = codex ? model.codexSamples[i] : model.claudeSamples[i];
       if (sample.clientId != incoming.clientId || !sample.fresh(quotaNow, codex ?
           quota_provider::codexFreshMs : quota_provider::claudeFreshMs) ||
-          (codex && !agent.quotaForPairedAccount)) return false;
+          (codex && !agent.quotaForPairedAccount)) return rejectTelemetry(ack, TelemetryFailure::Dependency);
       auto &metadata = codex ? model.codexMetadata[i] : model.claudeMetadata[i];
       metadata.observe(incoming, quotaAt);
       std::snprintf(ack, sizeof(ack), "LFR1_ACK,%06lX,%08lX", (unsigned long)model.deviceId,
           (unsigned long)incoming.clientId);
       return true;
     }
-    return false;
+    return rejectTelemetry(ack, TelemetryFailure::Dependency);
   }
   if (!std::strncmp(packet, "LFD1,", 5) || !std::strncmp(packet, "LFD2,", 5)) {
     const auto clock = memorialClock();
-    return daily_runtime::accept(packet, clock.valid ? clock.date : 0, model.deviceId, ack);
+    if (!clock.valid) return rejectTelemetry(ack, TelemetryFailure::Clock);
+    if (!daily_runtime::accept(packet, clock.date, model.deviceId, ack))
+      return rejectTelemetry(ack, TelemetryFailure::Daily);
+    return true;
   }
   if (!std::strncmp(packet, "LFT1,", 5) || !std::strncmp(packet, "LFT2,", 5)) return acceptWeeklyTelemetry(packet, ack);
   if (!std::strncmp(packet, "LFC2,", 5)) {
     quota_provider::Packet incoming;
-    if (!quota_provider::parse(packet, PROJECT_ACCOUNT_FINGERPRINT, incoming)) return false;
+    if (!quota_provider::parse(packet, PROJECT_ACCOUNT_FINGERPRINT, incoming)) return rejectTelemetry(ack, TelemetryFailure::Invalid);
     for (size_t i = 0; i < kAgentCapacity; ++i) {
       const auto &agent = model.control.agents[i];
       if (!agent.clientId || agent.clientId != incoming.clientId) continue;
@@ -253,10 +270,10 @@ bool acceptTelemetry(const char *packet, char (&ack)[64], uint32_t receivedAt) {
           (unsigned long)incoming.clientId);
       return true;
     }
-    return false;
+    return rejectTelemetry(ack, TelemetryFailure::Dependency);
   }
   AgentInput incoming; bool legacy = false; uint8_t remaining = 100, activity = 0;
-  if (!parseTelemetry(packet, incoming, legacy, remaining, activity)) return false;
+  if (!parseTelemetry(packet, incoming, legacy, remaining, activity)) return rejectTelemetry(ack, TelemetryFailure::Invalid);
   if (incoming.sourceActivityKnown) {
     for (auto &agent : model.control.agents) {
       if (!agent.present || agent.clientId != incoming.clientId || now - agent.seenAt >= kAgentTimeout) continue;
@@ -268,7 +285,7 @@ bool acceptTelemetry(const char *packet, char (&ack)[64], uint32_t receivedAt) {
           (unsigned long)incoming.clientId);
       return true;
     }
-    return false;
+    return rejectTelemetry(ack, TelemetryFailure::Dependency);
   }
   if (legacy) {
     model.legacySeen = true; model.legacyAt = receivedAt; model.legacyRemaining = remaining; model.legacyActivity = activity;
@@ -289,7 +306,7 @@ bool acceptTelemetry(const char *packet, char (&ack)[64], uint32_t receivedAt) {
         }
       }
     }
-    if (slot == kAgentCapacity) return false;
+    if (slot == kAgentCapacity) return rejectTelemetry(ack, TelemetryFailure::Full);
     const auto &previous = model.control.agents[slot];
     model.quotaResetReported |= incoming.quotaForPairedAccount && previous.quotaForPairedAccount &&
         previous.present && previous.clientId == incoming.clientId &&
@@ -325,13 +342,7 @@ bool acceptTelemetry(const char *packet, char (&ack)[64], uint32_t receivedAt) {
   model.linked = true;
   return true;
 }
-void serviceTelemetry() {
-  TelemetryRequest request;
-  for (unsigned i = 0; i < 4 && xQueueReceive(telemetryQueue, &request, 0) == pdTRUE; ++i) {
-    TelemetryReply reply{}; reply.id = request.id;
-    reply.accepted = uptimeMs() - request.receivedAt < 500 && acceptTelemetry(request.packet, reply.ack, request.receivedAt);
-    xQueueSend(telemetryReplies, &reply, 0);
-  }
+void serviceUdpTelemetry() {
   if (model.udp < 0) return;
   for (unsigned i = 0; i < 8; ++i) {
     char packet[201]; sockaddr_in peer{}; socklen_t size = sizeof(peer);
@@ -344,6 +355,28 @@ void serviceTelemetry() {
       sendto(model.udp, ack, std::strlen(ack), 0, reinterpret_cast<sockaddr *>(&peer), size);
     }
   }
+}
+void serviceTelemetry() {
+  bool udpServiced = false;
+  TelemetryRequest request;
+  for (unsigned i = 0; i < 4 && xQueueReceive(telemetryQueue, &request, 0) == pdTRUE; ++i) {
+    TelemetryReply reply{}; reply.id = request.id;
+    auto process = [&]() {
+      if (uptimeMs() - request.receivedAt >= 500) return rejectTelemetry(reply.ack, TelemetryFailure::Timeout);
+      return acceptTelemetry(request.packet, reply.ack, request.receivedAt);
+    };
+    reply.accepted = process();
+    // Agents send UDP before HTTP. Only retry side-effect-free prerequisite
+    // failures, once, within the original deadline and eight-datagram budget.
+    if (!reply.accepted && !udpServiced && model.udp >= 0 &&
+        static_cast<TelemetryFailure>(reply.ack[0]) == TelemetryFailure::Dependency) {
+      serviceUdpTelemetry();
+      udpServiced = true;
+      reply.accepted = process();
+    }
+    xQueueSend(telemetryReplies, &reply, 0);
+  }
+  if (!udpServiced) serviceUdpTelemetry();
 }
 void updateControl() {
   // Scheduled memorial activation and publication must exclude stale watchdog

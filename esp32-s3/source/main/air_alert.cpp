@@ -254,7 +254,8 @@ PollResult fetchPage(const PollJob &job, uint32_t before, telegram::Page &page, 
     recordPhase();
     result.fetchPhase = phase;
     phaseStarted = esp_timer_get_time();
-    phaseDeadline = job.cityThreat ? pageDeadline : std::min(pageDeadline, phaseStarted + budgetUs);
+    const int64_t limit = phase == FetchPhase::Parse ? pollDeadline : pageDeadline;
+    phaseDeadline = job.cityThreat ? pageDeadline : std::min(limit, phaseStarted + budgetUs);
   };
   const auto finish = [&]() {
     recordPhase();
@@ -330,7 +331,7 @@ PollResult fetchPage(const PollJob &job, uint32_t before, telegram::Page &page, 
   size_t wireBytes = 0;
   size_t municipalProgress = 0;
   unsigned readyReads = 0;
-  const unsigned readsPerYield = job.cityThreat ? 1 : 32;
+  const unsigned readsPerYield = job.cityThreat ? 8 : 32;
   // Failed/expired writes must retain their own phase, without attempting reads.
   if (parsed) enterPhase(FetchPhase::Read, 5000000);
   while (parsed && !r.complete && beforeDeadline(phaseDeadline)) {
@@ -343,21 +344,17 @@ PollResult fetchPage(const PollJob &job, uint32_t before, telegram::Page &page, 
       if (wireBytes > kWireLimit) { parsed = false; break; }
       const size_t consumed = http_parser_execute(&parser, &settings, chunk, size_t(count));
       parsed = consumed == size_t(count) || (r.complete && HTTP_PARSER_ERRNO(&parser) == HPE_PAUSED);
-      // A municipal page that is still arriving can use the remaining page budget.
-      // A stalled body or trickle of headers keeps the ordinary read timeout.
-      if (!job.cityThreat && parsed && r.status == 200 && r.used >= municipalProgress + 4096) {
+      if (!job.cityThreat && parsed && r.status == 200 && !r.bad && r.used >= municipalProgress + 4096) {
         municipalProgress = r.used;
-        const int64_t now = esp_timer_get_time();
-        if (now < phaseDeadline)
-          phaseDeadline = std::max(phaseDeadline, std::min(pageDeadline - 100000, now + 750000));
+        phaseDeadline = detail::municipalReadDeadline(
+            phaseDeadline, pageDeadline, pollDeadline, esp_timer_get_time());
       }
     } else if (count == 0) {
       http_parser_execute(&parser, &settings, nullptr, 0);
       parsed = HTTP_PARSER_ERRNO(&parser) == HPE_OK || HTTP_PARSER_ERRNO(&parser) == HPE_PAUSED;
       break;
     } else if (!wantsIo(count)) { parsed = false; break; }
-    // Batch ready municipal reads to leave time for pagination. Secondary
-    // reads and TLS waits yield a tick between calls.
+    // Drain bounded bursts of ready data. Always yield on TLS waits.
     if (parsed && !r.complete && (count < 0 || ++readyReads == readsPerYield)) {
       if (count < 0) ++result.readWaits;
       readyReads = 0;
@@ -373,7 +370,7 @@ PollResult fetchPage(const PollJob &job, uint32_t before, telegram::Page &page, 
   connection.close();
   bool timedOut = !beforeDeadline(phaseDeadline);
   if (parsed && r.complete && !r.bad && r.status == 200 && !timedOut) {
-    enterPhase(FetchPhase::Parse, 500000);
+    enterPhase(FetchPhase::Parse, detail::kParseBudgetUs);
     telegram::Diagnostics diagnostic;
     result.valid = job.cityThreat ? city_threat::parsePage(r.body, r.used, page, &diagnostic) :
         telegram::parsePage(r.body, r.used, page, &diagnostic, beforeDeadline, phaseDeadline);

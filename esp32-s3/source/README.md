@@ -210,21 +210,23 @@ holds the last frame rather than skipping the fade when rendering resumes.
 Verified green completion remains immediate for the final one-frame barrier.
 The existing brightness and manual/scheduled off state remain authoritative.
 
-The renderer may animate during the network read when whole-percent progress
-changes. Before writing more flash the updater revokes that grant and waits for
-an exact one-shot sequence and maintenance epoch acknowledged only after
-synchronous RMT completion. The renderer stays parked across writes at the same
-percentage, so firmware throughput does not depend on drawing each 4 KiB block.
-Flash erase/validation may briefly hold the last
-frame. The parked renderer never reads artwork or PSRAM for these frames.
+OTA stages up to 128 KiB in PSRAM (falling back to 8 KiB) while the renderer
+can animate progress. Each change of displayed progress requires a one-shot
+sequence and maintenance epoch ACK after synchronous RMT completion. The
+renderer remains parked while the updater writes the staged window to flash
+in 4 KiB blocks via internal RAM. Erase and verification may hold the last frame.
 After a missing ACK, the updater releases its in-memory handle and keeps
 maintenance sealed. A late ACK permits release. If the renderer still cannot
 stop after two seconds, the controller restarts without further OTA flash writes.
 The OTA cycle has a 300-second budget from the manifest request. Transient
-HTTPS connection and header failures get one retry, as does an empty body-read
-timeout on the same connection. Verification starts after the expected bytes
-and HTTP framing are complete. The HTTP
-server pauses for firmware installation and restarts after renderer release.
+HTTPS connection and header failures get one retry. A broken firmware body
+read can trigger up to four reconnects per cycle, waiting up to 30 seconds
+for Wi-Fi each time within the original budget. Resume includes staged bytes
+and requires HTTP 206 with the exact remaining Content-Range. Power loss or
+reset discards progress. Only a complete image with valid framing, SHA-256,
+descriptor and SDK checks can be activated. The diagnostic log reports the
+last transfer timings and resume count from RTC memory after a warm reboot.
+The HTTP server pauses for firmware installation and restarts after renderer release.
 A trial image restarts for rollback if a required boot check fails before the
 network owner starts. Once the owner starts, its 60-second confirmation window
 includes storage and network initialization. It confirms the image after service

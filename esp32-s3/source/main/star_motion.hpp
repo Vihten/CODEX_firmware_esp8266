@@ -45,16 +45,16 @@ inline unsigned gain(uint64_t time, uint32_t identity) {
   else if (position > cycleTicks * 256U - ramp)
     visibility = ease((cycleTicks * 256U - position) * 256U / ramp);
 
-  const int twinkle = wave(time, 45U + (identity >> 3) % 76U, identity * 31U);
-  const unsigned base = unsigned(218 + twinkle * 37 / 256);
+  const int twinkle = wave(time, 48U + (identity >> 3) % 103U, identity * 31U);
+  const unsigned base = unsigned(209 + twinkle * 46 / 256);
   const unsigned flarePhase = phase(time, 420U + (identity >> 13) % 331U, identity * 53U);
-  const unsigned flareDuration = 36U * 256U;
+  const unsigned flareDuration = 27U * 256U;
   unsigned flare = 0;
   if (flarePhase < flareDuration) {
     const unsigned triangle = flarePhase < flareDuration / 2
         ? flarePhase * 512U / flareDuration
         : (flareDuration - flarePhase) * 512U / flareDuration;
-    flare = ease(triangle) * 96U / 256U;
+    flare = ease(triangle) * 132U / 256U;
   }
   return (base + flare) * visibility / 256U;
 }

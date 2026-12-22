@@ -17,7 +17,11 @@ enum class Failure : uint8_t { None, Memory, Dns, Tls, Write, Read, Http, Payloa
 
 constexpr uint32_t kPollBudgetMs = 8000;
 namespace detail {
-constexpr int64_t kParseBudgetUs = 500000;
+// Secondary admission still uses its 8 s bound. Municipal pages share one
+// deadline, with extra download time available only on body progress.
+constexpr uint32_t kMunicipalPollBudgetMs = 10000;
+constexpr int64_t kMunicipalConnectUs = 4500000;
+constexpr int64_t kParseBudgetUs = 1000000;
 
 // Only fresh body progress can borrow time from the poll. Never revive an
 // expired read or shorten a later page's already tight deadline.

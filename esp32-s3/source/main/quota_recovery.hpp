@@ -66,6 +66,7 @@ class Motion {
     if (!visible) { pending_ = false; active_ = false; }
   }
 
+  unsigned progress() const { return active_ ? elapsed_ * 255 / durationMs : 0; }
   bool pending() const { return pending_; }
   bool active() const { return active_; }
 

@@ -129,7 +129,7 @@ void timestamp(uint32_t epoch, char (&text)[32]) {
 }
 }
 
-esp_err_t diagnosticJournal(httpd_req_t *request) {
+esp_err_t diagnosticJournal(httpd_req_t *request, const uint32_t *missed, uint32_t worstUs) {
   const int64_t started = esp_timer_get_time();
   ExportTransport transport(request, started + 3000000);
   if (!transport.ready()) return ESP_FAIL;
@@ -146,9 +146,12 @@ esp_err_t diagnosticJournal(httpd_req_t *request) {
     httpd_resp_set_hdr(request, "Content-Disposition", "attachment; filename=\"codex-diagnostics.txt\"");
   diagnostic_persistence::Metadata archive;
   const bool archiveOkay = diagnostic_persistence::metadata(archive);
+  char missedText[16] = "unavailable";
+  if (missed) std::snprintf(missedText, sizeof(missedText), "%lu", (unsigned long)*missed);
   char line[1024];
   const int header = std::snprintf(line, sizeof(line),
       "Codex diagnostic journal\nfirmware=%llu boot=%lu reset_reason=%lu entries=%u capacity=%u\n"
+      "live render_missed=%s render_worst_interval_us=%lu\n"
       "Warnings/errors and archived boot markers. RAM journal: lost on reboot/power loss. No credentials or raw requests.\n"
       "persistence_available=%u pending=%u failed=%u cached=%u newest=%llu last_saved_ms=%lu\n"
       "LittleFS archive: 4 x 64 KiB; latest 256 unique cached records plus current RAM (256).\n"
@@ -157,6 +160,7 @@ esp_err_t diagnosticJournal(httpd_req_t *request) {
       "overwritten=%llu coalesced=%llu dropped=%lu\n",
       (unsigned long long)metadata.firmware_version, (unsigned long)metadata.boot_id,
       (unsigned long)metadata.reset_cause, unsigned(metadata.count), unsigned(metadata.capacity),
+      missedText, (unsigned long)worstUs,
       unsigned(archiveOkay && archive.available), unsigned(archive.pending), unsigned(archive.failed),
       unsigned(archive.count), (unsigned long long)archive.newest, (unsigned long)archive.last_saved_ms,
       !archiveOkay || !archive.available ? "Archive unavailable; RAM fallback.\n" :

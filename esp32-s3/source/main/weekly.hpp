@@ -92,12 +92,13 @@ inline bool mergeV2(Store &weekStore, Store &lifetime, uint32_t week,
   if (all->clientId && v2(*all)) {
     if (revision(incoming) < revision(*all)) return true;
     if (revision(incoming) == revision(*all)) {
-      // An equal revision must describe exactly the accepted snapshot.
-      if (all->tokens != lifetimeTokens || all->rgb != incoming.rgb || std::strcmp(all->name, incoming.name)) return false;
+      // Older firmware persisted the display override in both RGB fields.
+      // Accept a wire color mismatch on replay without rewriting either snapshot.
+      if (all->tokens != lifetimeTokens || std::strcmp(all->name, incoming.name)) return false;
       for (const auto &entry : weekStore.entries)
         if (entry.clientId == incoming.clientId && week == weekStore.week)
           return v2(entry) && revision(entry) == revision(incoming) && entry.tokens == incoming.tokens &&
-              entry.rgb == incoming.rgb && !std::strcmp(entry.name, incoming.name);
+              entry.rgb == all->rgb && !std::strcmp(entry.name, incoming.name);
       return false;
     }
   }

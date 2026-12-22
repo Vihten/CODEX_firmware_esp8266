@@ -186,8 +186,7 @@ below 100 percent to 100 percent triggers recovery once the combined minimum
 also reaches 100 percent. First reports, expired sources, unknown quota and
 source disappearance do not count as resets. The visible sky returns to noon
 with a small damped overshoot over 1.733 seconds, using the existing fractional
-frame sampling; the pyramid and brightness remain unchanged. An existing
-meteor flight finishes first. Startup, off, memorial and maintenance suppress
+frame sampling; the pyramid and brightness remain unchanged. Both Codex and Claude can trigger this dawn. Meteor flights remain independent. Startup, off, memorial and maintenance suppress
 new recovery events; an in-progress recovery pauses during maintenance.
 
 ## Scheduled memorial
@@ -375,7 +374,15 @@ Moving meteor bodies, tails, sparks and dissipating wakes use fractional coordin
 and a four-LED coverage filter. Premultiplied color is accumulated in a bounded
 renderer-owned 8 KiB layer and composed once against the original stored GRB bytes.
 Per-destination sun/moon/cloud contrast, agent colors and brightness limits remain.
-Off-screen samples are clipped, not wrapped. Existing burst counts and spacing stay.
+Off-screen samples are clipped, not wrapped. Three or more active users can trigger a two-second shower at most once per
+45 seconds, within the existing per-user and global caps. The clock compresses
+long effect steps without shifting scheduled time or the service handoff.
+The handoff uses the same 2.9 s phase and palette curve for a partial eclipse.
+
+While a viewer is connected, preview polling adapts between 36, 72 and 144 ms
+according to send time. Only the latest frame is sent. Status and the journal
+include render_missed (deadline count) and render_worst_interval_us (maximum
+completed-frame spacing over the current second and previous nine seconds).
 
 The S3 exporter retains fractional sky phase during startup/reverse playback and
 blends adjacent baked frames before output. Remaining-limit changes settle gradually

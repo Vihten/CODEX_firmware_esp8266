@@ -5,6 +5,7 @@
 #include "cloud_motion.hpp"
 #include "star_motion.hpp"
 #include "sky_palette.hpp"
+#include "sky_motion.hpp"
 #include "meteor_style.hpp"
 #include "preview.hpp"
 #include "memorial.hpp"
@@ -713,6 +714,17 @@ void updateMeteorScheduler(bool allowSpawns = true) {
   }
   prepareMeteorBurst(legacyMeteorSchedule, activeUsers);
   if (!allowSpawns) return;
+  // Group bursts reuse the same pool and per-user cap. Never invent activity.
+  static sky_motion::Shower shower;
+  if (shower.trigger(activeUsers, effectTick, EVENT_FPS)) {
+    for (auto &agent : directAgents) {
+      auto &schedule = agent.schedule;
+      if (!agent.occupied || !agent.activity || !schedule.level) continue;
+      if (schedule.pending < 2) schedule.pending = 2;
+      schedule.nextFlight = effectTick;
+    }
+    meteorPairPrimed = false;
+  }
   if (meteorPairPrimed && (int32_t)(effectTick - nextMeteorPairAt) < 0) return;
   const uint8_t activeLimit = activeMeteorLimitForUsers(activeUsers);
   uint8_t launched = 0;
@@ -742,7 +754,7 @@ void updateMeteorScheduler(bool allowSpawns = true) {
       schedule.nextFlight = effectTick + schedule.stagger;
       activeCount++;
       launched++;
-      nextMeteorPairAt = effectTick + METEOR_PAIR_SPACING_FRAMES;
+      nextMeteorPairAt = effectTick + (shower.active(effectTick, EVENT_FPS) ? EVENT_FPS / 4 : METEOR_PAIR_SPACING_FRAMES);
       meteorPairPrimed = true;
       break;
     }
@@ -787,7 +799,7 @@ uint32_t updateSkySample(uint16_t target, bool frozen) {
     if (sceneProgress && (skyProvider != control.quotaProvider || providerTransition.active()))
       return quotaFrameMilli;
   }
-  if (!skySampleReady || sceneProgress < SCENE_DURATION_MS) {
+  if (!skySampleReady || sceneProgress == 0) {
     skySampleReady = true; quotaFrameMilli = wanted;
     claudeTint = tintTarget;
     skyProvider = control.quotaProvider;
@@ -805,18 +817,13 @@ uint32_t updateSkySample(uint16_t target, bool frozen) {
       providerTransition.advance(elapsed, wanted, tintTarget, quotaFrameMilli, claudeTint);
       return quotaFrameMilli;
     }
-    if (frozen && !quotaRecovery.active()) return quotaFrameMilli;
-    if (quotaRecovery.pending() && !frozen) quotaRecovery.begin(quotaFrameMilli, wanted);
-    if (quotaRecovery.active()) {
-      quotaFrameMilli = quotaRecovery.advance(delta, wanted);
-      return quotaFrameMilli;
-    }
-    if (!frozen) {
-      const int32_t distance = (int32_t(wanted) - int32_t(quotaFrameMilli) + 300000) % 200000 - 100000;
-      const int32_t step = min(uint32_t(std::abs(distance)), delta * 6);
-      const int32_t phase = int32_t(quotaFrameMilli) + (distance < 0 ? -step : step);
-      quotaFrameMilli = uint32_t((phase + 200000) % 200000);
-    }
+    // Both feeds have already passed the network owner's refill debounce.
+    // Freeze for shutdown only. A continuous stream of meteors must not stall quota.
+    if (quotaRecovery.pending() &&
+        sceneProgress >= SCENE_DURATION_MS && control.on)
+      quotaRecovery.begin(quotaFrameMilli, wanted);
+    quotaFrameMilli = quotaRecovery.active() ? quotaRecovery.advance(delta, wanted)
+                                            : sky_motion::approach(quotaFrameMilli, wanted, delta);
   }
   return quotaFrameMilli;
 }
@@ -885,17 +892,54 @@ void swayStarPixel(uint8_t *rgb, uint8_t &type, uint8_t x, uint8_t y, uint16_t f
   rgb[0] = pixel.r; rgb[1] = pixel.g; rgb[2] = pixel.b; type = pixel.type;
 }
 
-void modulateSky(uint8_t *rgb, uint8_t type, uint8_t x, uint8_t y) {
+// One lighting calculation per frame, shared by both subpixel samples.
+// The authored sun follows an ellipse centred just above the pyramid.
+struct SkyLighting {
+  int sunX, sunY, dirX, dirY, shadow, dawn, cloud[3];
+  void prepare() {
+    const float angle = sceneFrameMilli * (6.28318530718f / 200000.f);
+    sunX = int(std::lround(24.5f - 17.f * std::sin(angle)));
+    sunY = int(std::lround(18.5f - 13.5f * std::cos(angle)));
+    dirX = smoothSkyWave(180, 0);
+    dirY = smoothSkyWave(180, 45);
+    shadow = sky_motion::eclipse(claudeTint);
+    dawn = sky_motion::dawn(quotaRecovery.progress());
+    cloud[0] = smoothSkyWave(240, 40) * 256 / 127;
+    cloud[1] = smoothSkyWave(210, 12) * 256 / 127;
+    cloud[2] = smoothSkyWave(180, 0) * 256 / 127;
+  }
+  int offset(int row) const {
+    // Blend at layer boundaries so a cloud spanning rows cannot tear.
+    const int z = row < 14 ? row : 14;
+    const int a = z < 7 ? 0 : 1, t = z - 7 * a;
+    return (cloud[a] * (7-t) + cloud[a+1] * t) / 7;
+  }
+} lighting;
+
+void modulateSky(uint8_t *rgb, uint8_t type, uint8_t x, uint8_t y, uint16_t frame) {
   const unsigned index = y * MATRIX_WIDTH + x;
   int scale = 255;
   if (type == 2 && y < MATRIX_HEIGHT - 4) {
-    scale = 232 + 23 * smoothSkyWave(150, 0) / 127;
+    const int dx = int(x) - lighting.sunX, dy = int(y) - lighting.sunY;
+    const int sweep = (dx * lighting.dirX + dy * lighting.dirY) / 32;
+    const int solar = 240 + 15 * smoothSkyWave(150, 0) / 127;
+    const int logo = 232 + std::clamp(sweep, -23, 23);
+    scale = (solar * (255 - claudeTint) + logo * claudeTint) / 255;
+    // Partial eclipse stays inside the disk. Do not grow a halo around Claude.
+    const int radius2 = dx*dx + dy*dy;
+    scale -= lighting.shadow * std::max(0, 20 - radius2) / 32;
+    rgb[1] = std::min(255, int(rgb[1]) + claudeTint * (32 + std::clamp(sweep,-18,18)) / 255);
   } else if (type == 3) {
     scale = 218 + 37 * smoothSkyWave(210, x * 5 + y * 3) / 127;
   } else if (type >= 64) {
     const int wave = smoothSkyWave(114, type - 64);
     scale = 166 + 62 * wave / 127 +
         26 * smoothSkyWave(207, x * 3 + y * 7) / 127;
+    const int toward = int(x) < lighting.sunX ? 1 : -1;
+    const int nx = int(x) + toward;
+    if (lighting.sunY < MATRIX_HEIGHT && nx >= 0 && nx < MATRIX_WIDTH &&
+        readSkyMask(frame, y * MATRIX_WIDTH + nx) < 64)
+      scale = std::min(255, scale + (MATRIX_HEIGHT - lighting.sunY) * 2);
     // A travelling cool highlight makes the shaded lobes roll visibly.
     const unsigned sheen = (127 + wave) * 18 / 254;
     rgb[2] = min(255U, unsigned(rgb[2]) + sheen);
@@ -903,7 +947,7 @@ void modulateSky(uint8_t *rgb, uint8_t type, uint8_t x, uint8_t y) {
     const unsigned band = (type - 4) / 12, angle = (type - 4) % 12;
     const unsigned wave = 127 + smoothSkyWave(96, (angle * 3 + 96 - band * 18) % 96);
     // Alternate bright spokes with dim gaps, with a smooth outward pulse.
-    const unsigned spoke = angle % 2 == 0 ? 100 : 24;
+    const unsigned spoke = 62 + 38 * smoothSkyWave(180, angle * 45) / 127;
     const unsigned solarGlow = wave * wave * (5 - band) * 76 * spoke /
         (254U * 254U * 5U * 100U);
     const unsigned glow = (solarGlow * (255 - claudeTint) + 127) / 255;
@@ -912,8 +956,15 @@ void modulateSky(uint8_t *rgb, uint8_t type, uint8_t x, uint8_t y) {
     rgb[2] = min(255U, unsigned(rgb[2]) + glow / 6);
   }
   for (unsigned channel = 0; channel < 3; ++channel) rgb[channel] = (uint16_t(rgb[channel]) * scale + 127) / 255;
+  const bool fixed = pgm_read_byte(&ENTRANCE_FIXED[index]);
+  if (!type && !fixed) {
+    // Shape the value before tinting. Daylight still enforces a black night.
+    const int gradient = int(claudeTint) * (int(y) * 2 - 12) / 255;
+    const int gain = 255 + gradient - lighting.shadow / 6 + lighting.dawn * y / 70;
+    for (unsigned c=0; c<3; ++c) rgb[c] = std::min(255, (rgb[c]*gain + 127)/255);
+  }
   if (!pgm_read_byte(&PYRAMID_MASK[index]))
-    sky_palette::apply(rgb, type, pgm_read_byte(&ENTRANCE_FIXED[index]), claudeTint,
+    sky_palette::apply(rgb, type, fixed, claudeTint,
         control.codexSkyColor == sky_palette::codexDefault ? nullptr : &codexPalette.at(control.codexSkyColor),
         claudePalette.at(control.claudeSkyColor), skyDaylight.at(sceneFrameMilli, x, y),
         claudeHueFloor.at(control.claudeSkyColor, control.brightness), sky_palette::upperSkyRim(x, y));
@@ -1000,11 +1051,11 @@ void drawSmoothMeteorWake(const MeteorState &meteor) {
     if (born < tail + 2 || born > MATRIX_WIDTH + tail + 1 || (born + meteor.sequence * 3) % 4) continue;
     const float elapsed = age - born;
     const float remaining = max(0.0f, 18.0f - elapsed);
-    const uint8_t opacity = (remaining * remaining * 8 + 162) / 324;
+    const uint8_t opacity = (remaining * remaining * (11 + meteor.level) + 162) / 324;
     const int step = int(born) - tail - 2;
     const uint32_t seed = eventHash(meteor.sequence * 257UL + born * 17UL + 9000UL);
     const float drift = elapsed < 9 ? 0 : (elapsed - 9) / 9 * ((seed & 1) ? 1 : -1);
-    smoothMeteorPixel(MATRIX_WIDTH - step, subpixel::trajectory(step, total, meteor.sequence, meteor.attributed) + drift,
+    smoothMeteorPixel(sky_motion::wakeX(MATRIX_WIDTH, step), subpixel::trajectory(step + 1, total, meteor.sequence, meteor.attributed) + drift,
                       normal, dark, opacity, true);
   }
   composeMeteorLayer(true);
@@ -1021,7 +1072,9 @@ void drawSmoothMeteor(const MeteorState &meteor) {
     const float x = MATRIX_WIDTH - step;
     if (x <= -1 || x >= MATRIX_WIDTH) continue; // No subpixel tap can land on the matrix.
     const bool tip = tail == span;
-    const uint8_t brightness = tail < 0 ? 100 : meteorTailBrightness(tail, meteor.tailLength, tick, meteor.sequence);
+    const auto tailAt = [&](unsigned t) { return meteorTailBrightness(tail, meteor.tailLength, t, meteor.sequence); };
+    const uint8_t brightness = tail < 0 ? 100 : uint8_t(tailAt(tick) +
+        (int(tailAt(tick+1)) - tailAt(tick)) * (age - tick) + .5f);
     if (!brightness) continue;
     uint8_t normal[3], dark[3];
     meteorGlowPalette(meteor.rgb, tip ? 18 : brightness, tail < 0 ? 100 : (span - tail) * 70 / span, normal, dark);
@@ -1054,8 +1107,9 @@ void drawSmoothMeteor(const MeteorState &meteor) {
         !meteorTailPixelVisible(int(distance) - 1, meteor.tailLength) &&
         std::fabs(y - subpixel::trajectory(MATRIX_WIDTH - x, total, meteor.sequence, meteor.attributed)) < .75f) continue;
     const float remaining = lifetime - elapsed;
+    const float emergence = elapsed < 2 ? elapsed * .5f : 1.f;
     uint8_t normal[3], dark[3]; meteorGlowPalette(meteor.rgb, 100, 30, normal, dark);
-    smoothMeteorPixel(x, y, normal, dark, (remaining * remaining * 72 + lifetime * lifetime / 2) / (lifetime * lifetime));
+    smoothMeteorPixel(x, y, normal, dark, (emergence * remaining * remaining * 88 + lifetime * lifetime / 2) / (lifetime * lifetime));
     ++drawn;
   }
   composeMeteorLayer();
@@ -1341,7 +1395,7 @@ bool renderScene(FrameReader &animationFile, FrameReader &effectMaskFile,
     frame = sceneFrameMilli / 1000;
   }
 #endif
-  const int cloudOffsetQ8 = int(smoothSkyWave(180, 0)) * 256 / 127;
+  lighting.prepare();
   const uint16_t sceneFraction = sceneFrameMilli % 1000;
   const uint16_t nextFrame = frame + 1 < FRAME_COUNT ? frame + 1 : frame;
   const uint32_t nextOffset = uint32_t(nextFrame) * FRAME_BYTES;
@@ -1357,6 +1411,7 @@ bool renderScene(FrameReader &animationFile, FrameReader &effectMaskFile,
   uint8_t effectRow[MATRIX_WIDTH];
 #endif
   for (uint8_t y = 0; y < MATRIX_HEIGHT; y++) {
+    const int cloudOffsetQ8 = lighting.offset(y);
     if (animationFile.read(frameRow, sizeof(frameRow)) != sizeof(frameRow)) {
       animationFile.close();
       return false;
@@ -1376,14 +1431,14 @@ bool renderScene(FrameReader &animationFile, FrameReader &effectMaskFile,
       swayCloudPixel(rgb, effectType, x, y, frame, cloudOffsetQ8);
       swayStarPixel(rgb, effectType, x, y, frame);
       effectMask[pixelIndex] = effectType;
-      modulateSky(rgb, effectType, x, y);
+      modulateSky(rgb, effectType, x, y, frame);
       if (sceneFraction) {
         uint8_t nextType = assets.effects[nextMaskOffset + pixelIndex];
         uint8_t nextRgb[3];
         memcpy(nextRgb, assets.animation + nextOffset + pixelIndex * 3, 3);
         swayCloudPixel(nextRgb, nextType, x, y, nextFrame, cloudOffsetQ8);
         swayStarPixel(nextRgb, nextType, x, y, nextFrame);
-        modulateSky(nextRgb, nextType, x, y);
+        modulateSky(nextRgb, nextType, x, y, nextFrame);
         for (unsigned channel = 0; channel < 3; ++channel)
           rgb[channel] = subpixel::mix(rgb[channel], nextRgb[channel], sceneFraction);
         effectMask[pixelIndex] = subpixel::mask(effectType, nextType, sceneFraction);
@@ -1760,6 +1815,8 @@ void renderTask(void *) {
       previousRenderAt = now;
       const uint32_t previousTick = effectTick;
       if (!memorialTransition) {
+        const int64_t previousUs = (int64_t(effectTick) * 256 + effectSubTick) * 1000000 / (EVENT_FPS * 256);
+        effectOrigin += sky_motion::skipUs(started - effectOrigin - previousUs);
         effectTick = uint64_t(started - effectOrigin) * EVENT_FPS / 1000000;
         effectSubTick = (uint64_t(started - effectOrigin) * EVENT_FPS % 1000000) * 256 / 1000000;
       }

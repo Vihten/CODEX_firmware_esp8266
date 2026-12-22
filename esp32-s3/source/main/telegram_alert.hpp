@@ -118,28 +118,47 @@ inline bool entity(const char *&p, const char *end, uint32_t &cp) {
   return false;
 }
 
-inline bool classToken(Slice value, const char *wanted, bool &found, ParseBudget &budget) {
-  // Relevant attributes are decoded too, rather than interpreted as raw substrings.
-  const char *p = value.data, *end = p ? p + value.size : p;
-  size_t matched = 0;
-  bool mismatch = false;
-  const size_t length = std::strlen(wanted);
-  found = false;
-  while (p != end) {
-    if (!budget.step()) return false;
-    uint32_t cp;
-    if (!(*p == '&' ? entity(p, end, cp) : scalar(p, end, cp))) return false;
-    if (cp <= 0x7f && space(char(cp))) {
-      if (!mismatch && matched == length) found = true;
-      matched = 0; mismatch = false;
-    } else {
-      if (matched >= length || cp != static_cast<unsigned char>(wanted[matched])) mismatch = true;
-      ++matched;
-    }
+struct Classes {
+  bool message = false, text = false, forwarded = false, history = false;
+  bool historyScript = false, reply = false, replyText = false, scriptText = false;
+  bool duration = false, durationScript = false;
+
+  void add(Slice token) {
+    if (equal(token, "tgme_widget_message")) message = true;
+    else if (equal(token, "tgme_widget_message_text")) text = true;
+    else if (equal(token, "tgme_widget_message_forwarded_from")) forwarded = true;
+    else if (equal(token, "tgme_channel_history")) history = true;
+    else if (equal(token, "js-message_history")) historyScript = true;
+    else if (equal(token, "tgme_widget_message_reply")) reply = true;
+    else if (equal(token, "js-message_reply_text")) replyText = true;
+    else if (equal(token, "js-message_text")) scriptText = true;
+    else if (equal(token, "message_video_duration")) duration = true;
+    else if (equal(token, "js-message_video_duration")) durationScript = true;
   }
-  if (!mismatch && matched == length) found = true;
-  return true;
-}
+
+  // Decode once. An oversized or non-ASCII token cannot match, but its
+  // remaining bytes must still pass UTF-8, entity and deadline checks.
+  bool decode(Slice value, ParseBudget &budget) {
+    char token[sizeof("tgme_widget_message_forwarded_from") - 1];
+    size_t size = 0;
+    const char *p = value.data, *end = p + value.size;
+    while (p != end) {
+      if (!budget.step()) return false;
+      uint32_t cp;
+      if (!(*p == '&' ? entity(p, end, cp) : scalar(p, end, cp))) return false;
+      if (cp <= 0x7f && space(char(cp))) {
+        if (size && size <= sizeof(token)) add({token, size});
+        size = 0;
+      } else if (cp <= 0x7f && size < sizeof(token)) {
+        token[size++] = char(cp);
+      } else {
+        size = sizeof(token) + 1;
+      }
+    }
+    if (size && size <= sizeof(token)) add({token, size});
+    return true;
+  }
+};
 
 inline bool postId(Slice value, uint32_t &id, const char *prefix = "vmroficial/") {
   if (!prefix || !*prefix) return false;
@@ -184,7 +203,8 @@ inline bool timestamp(Slice s, int64_t &seconds) {
 }
 
 struct Tag {
-  Slice name, classes, post, date;
+  Slice name, post, date;
+  Classes classes;
   bool closing = false, empty = false, declaration = false;
 };
 
@@ -195,10 +215,6 @@ class Tokenizer {
   const char *end;
   Tokenizer(const char *body, size_t length, ParseBudget &limit)
       : budget(limit), p(body), end(body + length) {}
-
-  bool hasClass(Slice value, const char *wanted, bool &found) {
-    return classToken(value, wanted, found, budget);
-  }
 
   bool tag(Tag &t) {
     if (p == end || *p++ != '<' || p == end) return false;
@@ -237,10 +253,9 @@ class Tokenizer {
         // Public Telegram reply links currently end with href="..." ">.
         // Tolerate only this terminal stray quote on a reply anchor; do not
         // loosen the attributes used for post identity, dates or alert text.
-        bool reply = false;
         if (replyQuote || !nameEqual(t.name, "a") || end - p < 2 ||
             p[0] != '"' || p[1] != '>' ||
-            !hasClass(t.classes, "tgme_widget_message_reply", reply) || !reply) return false;
+            !t.classes.reply) return false;
         replyQuote = true; ++p; continue;
       }
       unsigned bit = nameEqual(name, "class") ? 1U : nameEqual(name, "data-post") ? 2U :
@@ -262,7 +277,7 @@ class Tokenizer {
       while (p != end && *p != quote) if (!advance()) return false;
       if (p == end) return false;
       const Slice value{start, size_t(p++ - start)};
-      if (bit == 1) t.classes = value;
+      if (bit == 1 && !t.classes.decode(value, budget)) return false;
       if (bit == 2) t.post = value;
       if (bit == 4) t.date = value;
     }
@@ -454,22 +469,15 @@ class BasicParser {
         if (depth_ != 1 || seenBody_ || tag.empty) return fail("markup");
         seenBody_ = true; bodyDepth_ = depth_ + 1;
       }
-      bool message, text, forwarded, history, historyScript, reply, replyText;
-      if (!tokens.hasClass(tag.classes, "tgme_widget_message", message) ||
-          !tokens.hasClass(tag.classes, "tgme_widget_message_text", text) ||
-          !tokens.hasClass(tag.classes, "tgme_widget_message_forwarded_from", forwarded) ||
-          !tokens.hasClass(tag.classes, "tgme_channel_history", history) ||
-          !tokens.hasClass(tag.classes, "js-message_history", historyScript) ||
-          !tokens.hasClass(tag.classes, "tgme_widget_message_reply", reply) ||
-          !tokens.hasClass(tag.classes, "js-message_reply_text", replyText)) return fail("markup");
+      const auto &classes = tag.classes;
       const bool parentHidden = hidden();
-      const bool excluded = parentHidden || exclude(tag.name) || reply || replyText;
-      if (history && !excluded) {
-        if (!bodyDepth_ || historyDepth_ || closedHistory_ || !historyScript ||
+      const bool excluded = parentHidden || exclude(tag.name) || classes.reply || classes.replyText;
+      if (classes.history && !excluded) {
+        if (!bodyDepth_ || historyDepth_ || closedHistory_ || !classes.historyScript ||
             !detail::nameEqual(tag.name, "section") || tag.empty) return fail("markup");
         historyDepth_ = depth_ + 1; channelSeen = true;
       }
-      if (message && !excluded) {
+      if (classes.message && !excluded) {
         if (!historyDepth_ || postDepth_ || !detail::nameEqual(tag.name, "div") || tag.empty ||
             page_.posts >= detail::kPostLimit || !detail::postId(tag.post, id_, channelPrefix)) return fail("markup");
         for (unsigned i = 0; i < page_.posts; ++i) if (ids_[i] == id_) return fail("duplicate-id");
@@ -477,16 +485,15 @@ class BasicParser {
         hasTime_ = hasText_ = nestedText_ = forwarded_ = false; textValid_ = true;
         time_ = 0; level_ = Level::Unknown;
       }
-      if (postDepth_ && forwarded && !excluded) forwarded_ = true;
-      if (postDepth_ && text && !excluded) {
+      if (postDepth_ && classes.forwarded && !excluded) forwarded_ = true;
+      if (postDepth_ && classes.text && !excluded) {
         if (!detail::nameEqual(tag.name, "div") || tag.empty) return fail("markup");
         if (hasText_) {
           // The municipal feed sometimes repeats the message-text wrapper.
           // Keep a single text region and reject any separate sibling region.
           if constexpr (AllowNestedTextWrapper) {
-            bool scriptText;
             if (!textDepth_ || depth_ != textDepth_ || nestedText_ ||
-                !tokens.hasClass(tag.classes, "js-message_text", scriptText) || !scriptText)
+                !classes.scriptText)
               return fail("markup");
             nestedText_ = true;
           } else {
@@ -499,16 +506,13 @@ class BasicParser {
       if (postDepth_ && !textDepth_ && !excluded && detail::nameEqual(tag.name, "time")) {
         // Telegram also uses <time> for video duration, without a datetime.
         // Ignore only that known metadata shape; publication dates stay mandatory.
-        bool duration, durationScript;
-        if (!tokens.hasClass(tag.classes, "message_video_duration", duration) ||
-            !tokens.hasClass(tag.classes, "js-message_video_duration", durationScript)) return fail("markup");
-        if (!(duration && durationScript && !tag.date.data)) {
+        if (!(classes.duration && classes.durationScript && !tag.date.data)) {
           if (hasTime_ || !detail::timestamp(tag.date, time_) || tag.empty) return fail("markup");
           hasTime_ = true;
         }
       }
       if (textDepth_ && !parentHidden &&
-          (block(tag.name) || exclude(tag.name) || reply || replyText)) text_.newline();
+          (block(tag.name) || exclude(tag.name) || classes.reply || classes.replyText)) text_.newline();
       if (detail::nameEqual(tag.name, "script") || detail::nameEqual(tag.name, "style")) {
         if (tag.empty || !tokens.raw(tag.name)) return fail("markup");
         continue;

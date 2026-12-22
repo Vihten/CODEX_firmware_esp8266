@@ -269,7 +269,7 @@ struct Model {
   uint16_t disconnectReason = 0;
   uint8_t legacyActivity = 0, legacyRemaining = 100, stationAttempts = 0;
   bool legacySeen = false, directSeen = false, linked = false, connected = false;
-  bool quotaResetReported = false;
+  bool quotaResetReported = false, claudeResetReported = false;
   quota_provider::State codexQuota, claudeQuota;
   quota_provider::Rotation quotaRotation;
   quota_provider::Sample codexSamples[kAgentCapacity], claudeSamples[kAgentCapacity];

@@ -82,7 +82,7 @@ void previewStreamTask(void *) {
     const uint32_t started = uptimeMs();
     const uint32_t authRevision = previewSessionRevision.load();
     char authToken[65]; std::memcpy(authToken, previewSessionToken, sizeof(authToken));
-    constexpr TickType_t framePeriod = pdMS_TO_TICKS(66);
+    unsigned fastSends = 0;
     const TickType_t firstPoll = xTaskGetTickCount();
     TickType_t wake = firstPoll;
     while (writable && uint32_t(uptimeMs() - started) < 30000 &&
@@ -91,13 +91,30 @@ void previewStreamTask(void *) {
         uint32_t sequence = 0;
         for (unsigned i = 0; i < 4; ++i) sequence |= uint32_t(bytes[8 + i]) << (8 * i);
         if (!sent || sequence != lastSequence) {
+          const uint32_t sendStarted = uptimeMs();
           writable = httpd_resp_send_chunk(request, reinterpret_cast<const char *>(bytes), sizeof(bytes)) == ESP_OK;
-          if (writable) { lastSequence = sequence; sent = true; ++previewStreamFrames; }
+          if (writable) {
+            lastSequence = sequence; sent = true; ++previewStreamFrames;
+            // Back off both producer and consumer when the socket consumes
+            // most of a period. Require sustained headroom before speeding up.
+            const uint32_t elapsed = uptimeMs() - sendStarted;
+            const uint32_t period = previewPeriodMs();
+            if (elapsed >= period * 3 / 4) {
+              if (period < 4 * kPreviewPeriodMs) setPreviewPeriodMs(period * 2);
+              fastSends = 0;
+            } else if (period > kPreviewPeriodMs && elapsed < period / 4) {
+              if (++fastSends >= 12) {
+                setPreviewPeriodMs(period / 2);
+                fastSends = 0;
+              }
+            } else fastSends = 0;
+          }
         }
       }
       // No view/preview mutex is held during network I/O. Never queue old frames.
       previewStreamStack.store(uxTaskGetStackHighWaterMark(nullptr), std::memory_order_relaxed);
       const TickType_t tick = xTaskGetTickCount();
+      const TickType_t framePeriod = pdMS_TO_TICKS(previewPeriodMs());
       TickType_t interval = framePeriod;
       if (writable && !sent && tick - firstPoll < framePeriod) {
         // A cold copy starts renderer demand. Add one probe halfway to the
@@ -107,6 +124,7 @@ void previewStreamTask(void *) {
       } else if (tick - wake >= framePeriod) wake = tick;
       vTaskDelayUntil(&wake, interval);
     }
+    setPreviewPeriodMs(kPreviewPeriodMs);
     if (writable && sent) writable = httpd_resp_send_chunk(request, nullptr, 0) == ESP_OK;
     if (!writable) ++previewStreamSendErrors;
     finishPreviewSocket(socket, writable && sent);
@@ -176,6 +194,8 @@ esp_err_t portalStatus(httpd_req_t *request) {
   number(root, "build_epoch", double(PROJECT_BUILD_EPOCH));
 #endif
   number(root, "uptime_ms", uptimeMs()); number(root, "frames", view.render.frames);
+  number(root, "render_missed", view.render.missedDeadlines);
+  number(root, "render_worst_interval_us", worstFrameIntervalUs());
   number(root, "heap", heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
   number(root, "rssi", view.rssi); number(root, "activity", view.control.activityPercent);
   number(root, "agents_count", portalAgentCount(view)); number(root, "brightness", view.control.brightness);
@@ -452,16 +472,26 @@ esp_err_t portalStatus(httpd_req_t *request) {
   httpd_resp_set_hdr(request, "Cache-Control", "no-store");
   return httpd_resp_send(request, body.get(), HTTPD_RESP_USE_STRLEN);
 }
+esp_err_t journalGet(httpd_req_t *request) {
+  uint32_t missed = 0;
+  const bool available = viewMutex && xSemaphoreTake(viewMutex, pdMS_TO_TICKS(20)) == pdTRUE;
+  if (available) {
+    missed = sharedView.render.missedDeadlines;
+    xSemaphoreGive(viewMutex);
+  }
+  return diagnosticJournal(request, available ? &missed : nullptr, worstFrameIntervalUs());
+}
+
 esp_err_t health(httpd_req_t *request) {
   HandlerScope scope; View view;
   if (!snapshot(view)) return error(request, "503 Service Unavailable", "Controller busy; retry.");
   unsigned agents = 0; for (const auto &agent : view.control.agents) agents += agent.present;
   char body[3072];
   const int count = std::snprintf(body, sizeof(body),
-      "firmware=%llu board=esp32-s3-n16r8 controllerId=%06lX network_core=0 http_core=0 render_core=1 led_transport=rmt-dma led_pin=%d fps=%d uptime_ms=%lu render_frames=%lu render_missed=%lu render_last_us=%lu render_stack=%lu render_watchdog=%u network_stack=%lu network_loops=%lu assets_ready=%u led_error=%ld heap=%u largest_block=%u psram=%u psram_free=%u wifi_connected=%u wifi_rssi=%d wifi_sleep=none wifi_disconnects=%lu wifi_disconnect_reason=%u agent_count=%u activity=%u remaining=%d quota_known=%u quota_fresh=%u maintenance=%u maintenance_epoch=%lu render_epoch=%lu quiescent=%u maintenance_timeouts=%lu settings_dirty=%u nvs_ready=%u udp_packets=%lu ota_done=%lu ota_total=%lu reset_reason=%u\n",
+      "firmware=%llu board=esp32-s3-n16r8 controllerId=%06lX network_core=0 http_core=0 render_core=1 led_transport=rmt-dma led_pin=%d fps=%d uptime_ms=%lu render_frames=%lu render_missed=%lu render_worst_interval_us=%lu render_last_us=%lu render_stack=%lu render_watchdog=%u network_stack=%lu network_loops=%lu assets_ready=%u led_error=%ld heap=%u largest_block=%u psram=%u psram_free=%u wifi_connected=%u wifi_rssi=%d wifi_sleep=none wifi_disconnects=%lu wifi_disconnect_reason=%u agent_count=%u activity=%u remaining=%d quota_known=%u quota_fresh=%u maintenance=%u maintenance_epoch=%lu render_epoch=%lu quiescent=%u maintenance_timeouts=%lu settings_dirty=%u nvs_ready=%u udp_packets=%lu ota_done=%lu ota_total=%lu reset_reason=%u\n",
       (unsigned long long)PROJECT_FIRMWARE_VERSION, (unsigned long)view.deviceId, PROJECT_DATA_PIN, PROJECT_FPS,
       (unsigned long)uptimeMs(), (unsigned long)view.render.frames, (unsigned long)view.render.missedDeadlines,
-      (unsigned long)view.render.lastFrameUs, (unsigned long)view.render.stackFreeBytes, view.render.watchdogReady, (unsigned long)view.netStack,
+      (unsigned long)worstFrameIntervalUs(), (unsigned long)view.render.lastFrameUs, (unsigned long)view.render.stackFreeBytes, view.render.watchdogReady, (unsigned long)view.netStack,
       (unsigned long)view.networkLoops, view.render.assetsReady, (long)view.render.ledError,
       unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
       unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
@@ -1184,8 +1214,8 @@ bool initializeHttp() {
       !registerRoute("/favicon.svg", HTTP_GET, favicon) ||
       !registerRoute("/health", HTTP_GET, health) ||
       !registerRoute("/token-history", HTTP_GET, tokenHistoryGet) ||
-      !registerRoute("/logs", HTTP_GET, diagnosticJournal) ||
-      !registerRoute("/logs.txt", HTTP_GET, diagnosticJournal) ||
+      !registerRoute("/logs", HTTP_GET, journalGet) ||
+      !registerRoute("/logs.txt", HTTP_GET, journalGet) ||
       !registerRoute("/agent", HTTP_POST, telemetryPost)) return failed();
   for (const char *uri : {"/save", "/power", "/brightness", "/external-light", "/buzzer-test", "/buzzer-volume", "/schedule", "/sky-colors", "/quota-rotation", "/agent-color", "/agent-check-all", "/restart", "/update", "/memorial", "/black-hole", "/air-alert"})
     if (!registerRoute(uri, HTTP_POST, commandPost)) return failed();

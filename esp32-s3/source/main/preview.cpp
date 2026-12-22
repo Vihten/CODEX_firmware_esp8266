@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstring>
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -17,6 +18,41 @@ std::atomic<bool> requested{false};
 uint8_t packet[kPreviewFrameBytes] = {};
 uint32_t capturedAt = 0;
 bool valid = false;
+std::atomic<uint32_t> periodMs{kPreviewPeriodMs};
+
+// One renderer writer. Only diagnostic readers scan the buckets.
+struct FrameBucket {
+  std::atomic<uint32_t> second{0};
+  std::atomic<uint32_t> worstUs{0};
+};
+constexpr unsigned kWindowSeconds = 10;
+FrameBucket intervals[kWindowSeconds];
+
+void observeFrame(uint32_t sequence) {
+  static uint32_t previousSequence = 0;
+  static int64_t previousUs = 0;
+  // Retained black repeats the sequence. Rebase on wake and after skipped
+  // sequences (maintenance can transmit without calling capturePreview).
+  if (sequence == previousSequence) {
+    previousUs = 0;
+    return;
+  }
+  const int64_t currentUs = esp_timer_get_time();
+  if (previousUs && sequence - previousSequence == 1) {
+    const int64_t elapsed = currentUs - previousUs;
+    const uint32_t interval = elapsed > UINT32_MAX ? UINT32_MAX : uint32_t(elapsed);
+    const uint32_t second = uint32_t(currentUs / 1000000);
+    auto &bucket = intervals[second % kWindowSeconds];
+    if (bucket.second.load(std::memory_order_relaxed) != second) {
+      bucket.worstUs.store(interval, std::memory_order_relaxed);
+      bucket.second.store(second, std::memory_order_release);
+    } else if (interval > bucket.worstUs.load(std::memory_order_relaxed)) {
+      bucket.worstUs.store(interval, std::memory_order_relaxed);
+    }
+  }
+  previousSequence = sequence;
+  previousUs = currentUs;
+}
 
 void little16(uint8_t *target, uint16_t value) {
   target[0] = uint8_t(value); target[1] = uint8_t(value >> 8);
@@ -26,6 +62,20 @@ void little32(uint8_t *target, uint32_t value) {
 }
 }
 
+uint32_t previewPeriodMs() { return periodMs.load(std::memory_order_relaxed); }
+void setPreviewPeriodMs(uint32_t period) { periodMs.store(period, std::memory_order_relaxed); }
+
+uint32_t worstFrameIntervalUs() {
+  const uint32_t second = uint32_t(esp_timer_get_time() / 1000000);
+  uint32_t worst = 0;
+  for (const auto &bucket : intervals) {
+    if (second - bucket.second.load(std::memory_order_acquire) >= kWindowSeconds) continue;
+    const uint32_t sample = bucket.worstUs.load(std::memory_order_relaxed);
+    if (sample > worst) worst = sample;
+  }
+  return worst;
+}
+
 bool initializePreview() {
   if (!mutex) mutex = xSemaphoreCreateMutexStatic(&mutexStorage);
   return mutex != nullptr;
@@ -33,10 +83,11 @@ bool initializePreview() {
 
 void capturePreview(const uint8_t *grb, uint8_t brightness, uint32_t sequence,
                     uint32_t now, PreviewMapping mapping, PreviewChannel channel) {
+  observeFrame(sequence);
   if (!mutex || !grb || !mapping || !requested.load(std::memory_order_acquire) ||
       uint32_t(now - requestedAt.load(std::memory_order_relaxed)) > 1500) return;
   if (xSemaphoreTake(mutex, 0) != pdTRUE) return;
-  if (valid && uint32_t(now - capturedAt) < 66) { xSemaphoreGive(mutex); return; }
+  if (valid && uint32_t(now - capturedAt) < previewPeriodMs() - 6U) { xSemaphoreGive(mutex); return; }
   std::memcpy(packet, "LFP1", 4);
   little16(packet + 4, PROJECT_WIDTH); little16(packet + 6, PROJECT_HEIGHT);
   little32(packet + 8, sequence); little32(packet + 12, now);

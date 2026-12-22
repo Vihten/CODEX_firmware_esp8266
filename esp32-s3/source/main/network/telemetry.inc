@@ -263,6 +263,9 @@ bool acceptTelemetry(const char *packet, char (&ack)[64], uint32_t receivedAt) {
       const auto &agent = model.control.agents[i];
       if (!agent.clientId || agent.clientId != incoming.clientId) continue;
       auto &sample = model.claudeSamples[i];
+      model.claudeResetReported |= sample.clientId == incoming.clientId &&
+          sample.fresh(quotaNow, quota_provider::claudeFreshMs) && sample.remaining < 100 &&
+          incoming.remaining == 100;
       if (sample.remaining != incoming.remaining || !sample.fresh(quotaNow, quota_provider::claudeFreshMs))
         model.claudeMetadata[i] = {};
       sample = {incoming.clientId, quotaAt, incoming.remaining, incoming.validForMs};
@@ -404,13 +407,15 @@ void updateControl() {
   }
   const bool codexRecovered = model.codexQuota.observe(remaining, model.quotaResetReported, now);
   // Claude has independent samples and filtering. Provider changes never report a refill.
-  model.claudeQuota.observe(claudeRemaining, false, now);
+  const bool claudeRecovered = model.claudeQuota.observe(claudeRemaining, model.claudeResetReported, now);
+  model.claudeResetReported = false;
   model.quotaResetReported = false;
   const auto previousProvider = model.control.quotaProvider;
   model.control.quotaProvider = model.quotaRotation.update(
       model.codexQuota.snapshot, model.claudeQuota.snapshot, now, uint32_t(model.control.quotaRotationMinutes) * 60000U);
-  if (codexRecovered && previousProvider == model.control.quotaProvider &&
-      previousProvider == quota_provider::Provider::Codex) ++model.control.quotaRecoveryEpoch;
+  if (previousProvider == model.control.quotaProvider &&
+      (previousProvider == quota_provider::Provider::Codex ? codexRecovered : claudeRecovered))
+    ++model.control.quotaRecoveryEpoch;
   quota_metadata::apply(model.codexQuota.snapshot, model.codexSamples, model.codexMetadata,
       kAgentCapacity, quotaNow, quota_provider::codexFreshMs);
   quota_metadata::apply(model.claudeQuota.snapshot, model.claudeSamples, model.claudeMetadata,

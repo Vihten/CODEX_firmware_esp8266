@@ -274,7 +274,7 @@ PollResult fetchPage(const PollJob &job, uint32_t before, telegram::Page &page, 
   result.heapBeforeTls = uint32_t(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
   result.largestBeforeTls = uint32_t(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
   result.clockBeforeTls = int64_t(std::time(nullptr));
-  enterPhase(FetchPhase::Connect, 3000000);
+  enterPhase(FetchPhase::Connect, detail::kMunicipalConnectUs);
   TlsSession connection;
   esp_tls_t *tls = connection.value;
   if (!tls) { result.failure = Failure::Memory; return finish(); }
@@ -398,7 +398,8 @@ PollResult fetchPage(const PollJob &job, uint32_t before, telegram::Page &page, 
 }
 
 PollResult poll(const PollJob &job) {
-  const int64_t started = esp_timer_get_time(), deadline = started + int64_t(kPollBudgetMs) * 1000;
+  const uint32_t budgetMs = job.cityThreat ? kPollBudgetMs : detail::kMunicipalPollBudgetMs;
+  const int64_t started = esp_timer_get_time(), deadline = started + int64_t(budgetMs) * 1000;
   PollResult result;
   result.generation = job.generation;
   result.cityThreat = job.cityThreat;

@@ -11,6 +11,12 @@ using PreviewMapping = uint16_t (*)(uint8_t, uint8_t);
 
 using PreviewChannel = uint8_t (*)(uint8_t);
 
+constexpr uint32_t kPreviewPeriodMs = 36;
+uint32_t previewPeriodMs();
+void setPreviewPeriodMs(uint32_t period);
+// Maximum completed-frame spacing in the current and previous nine seconds.
+uint32_t worstFrameIntervalUs();
+
 bool initializePreview();
 // Renderer supplies a successfully transmitted frame, including confirmed black
 // retained during standby. Never waits.

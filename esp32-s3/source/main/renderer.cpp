@@ -862,7 +862,7 @@ cloud_motion::Pixel readSkyPixel(uint16_t frame, unsigned index) {
 }
 
 void swayCloudPixel(uint8_t *rgb, uint8_t &type, uint8_t x, uint8_t y,
-                    uint16_t frame, int offsetQ8) {
+                    uint16_t frame, int offsetQ8, cloud_motion::Layer *layer) {
   // Keep the caller's original sample at zero gain, including fixed artwork.
   if (claudeTint && assets.claudeAnimation && assets.claudeEffects) {
     const auto initial = readSkyPixel(frame, y * MATRIX_WIDTH + x);
@@ -876,7 +876,7 @@ void swayCloudPixel(uint8_t *rgb, uint8_t &type, uint8_t x, uint8_t y,
     return readSkyMask(frame, py * MATRIX_WIDTH + px);
   };
   const auto pixel = cloud_motion::sample(x, y, MATRIX_WIDTH, MATRIX_HEIGHT,
-      offsetQ8, color, mask);
+      offsetQ8, color, mask, layer);
   if (!pixel.changed) return;
   rgb[0] = pixel.r; rgb[1] = pixel.g; rgb[2] = pixel.b; type = pixel.type;
 }
@@ -968,6 +968,18 @@ void modulateSky(uint8_t *rgb, uint8_t type, uint8_t x, uint8_t y, uint16_t fram
         control.codexSkyColor == sky_palette::codexDefault ? nullptr : &codexPalette.at(control.codexSkyColor),
         claudePalette.at(control.claudeSkyColor), skyDaylight.at(sceneFrameMilli, x, y),
         claudeHueFloor.at(control.claudeSkyColor, control.brightness), sky_palette::upperSkyRim(x, y));
+}
+
+void shadeSkyPixel(uint8_t *rgb, uint8_t &type, uint8_t x, uint8_t y,
+                   uint16_t frame, int offsetQ8) {
+  cloud_motion::Layer layer;
+  swayCloudPixel(rgb, type, x, y, frame, offsetQ8, claudeTint == 255 ? nullptr : &layer);
+  swayStarPixel(rgb, type, x, y, frame);
+  modulateSky(rgb, type, x, y, frame);
+  if (!layer.coverage) return;
+  uint8_t sky[] = {layer.sky.r, layer.sky.g, layer.sky.b};
+  modulateSky(sky, layer.sky.type, x, y, frame);
+  for (unsigned c = 0; c < 3; ++c) rgb[c] = layer.over(sky[c], rgb[c]);
 }
 
 subpixel::Pixel meteorLayer[NUM_LEDS];
@@ -1428,17 +1440,13 @@ bool renderScene(FrameReader &animationFile, FrameReader &effectMaskFile,
       uint8_t effectType = effectRow[x];
       const uint16_t pixelIndex = y * MATRIX_WIDTH + x;
       effectMask[pixelIndex] = effectType;
-      swayCloudPixel(rgb, effectType, x, y, frame, cloudOffsetQ8);
-      swayStarPixel(rgb, effectType, x, y, frame);
+      shadeSkyPixel(rgb, effectType, x, y, frame, cloudOffsetQ8);
       effectMask[pixelIndex] = effectType;
-      modulateSky(rgb, effectType, x, y, frame);
       if (sceneFraction) {
         uint8_t nextType = assets.effects[nextMaskOffset + pixelIndex];
         uint8_t nextRgb[3];
         memcpy(nextRgb, assets.animation + nextOffset + pixelIndex * 3, 3);
-        swayCloudPixel(nextRgb, nextType, x, y, nextFrame, cloudOffsetQ8);
-        swayStarPixel(nextRgb, nextType, x, y, nextFrame);
-        modulateSky(nextRgb, nextType, x, y, nextFrame);
+        shadeSkyPixel(nextRgb, nextType, x, y, nextFrame, cloudOffsetQ8);
         for (unsigned channel = 0; channel < 3; ++channel)
           rgb[channel] = subpixel::mix(rgb[channel], nextRgb[channel], sceneFraction);
         effectMask[pixelIndex] = subpixel::mask(effectType, nextType, sceneFraction);

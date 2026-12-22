@@ -4,13 +4,24 @@
 namespace cloud_motion {
 struct Pixel { uint8_t r, g, b, type; bool changed; };
 
+// Shade the cloud independently. Only its contribution above the clear sky
+// may pulse. Fading a mixed sample would also dim the sky as coverage -> 0.
+struct Layer {
+  Pixel sky{};
+  unsigned coverage = 0;
+  uint8_t over(uint8_t background, uint8_t cloud) const {
+    if (cloud <= background) return background;
+    return uint8_t(background + ((unsigned(cloud-background)*coverage + 128) >> 8));
+  }
+};
+
 // Readers use immutable, unshifted artwork and are called only in bounds.
 // pixelReader(x,y) returns Pixel or any RGB value exposing .r/.g/.b.
 // maskReader(x,y) supplies the authoritative type. Positive Q8 moves right.
 // Caller owns timing, fixed-artwork selection, and brightness scaling.
 template <class PixelReader, class MaskReader>
 Pixel sample(int x, int y, int width, int height, int offsetQ8,
-             PixelReader pixelReader, MaskReader maskReader) {
+             PixelReader pixelReader, MaskReader maskReader, Layer *layer = nullptr) {
   if (width <= 0 || height <= 0 || x < 0 || x >= width || y < 0 || y >= height)
     return Pixel{0, 0, 0, 0, false};
   const auto rgb = pixelReader(x, y);
@@ -36,11 +47,25 @@ Pixel sample(int x, int y, int width, int height, int offsetQ8,
     return false;
   };
   Pixel background = original;
+  // Prefer the exposed side of the cloud at this exact elevation. Never
+  // borrow a clipped black corner or a star from a neighbouring row.
+  if (layer && type >= 64) {
+    for (int distance = 1; distance <= 2 && background.type >= 64; ++distance) {
+      for (int side = -1; side <= 1; side += 2) {
+        const int sx = x + side * distance;
+        if (sx < 0 || sx >= width || maskReader(sx,y) != 0 || nearSun(sx,y)) continue;
+        const auto c = pixelReader(sx,y);
+        if (!(c.r | c.g | c.b)) continue;
+        background = {c.r,c.g,c.b,0,false};
+        break;
+      }
+    }
+  }
   // Nearest eligible sky/halo on each side, bounded to four rows. Interpolate
   // between both samples to preserve vertical sky/fog gradients.
   Pixel upper = original, lower = original;
   int up = 0, down = 0;
-  for (int distance = 1; type >= 64 && distance <= 4; ++distance) {
+  for (int distance = 1; background.type >= 64 && distance <= 4; ++distance) {
     for (int side = 0; side < 2; ++side) {
       if (side == 0 ? up != 0 : down != 0) continue;
       const int yy = y + (side == 0 ? -distance : distance);
@@ -80,6 +105,12 @@ Pixel sample(int x, int y, int width, int height, int offsetQ8,
       alpha += weight;
       if (weight > strongest) { strongest = weight; movedType = maskReader(sx, y); }
     }
+  }
+  if (layer && background.type < 64 && alpha) {
+    layer->sky = background;
+    layer->coverage = alpha;
+    return {uint8_t((red + alpha/2) / alpha), uint8_t((green + alpha/2) / alpha),
+            uint8_t((blue + alpha/2) / alpha), movedType, true};
   }
   Pixel result{
     uint8_t((red + unsigned(background.r) * (256 - alpha) + 128) >> 8),

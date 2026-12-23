@@ -271,12 +271,17 @@ void serviceAirAlert() {
       }
       continue;
     }
+    const auto previousLevel = model.air.last;
     const uint32_t previousMessage = model.air.telegramMessageId;
     const bool accepted = model.air.accept(result, model.airGeneration, now);
+    if (!accepted && model.air.confirmingDowngrade) {
+      model.airNextAt = pollNow + kAirPollIntervalMs;
+      continue;
+    }
     if (accepted && result.level == air_alert::Level::Clear) model.city.expired = true;
     model.airHistory.observe(result, accepted, now);
     if (accepted && result.messageId &&
-        (result.messageId != previousMessage ||
+        (result.messageId != previousMessage || result.level != previousLevel ||
          (result.headId != model.airCheckpointHead && now - model.airCheckpointSavedAt >= 300000))) model.airDirty = true;
     model.airHttpStatus = result.httpStatus;
     model.airFailure = !accepted && result.failure == air_alert::Failure::None

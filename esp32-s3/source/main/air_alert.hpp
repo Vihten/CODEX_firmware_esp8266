@@ -8,9 +8,9 @@ namespace air_alert {
 
 enum class Level : uint8_t { Clear = 0, Yellow = 1, Red = 2, Unknown = 3, Unspecified = 4 };
 
-// Reclassify an existing warning, never invent an all-clear or downgrade a type.
+// An edit can change the active level but never start or end an alert.
 constexpr bool sameEventLevel(Level previous, Level next) {
-  return previous == next || (previous == Level::Unspecified &&
+  return previous == next || ((previous == Level::Unspecified || previous == Level::Red || previous == Level::Yellow) &&
       (next == Level::Yellow || next == Level::Red));
 }
 enum class Failure : uint8_t { None, Memory, Dns, Tls, Write, Read, Http, Payload, Timeout };
@@ -114,6 +114,7 @@ struct State {
   bool seen = false;
   bool freshnessExpired = true;
   uint32_t checkedAt = 0;
+  bool confirmingDowngrade = false;
   uint8_t demoLevel = 0;
   uint32_t demoAt = 0;
 
@@ -128,12 +129,21 @@ struct State {
 
   bool accept(const PollResult &result, uint32_t generation, uint32_t now) {
     if (result.generation != generation) return false;
+    const bool pending = confirmingDowngrade;
+    confirmingDowngrade = false;
     if (!result.valid || !result.messageId || (result.level != Level::Clear && !active(result.level))) return false;
     if (result.valid && result.messageId &&
         (result.headId < result.messageId || result.messageTime < 1577836800 ||
          result.headId < telegramHeadId || result.messageId < telegramMessageId ||
          (result.messageId == telegramMessageId &&
           (!sameEventLevel(last, result.level) || result.messageTime != telegramMessageTime)))) return false;
+    // Telegram does not provide an edit revision. Require a second matching
+    // poll before a same-ID downgrade; a single stale copy cannot undo red.
+    if (!pending && result.messageId == telegramMessageId &&
+        last == Level::Red && result.level == Level::Yellow) {
+      confirmingDowngrade = true;
+      return false;
+    }
     accept(result.level, result.valid, now);
     if (result.valid && result.messageId) {
       telegramHeadId = result.headId;

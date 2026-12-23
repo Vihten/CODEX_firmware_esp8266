@@ -3,6 +3,7 @@
 #include "air_alert.hpp"
 #include <cstring>
 #include <initializer_list>
+#include <type_traits>
 
 namespace air_alert {
 namespace telegram {
@@ -12,6 +13,14 @@ struct Page {
   int64_t newestTime = 0, eventTime = 0;
   Level level = Level::Unknown;
   unsigned posts = 0;
+  uint32_t baseId = 0;
+  Level base = Level::Unknown;
+  bool updateOnly = false;
+  bool canApply(uint32_t knownId, Level known) const {
+    if (!updateOnly) return true;
+    if (baseId >= knownId && baseId) return active(base);
+    return knownId && active(known);
+  }
 };
 
 // Fixed-size, payload-free failure details for the transport diagnostic.
@@ -324,6 +333,7 @@ struct Text {
   char line[128] = {}, tail[96] = {};
   size_t lineSize = 0, tailSize = 0, bytes = 0;
   bool longLine = false, first = true, alert = false, clear = false, conflict = false;
+  bool update = false;
   bool yellow = false, drone = false, red = false, missile = false;
 
   static bool word(uint32_t cp) {
@@ -376,6 +386,44 @@ struct Text {
     }
     return true;
   }
+  // Match a complete municipal notice, never a phrase buried in ordinary news.
+  bool levelHeadline() {
+    if (longLine) return false;
+    const auto matches = [&](const char *title) {
+      const size_t n = std::strlen(title);
+      if (std::strncmp(line, title, n)) return false;
+      const char *rest = line + n;
+      if (*rest && *rest != ':' && *rest != ' ') return false;
+      if (*rest == ':') ++rest;
+      if (*rest == ' ') ++rest;
+      if (!*rest) return true;
+      if (!std::strncmp(rest, "— ", 4)) rest += 4;
+      if (!std::strncmp(rest, "- ", 2)) rest += 2;
+      return !std::strcmp(rest, "червоний рівень") || !std::strcmp(rest, "жовтий рівень") ||
+          !std::strcmp(rest, "червоний") || !std::strcmp(rest, "жовтий");
+    };
+    for (const char *title : {"зміна рівня повітряної тривоги", "зміна рівня тривоги",
+          "зміна рівня небезпеки", "зміна рівня загрози", "змінено рівень повітряної тривоги",
+          "змінено рівень тривоги", "рівень тривоги змінено", "рівень повітряної тривоги змінено"}) {
+      if (!matches(title)) continue;
+      const char *end = line + lineSize;
+      const auto ends = [&](const char *word) {
+        size_t n = std::strlen(word);
+        return n <= lineSize && !std::memcmp(end-n, word, n);
+      };
+      yellow |= ends("жовтий"); red |= ends("червоний");
+      return true;
+    }
+    for (const char *title : {"рівень тривоги ", "рівень повітряної тривоги ", "рівень небезпеки "}) {
+      if (std::strncmp(line, title, std::strlen(title))) continue;
+      const char *rest = line + std::strlen(title);
+      if (!std::strcmp(rest, "підвищено до червоного") || !std::strcmp(rest, "змінено на червоний"))
+        { red = true; return true; }
+      if (!std::strcmp(rest, "знижено до жовтого") || !std::strcmp(rest, "змінено на жовтий"))
+        { yellow = true; return true; }
+    }
+    return false;
+  }
   void newline() {
     labels();
     while (lineSize && line[lineSize - 1] == ' ') --lineSize;
@@ -383,9 +431,17 @@ struct Text {
     if (lineSize || longLine) {
       const bool a = !longLine && !std::strcmp(line, "повітряна тривога");
       const bool c = !longLine && !std::strcmp(line, "відбій повітряної тривоги");
-      if (first) { alert = a; clear = c; first = false; }
+      if (first) {
+        if (!longLine && lineSize && line[lineSize-1] == '.') line[--lineSize] = 0;
+        update = !a && !c && levelHeadline();
+        alert = a || update; clear = c; first = false;
+      }
       // All-clear is authoritative only as a standalone headline.
-      else if (clear || (alert && (a || c))) conflict = true;
+      else if (clear || (alert && (a || c || levelHeadline()))) conflict = true;
+      else if (update && !longLine) {
+        yellow |= !std::strcmp(line, "жовтий");
+        red |= !std::strcmp(line, "червоний");
+      }
     }
     lineSize = tailSize = 0; longLine = false;
   }
@@ -394,6 +450,10 @@ struct Text {
     level = Level::Unknown;
     if (!alert && !clear) return true;
     if (conflict || ((yellow || drone) && (red || missile)) || (clear && (yellow || drone || red || missile))) return false;
+    if (update) {
+      yellow |= drone; red |= missile;
+      if (!yellow && !red) return false;
+    }
     level = clear ? Level::Clear : yellow ? Level::Yellow : red ? Level::Red : Level::Unspecified;
     return true;
   }
@@ -581,6 +641,14 @@ class BasicParser {
     ids_[page_.posts++] = id_;
     if (id_ > page_.newestId) { page_.newestId = id_; page_.newestTime = time_; }
     if (!page_.oldestId || id_ < page_.oldestId) page_.oldestId = id_;
+    if (!forwarded_ && level_ != Level::Unknown) {
+      if constexpr (std::is_same_v<TextPolicy, detail::Text>) {
+        if (!text_.update && id_ > page_.baseId) {
+          page_.baseId = id_; page_.base = level_;
+        }
+        if (id_ > page_.eventId) page_.updateOnly = text_.update;
+      }
+    }
     if (!forwarded_ && level_ != Level::Unknown && id_ > page_.eventId) {
       page_.eventId = id_; page_.eventTime = time_; page_.level = level_;
     }

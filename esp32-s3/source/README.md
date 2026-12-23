@@ -113,8 +113,12 @@ forwarded/quoted messages, invalid dates and stale data remain filtered.
 
 TLS dynamic allocations use the mandatory external PSRAM rather than the
 fragmented internal heap. Certificate-chain and hostname checks remain enabled.
-An unchanged Telegram event ID/timestamp may refine an unspecified active alert
-to yellow/red, but cannot clear it or replace an already identified threat type.
+A municipal level-change headline with an explicit target updates the active
+warning without waiting for an all-clear. A verified edit to the same ID and
+publication time may switch yellow/red. It cannot start or clear an alert.
+New posts apply on the first successful poll. A same-ID red-to-yellow edit
+requires two consecutive readings. Level changes are checkpointed even when
+the message ID is unchanged.
 
 Overview provides two independent 0-100 percent PWM channels: GPIO4 for the
 first LED pair and GPIO5 for the second. GPIO18 remains the matrix data output.
@@ -431,7 +435,7 @@ hostname validation remain required; certificate verification is not bypassed.
 
 The bounded 256 KiB response buffer is allocated explicitly in PSRAM, not
 internal RAM needed by mbedTLS. TLS resources are released before bounded HTML
-tokenization. Each job has an eight-second total budget and scans at most three
+tokenization. Municipal jobs have a ten-second budget, city-threat jobs eight seconds and scans at most three
 pages, walking backward only when it needs to recover a previous explicit state.
 No internal-RAM fallback is attempted if PSRAM allocation fails. The status
 object exposes `failure`, `http_status` and `poll_ms` for transport diagnosis.

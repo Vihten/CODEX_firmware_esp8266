@@ -433,7 +433,8 @@ PollResult poll(const PollJob &job) {
     result.headId = head;
     if (page.eventId) {
       result.messageId = page.eventId; result.messageTime = page.eventTime; result.level = page.level;
-      result.valid = (result.level == Level::Clear || active(result.level)) &&
+      result.valid = page.canApply(job.knownEventId, job.knownLevel) &&
+          (result.level == Level::Clear || active(result.level)) &&
           page.eventTime <= headTime &&
           page.eventId >= job.knownEventId && page.eventTime >= job.knownEventTime &&
           (page.eventId != job.knownEventId ||

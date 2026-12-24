@@ -1,6 +1,7 @@
 // Export template: prepare_esp32s3.dart inserts the authoritative legacy scene.
 #include "runtime.hpp"
 #include "holiday_tree.hpp"
+#include "holiday_snow.hpp"
 #include "led_output.hpp"
 #include "subpixel.hpp"
 #include "cloud_motion.hpp"
@@ -1330,6 +1331,26 @@ void drawIpAddress(const char *address = control.ip, uint8_t alpha = 255) {
   if (second[0]) drawIpLine(second, 11, alpha);
 }
 
+void drawHolidaySnow() {
+  constexpr unsigned fadeMs = 600;
+  if (!control.holidayTree || sceneProgress <= SCENE_DURATION_MS - fadeMs ||
+      blackHoleAmount() == 255) return;
+  uint8_t *pixels = strip.getPixels();
+  if (!pixels) return;
+  const unsigned gain = unsigned(strip.getBrightness()) + 1;
+  const unsigned fade = min(fadeMs, sceneProgress - (SCENE_DURATION_MS - fadeMs));
+  holiday_snow::draw(MATRIX_WIDTH, MATRIX_HEIGHT, uint64_t(effectTick)*256 + effectSubTick,
+      smoothSkyWave, [=](unsigned x, unsigned y, unsigned white, unsigned weight) {
+        const unsigned index = y*MATRIX_WIDTH + x;
+        if (effectMask[index] || pgm_read_byte(&ENTRANCE_FIXED[index])) return;
+        auto *grb = pixels + 3 * physicalIndex(x,y);
+        const unsigned peak = white * gain >> 8;
+        const unsigned alpha = weight * fade / fadeMs;
+        for (unsigned c=0; c<3; ++c)
+          grb[c] = holiday_snow::blend(grb[c], peak, alpha);
+      });
+}
+
 void drawHolidayTree() {
   constexpr unsigned fadeMs = 600;
   if (!control.holidayTree || sceneProgress <= SCENE_DURATION_MS - fadeMs ||
@@ -1496,6 +1517,7 @@ bool renderScene(FrameReader &animationFile, FrameReader &effectMaskFile,
   #if EVENT_MODE
   drawSceneEntrance();
   #endif
+  drawHolidaySnow();
   drawEventEffects();
   #if EVENT_MODE
   drawSceneVisibility();

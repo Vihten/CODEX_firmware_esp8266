@@ -1,4 +1,5 @@
 #include "runtime.hpp"
+#include "holiday_tree.hpp"
 #include "chat_relay.hpp"
 #include "web_files.hpp"
 #include "web_auth.hpp"

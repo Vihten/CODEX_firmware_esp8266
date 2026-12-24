@@ -1,5 +1,6 @@
 // Export template: prepare_esp32s3.dart inserts the authoritative legacy scene.
 #include "runtime.hpp"
+#include "holiday_tree.hpp"
 #include "led_output.hpp"
 #include "subpixel.hpp"
 #include "cloud_motion.hpp"
@@ -1329,6 +1330,26 @@ void drawIpAddress(const char *address = control.ip, uint8_t alpha = 255) {
   if (second[0]) drawIpLine(second, 11, alpha);
 }
 
+void drawHolidayTree() {
+  constexpr unsigned fadeMs = 600;
+  if (!control.holidayTree || sceneProgress <= SCENE_DURATION_MS - fadeMs ||
+      blackHoleAmount() == 255) return;
+  const unsigned alpha = min(255U, (sceneProgress - (SCENE_DURATION_MS - fadeMs)) * 255U / fadeMs);
+  uint8_t *pixels = strip.getPixels();
+  if (!pixels) return;
+  const unsigned gain = unsigned(strip.getBrightness()) + 1;
+  holiday_tree::draw(MATRIX_WIDTH / 2, MATRIX_HEIGHT - 3, smoothSkyWave,
+      [=](unsigned x, unsigned y, holiday_tree::Rgb rgb) {
+        uint8_t *grb = pixels + 3 * physicalIndex(x,y);
+        const auto blend = [=](unsigned bg, unsigned fg) {
+          return uint8_t((bg * (255 - alpha) + ((fg * gain) >> 8) * alpha + 127) / 255);
+        };
+        grb[0] = blend(grb[0], rgb.g);
+        grb[1] = blend(grb[1], rgb.r);
+        grb[2] = blend(grb[2], rgb.b);
+      });
+}
+
 void drawBlackHole() {
   const unsigned amount = blackHoleAmount();
   if (!amount) return;
@@ -1480,6 +1501,7 @@ bool renderScene(FrameReader &animationFile, FrameReader &effectMaskFile,
   drawSceneVisibility();
   #endif
 
+  drawHolidayTree();
   drawBlackHole();
   return true;
 }

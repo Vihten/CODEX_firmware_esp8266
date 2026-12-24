@@ -442,6 +442,7 @@ void updateControl() {
       (model.airSettings.enabled || model.city.demo) &&
       !model.control.airAlertStale && air_alert::active(air_alert::Level(model.control.airAlertLevel));
   const auto clock = memorialClock();
+  model.control.holidayTree = clock.valid && holiday_tree::inSeason(clock.date);
   model.memorial.update(uptimeMs(), clock, model.memorialEnabled, model.control.on);
   model.control.memorialActive = model.memorial.active;
   model.control.memorialScheduled = model.memorial.preparing || (model.memorial.active && !model.memorial.manual);

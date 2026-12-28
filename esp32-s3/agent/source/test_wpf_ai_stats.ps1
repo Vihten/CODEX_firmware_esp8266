@@ -58,7 +58,7 @@ try {
         if($i -eq 3){$stats="$week,0,-1,1000000,-1,-1,-1,$t"}
         @{id=$id;name=$people[$i-1];fingerprint=('AB'*32);enabled=($i -ne 2);status='У мережі';ai_stats=$stats}
     })
-    $seats[4].status='Поза мережею'
+    $seats[4].status='Не на роботі'
     $seats[4].ai_stats="$week,280000000,4600000,7850000070,650009992,1,2,$t"
     $roster=@{ready=$true;self_id=$seats[1].id;seats=$seats;map_seats=$seats}
     Invoke-Composer ApplyComposerRoster @((Data $roster))

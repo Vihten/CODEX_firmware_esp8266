@@ -51,16 +51,29 @@ namespace OfficeChat {
             }
 
             // Query Explorer off the UI thread. Task buttons can extend beyond ReBarWindow32.
-            public static int LastButton(IntPtr bar) {
-                int edge=0;
+            public static int LastButton(IntPtr bar,int trayLeft) {
+                // Classic Explorer exposes MSAA buttons under MSTaskListWClass.
+                var rebar=FindWindowEx(bar,IntPtr.Zero,"ReBarWindow32",null);
+                var band=rebar==IntPtr.Zero ? IntPtr.Zero : FindWindowEx(rebar,IntPtr.Zero,"MSTaskSwWClass",null);
+                var list=band==IntPtr.Zero ? IntPtr.Zero : FindWindowEx(band,IntPtr.Zero,"MSTaskListWClass",null);
                 var root=AutomationElement.FromHandle(bar);
-                var types=new OrCondition(
+                System.Windows.Automation.Condition types=new OrCondition(
                     new PropertyCondition(AutomationElement.ClassNameProperty,"Taskbar.TaskListButtonAutomationPeer"),
                     new PropertyCondition(AutomationElement.ClassNameProperty,"ToggleButton"),
                     new PropertyCondition(AutomationElement.ClassNameProperty,"NamedContainerAutomationPeer"));
+                // Windows 11 can keep an empty classic task list alongside its XAML buttons.
+                int modern=ButtonEdge(root,types,trayLeft);
+                if(modern>0 || list==IntPtr.Zero) return modern;
+                return ButtonEdge(AutomationElement.FromHandle(list),new OrCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.ListItem)),trayLeft);
+            }
+            static int ButtonEdge(AutomationElement root,System.Windows.Automation.Condition types,int trayLeft) {
+                int edge=0;
                 foreach(AutomationElement button in root.FindAll(TreeScope.Descendants,types)) {
                     var bounds=button.Current.BoundingRectangle;
-                    if(!bounds.IsEmpty) edge=Math.Max(edge,(int)Math.Ceiling(bounds.Right));
+                    if(!bounds.IsEmpty && bounds.Left<trayLeft && bounds.Width>0)
+                        edge=Math.Max(edge,(int)Math.Ceiling(bounds.Right));
                 }
                 return edge;
             }
@@ -145,10 +158,20 @@ namespace OfficeChat {
             legend.Children.Add(LimitCell(dial,1,"Claude",light ? "#B95118" : "#FFAC64",light));
             line.Children.Add(dial);
             line.Children.Add(legend);
+            var compact=new StackPanel {Orientation=Orientation.Horizontal};
+            for(int n=0;n<2;n++) {
+                var number=new TextBlock {FontWeight=FontWeights.SemiBold,FontSize=12,
+                    Foreground=limitRings[n].Stroke,Margin=new Thickness(4,0,4,0)};
+                number.SetBinding(TextBlock.TextProperty,new System.Windows.Data.Binding("Text"){Source=limitNumbers[n]});
+                compact.Children.Add(number);
+            }
+            fullLimits=line;
+            smallLimits=compact;
+            limitView=new Viewbox {Child=line,Stretch=Stretch.Uniform,StretchDirection=StretchDirection.DownOnly};
             limitPanel=new Window {Title="Ліміти ШІ",Width=PanelWidth,Height=PanelHeight,WindowStyle=WindowStyle.None,
                 ResizeMode=ResizeMode.NoResize,ShowInTaskbar=false,ShowActivated=false,Focusable=false,Topmost=true,
                 Background=Brushes.Transparent,AllowsTransparency=true,UseLayoutRounding=true,FontFamily=new FontFamily("Segoe UI"),
-                Content=line};
+                Content=limitView};
             MakePassive(limitPanel);
             focusCallback=OnTaskFocus;
             focusHook=TaskShell.SetWinEventHook(3,3,IntPtr.Zero,focusCallback,0,0,0); // EVENT_SYSTEM_FOREGROUND
@@ -265,14 +288,14 @@ namespace OfficeChat {
             }
             TaskShell.Place(resetTip,x,y,w,h,measuredBar);
         }
-        void ReadLimits(IntPtr bar) {
+        void ReadLimits(IntPtr bar,int trayLeft) {
             limitBusy=true;
             var dispatcher=limitPanel.Dispatcher;
             ThreadPool.QueueUserWorkItem(delegate {
                 int edge=0,codex=-1,claude=-1;
                 long codexAt=0,claudeAt=0,observed=0,storedAt=0;
                 int stored=-1;
-                try { edge=TaskShell.LastButton(bar); } catch(Exception) { /* Explorer can restart mid-query. */ }
+                try { edge=TaskShell.LastButton(bar,trayLeft); } catch(Exception) { /* Explorer can restart mid-query. */ }
                 try {
                     var file=new FileInfo(Path.Combine(Root,"roster.json"));
                     if(file.Length<=1024*1024) {
@@ -342,32 +365,65 @@ namespace OfficeChat {
                 }));
             });
         }
+        Viewbox limitView;
+        StackPanel fullLimits,smallLimits;
+        string panelState;
+        DateTime nextHeartbeat;
+        void ReportPanel(string state) {
+            if(panelState==state && DateTime.UtcNow<nextHeartbeat) return;
+            panelState=state;
+            nextHeartbeat=DateTime.UtcNow.AddSeconds(20);
+            try { File.WriteAllText(Path.Combine(Root,"taskbar-state.txt"),state); }
+            catch(IOException) {} catch(UnauthorizedAccessException) {}
+        }
+        void HideLimits(string reason) {
+            if(limitPanel.IsVisible) limitPanel.Hide();
+            ReportPanel(reason);
+        }
         void PlaceLimits() {
             if(stopping || limitPanel==null) return;
-            if(!limitEnabled) { limitPanel.Hide(); return; }
+            if(!limitEnabled) { HideLimits("off"); return; }
             var bar=TaskShell.FindWindow("Shell_TrayWnd",null);
             TaskShell.Box task,notify,front;
             if(bar==IntPtr.Zero || !TaskShell.IsWindowVisible(bar) || !TaskShell.GetWindowRect(bar,out task) ||
                 !TaskShell.GetWindowRect(TaskShell.FindWindowEx(bar,IntPtr.Zero,"TrayNotifyWnd",null),out notify)) {
-                limitPanel.Hide(); return;
+                HideLimits("shell"); return;
             }
-            if(!limitBusy && (bar!=measuredBar || DateTime.UtcNow>=nextMeasurement)) ReadLimits(bar);
+            if(!limitBusy && DateTime.UtcNow>=nextMeasurement) ReadLimits(bar,notify.Left);
             double scale=TaskShell.GetDpiForWindow(bar)/96.0;
-            int w=(int)Math.Round(PanelWidth*scale),h=(int)Math.Round(PanelHeight*scale);
-            int x=notify.Left-w-(int)Math.Round(6*scale),y=(task.Bottom+task.Top-h)/2;
+            if(scale<=0 || measuredBar!=bar || DateTime.UtcNow>=validUntil || occupiedRight<=0) {
+                HideLimits("measure"); return;
+            }
+            int right=notify.Left-(int)Math.Round(6*scale);
+            int room=right-occupiedRight-4;
+            int height=task.Bottom-task.Top;
+            bool compact=height<36*scale || room<136*scale;
+            int w=Math.Min(room,(int)Math.Round((compact ? 100 : PanelWidth)*scale));
+            int h=Math.Min(height,(int)Math.Round(PanelHeight*scale));
+            int x=right-w,y=task.Top+(height-h)/2;
             var screen=System.Windows.Forms.Screen.FromHandle(bar).Bounds;
             var active=TaskShell.GetForegroundWindow();
-            if(scale<=0 || measuredBar!=bar || DateTime.UtcNow>=validUntil || occupiedRight<=0 ||
-                x<occupiedRight+4 || task.Right-task.Left<task.Bottom-task.Top || y<screen.Top || y+h>screen.Bottom ||
-                task.Bottom-task.Top<h || (active!=bar && active!=TaskShell.GetShellWindow() && active!=TaskShell.GetDesktopWindow() && TaskShell.GetWindowRect(active,out front) &&
-                front.Left<=screen.Left && front.Top<=screen.Top && front.Right>=screen.Right && front.Bottom>=screen.Bottom)) {
-                limitPanel.Hide(); return;
+            if(task.Right-task.Left<height || y<screen.Top || y+h>screen.Bottom) {
+                HideLimits("hidden"); return;
             }
+            if(w<84*scale || h<18*scale) { HideLimits("space"); return; }
+            if(active!=bar && active!=TaskShell.GetShellWindow() && active!=TaskShell.GetDesktopWindow() &&
+                TaskShell.GetWindowRect(active,out front) && front.Left<=screen.Left && front.Top<=screen.Top &&
+                front.Right>=screen.Right && front.Bottom>=screen.Bottom) {
+                HideLimits("fullscreen"); return;
+            }
+            var layout=compact ? smallLimits : fullLimits;
+            if(limitView.Child!=layout) limitView.Child=layout;
             if(!limitPanel.IsVisible) {
                 limitPanel.Left=x/scale; limitPanel.Top=y/scale;
                 limitPanel.Show();
             }
             TaskShell.Place(limitPanel,x,y,w,h,bar);
+            TaskShell.Box actual;
+            var handle=new WindowInteropHelper(limitPanel).Handle;
+            ReportPanel(TaskShell.IsWindowVisible(handle) && TaskShell.GetWindowRect(handle,out actual) &&
+                actual.Left==x && actual.Top==y && actual.Right==right && actual.Bottom==y+h &&
+                !TaskShell.Covered(handle,bar) ? (compact ? "compact" : "shown") : "covered");
         }
     }
 }

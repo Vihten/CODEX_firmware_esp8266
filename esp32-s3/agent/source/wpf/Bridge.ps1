@@ -56,7 +56,7 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
         else {
             $bound = $ready -and $peer.trusted -is [bool] -and $peer.trusted -and
                 $peer.online -is [bool] -and $peer.fingerprint -cne $roster.self_fingerprint -and (Test-WpfBoundPeer $peer)
-            $status = if (!$bound) { 'Не перевірено' } elseif ($peer.online) { 'У мережі' } else { 'Поза мережею' }
+            $status = if (!$bound) { 'Не перевірено' } elseif ($peer.online) { 'У мережі' } else { 'Не на роботі' }
         }
         $seat = [ordered]@{name=$peer.name;id=$peer.id;fingerprint=[string]$peer.fingerprint;enabled=[bool]$bound;status=$status}
         $seat.typing_expires_ms = if ($bound -and $peer.online) {

@@ -66,7 +66,7 @@ public sealed class PeerWireV1 : IDisposable {
         public long certificate_expires;
         public int port;
         public string avatar_style, avatar_palette;
-        public string contact_utc, agent_version, last_error;
+        public string contact_utc, agent_version, last_error, widget;
         public bool? file_capable, file2_capable;
         public bool online, ai_working;
         public string ai_stats = "";
@@ -173,6 +173,8 @@ public sealed class PeerWireV1 : IDisposable {
         public long InfoStamp, AvatarStamp, AiStamp;
         public string AiStats = "", SentStats;
         public string Quota;
+        public string Widget;
+        public long WidgetUntil, WidgetStamp;
         public long QuotaStamp, QuotaUntil, QuotaCapStamp, QuotaCapUntil;
         public long StatsStamp, StatsSupportedUntil, NextStats, RefreshStats;
         public long AiUntil; // Local monotonic milliseconds. Zero means idle.
@@ -496,6 +498,7 @@ public sealed class PeerWireV1 : IDisposable {
             Location loc = Find(x.Key,x.Value);
             return new Row {id=x.Key, name=x.Value.Name, pin=x.Value.Pin,
             certificate_key=loc == null ? null : loc.CertificateKey, certificate_expires=loc == null ? 0 : loc.CertificateExpires,
+            widget=x.Value.WidgetUntil>aiClock.ElapsedMilliseconds ? x.Value.Widget : null,
             ai_stats=x.Value.AiStats,
             ai_working=x.Value.AiUntil>aiClock.ElapsedMilliseconds,
             avatar_style=x.Value.AvatarStyle, avatar_palette=x.Value.AvatarPalette,
@@ -561,10 +564,11 @@ public sealed class PeerWireV1 : IDisposable {
         bool info = p.Length == 9 && ValidRelease(p[6]) && (p[7] == "FILE2" || p[7] == "FILE1" || p[7] == "NONE");
         bool avatar = p.Length == 10 && p[6] == "AVATAR1" && ValidAvatar(p[7],p[8]);
         bool ai = p.Length == 9 && p[6] == "AI1" && (p[7] == "ACTIVE" || p[7] == "IDLE");
+        bool widget = p.Length==9 && p[6]=="PANEL1" && Regex.IsMatch(p[7],@"\A(shown|compact|space|measure|shell|covered|hidden|unknown)\z");
         bool quotaCap = p.Length == 8 && p[6] == "QSTATS2";
         bool statsCap = quotaCap || (p.Length == 8 && p[6] == "STATS1");
         bool recovery = p.Length == 10 && p[6] == "REC1";
-        if ((!info && !avatar && !ai && !statsCap && !recovery && p.Length != 7) || p[0] != Version) return;
+        if ((!info && !avatar && !ai && !widget && !statsCap && !recovery && p.Length != 7) || p[0] != Version) return;
         if (p[1] == id) return;
         if (!LocalPeer(source.Address)) {
             NoteBeacon(p, source.Address, "outside-lan", "source is not a host in this PC's LAN subnet");
@@ -594,10 +598,10 @@ public sealed class PeerWireV1 : IDisposable {
             bool terminal = p[4][0] == '+';
             lock (gate) {
                 Location old;
-                if (info || avatar || ai || statsCap) {
+                if (info || avatar || ai || widget || statsCap) {
                     Binding b;
                     if (!trust.TryGetValue(p[1],out b) || b.Name != displayName || b.Pin != pin ||
-                        stamp <= (quotaCap ? b.QuotaCapStamp : statsCap ? b.StatsStamp : ai ? b.AiStamp : avatar ? b.AvatarStamp : b.InfoStamp)) return;
+                        stamp <= (widget ? b.WidgetStamp : quotaCap ? b.QuotaCapStamp : statsCap ? b.StatsStamp : ai ? b.AiStamp : avatar ? b.AvatarStamp : b.InfoStamp)) return;
                 } else if (!recovery && locations.TryGetValue(pin,out old) && stamp <= old.Stamp) return;
             }
             using (var key = remote.GetRSAPublicKey()) {
@@ -609,6 +613,17 @@ public sealed class PeerWireV1 : IDisposable {
                     NoteBeacon(p, source.Address, "bad-signature");
                     return;
                 }
+            }
+            if (widget) {
+                lock(gate) {
+                    Binding b;
+                    if(trust.TryGetValue(p[1],out b) && b.Pin==pin && b.Name==displayName && stamp>b.WidgetStamp) {
+                        b.WidgetStamp=stamp;
+                        b.Widget=p[7];
+                        b.WidgetUntil=aiClock.ElapsedMilliseconds+40000;
+                    }
+                }
+                return;
             }
             if (statsCap) {
                 lock (gate) {
@@ -848,6 +863,16 @@ public sealed class PeerWireV1 : IDisposable {
                             nextStatsCap=elapsed+12000;
                             byte[] capability=SignedBeacon(false,"|STATS1");
                             foreach (var ip in peers) Announce(capability,ip);
+                            string state="unknown";
+                            try {
+                                var report=new FileInfo(Path.Combine(root,"taskbar-state.txt"));
+                                if(report.Exists && report.Length<16 && report.LastWriteTimeUtc>DateTime.UtcNow.AddSeconds(-50)) {
+                                    var value=File.ReadAllText(report.FullName);
+                                    state=Regex.IsMatch(value,@"\A(shown|compact|space|measure|shell|covered)\z") ? value : "hidden";
+                                }
+                            } catch(IOException) {} catch(UnauthorizedAccessException) {}
+                            var panel=SignedBeacon(false,"|PANEL1|"+state);
+                            foreach(var ip in peers) Announce(panel,ip);
                             if(LocalQuota()!=null) {
                                 var extension=SignedBeacon(false,"|QSTATS2");
                                 foreach(var ip in peers) Announce(extension,ip);

@@ -65,7 +65,7 @@ namespace OfficeChat {
                 var sent=DateTimeOffset.FromUnixTimeSeconds(n[7]);
                 if(AiMonday(sent).ToString("yyyyMMdd",CultureInfo.InvariantCulture)!=fields[0]) continue;
                 item.Stamp=item.TokenStamp=n[7];
-                item.Offline=String.Equals(Detail(seat,"online"),"false",StringComparison.OrdinalIgnoreCase) || Detail(seat,"status")=="Поза мережею";
+                item.Offline=String.Equals(Detail(seat,"online"),"false",StringComparison.OrdinalIgnoreCase) || Detail(seat,"status")=="Поза мережею" || Detail(seat,"status")=="Не на роботі";
                 var times=Detail(seat,"ai_token_at").Split(',');
                 if(times.Length==4) for(int i=0;i<4;i++) {
                     long at;

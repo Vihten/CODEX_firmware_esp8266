@@ -719,6 +719,7 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
                 }
                 if ($peer.online) { $Context.Online[$peer.id] = $true }
                 $row = [ordered]@{id=$peer.id;name=$binding.name;online=[bool]$peer.online;trusted=$true;fingerprint=$binding.fingerprint}
+                if ($peer.online -and $peer.PSObject.Properties['widget'] -and $peer.widget) { $row.widget=$peer.widget }
                 if ($peer.online -and $choices.ContainsKey($peer.id)) {
                     $choice=$choices[$peer.id]
                     $row.claude_leader=$choice[8]

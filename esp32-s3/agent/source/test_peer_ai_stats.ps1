@@ -85,6 +85,7 @@ try {
         try { $alice.SetClaudeState($invalid) } catch [IO.InvalidDataException] { $rejected=$true }
         Check $rejected 'Invalid Claude payload accepted'
     }
+    [IO.File]::WriteAllText((Join-Path $alice.MailboxRoot 'taskbar-state.txt'),'compact')
     $alice.SetAiStats($first)
     foreach ($bad in '20261215,1,2,3,4,5,6,7','20260230,1,2,3,4,5,6,7',
             '20261214,-2,2,3,4,5,6,7','20261214,1,2,3,4,101,6,7',
@@ -105,6 +106,7 @@ try {
         $bob.SetClaudeState("53197668,1,-1,0,0,0,$stamp,-")
         $bob.Roster()[0].ai_stats -ceq $first -and $bob.ClaudeStates().Count -eq 1 -and $alice.ClaudeStates().Count -eq 1
     } 28
+    Wait-State 'taskbar state from trusted peer' { $bob.Roster()[0].widget -ceq 'compact' } 20
     Check ($bob.ClaudeStates()[0] -ceq "AAAAAAAA,$claim") 'Quota did not follow the pinned sender'
     Check (!$alice.Roster()[0].ai_stats) 'Missing measurements became numbers'
     $alice.SetAiStats('-1,-1,-1,-1,-1,-1,-1,-1')

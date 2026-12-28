@@ -659,6 +659,15 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
     $Context.Online = @{}
     $working = [long]$Context.Transport.AiWorkingUntil -gt [Diagnostics.Stopwatch]::GetTimestamp()
     $rows = @([ordered]@{id=$Context.Client;name=$Context.Name;online=$true})
+    # Current decisions only. Do not persist these in ai-history or use them for elections.
+    $choices=@{}
+    if ($Context.Transport.ClaudeLeader) { $rows[0].claude_leader=$Context.Transport.ClaudeLeader }
+    if ($Context.Peer -and $Context.Peer.PSObject.Methods['ClaudeStates']) {
+        foreach ($report in $Context.Peer.ClaudeStates()) {
+            $fields=$report.Split(',')
+            if ($fields.Count -eq 9) { $choices[$fields[0]]=$fields }
+        }
+    }
     $stats = $Context.Transport.AiStats
     if (!(Test-ChatStatsFormat $stats)) { $stats = '' }
     if ($null -eq $Context.StatsCache) { $Context.StatsCache=@{} }
@@ -710,6 +719,12 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
                 }
                 if ($peer.online) { $Context.Online[$peer.id] = $true }
                 $row = [ordered]@{id=$peer.id;name=$binding.name;online=[bool]$peer.online;trusted=$true;fingerprint=$binding.fingerprint}
+                if ($peer.online -and $choices.ContainsKey($peer.id)) {
+                    $choice=$choices[$peer.id]
+                    $row.claude_leader=$choice[8]
+                    $row.claude_reported=[long]$choice[7]
+                    $row.claude_polling=$choice[2] -eq '2'
+                }
                 if (!$peer.online -and $changedKeys.ContainsKey($peer.id)) {
                     $row.key_changed = $true
                     $offers = @($changedKeys[$peer.id] | Group-Object replacement_pin)

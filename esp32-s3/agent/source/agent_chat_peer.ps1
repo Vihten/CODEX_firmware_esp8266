@@ -172,6 +172,8 @@ public sealed class PeerWireV1 : IDisposable {
         public DateTime NextSignalProbe;
         public long InfoStamp, AvatarStamp, AiStamp;
         public string AiStats = "", SentStats;
+        public string Quota;
+        public long QuotaStamp, QuotaUntil, QuotaCapStamp, QuotaCapUntil;
         public long StatsStamp, StatsSupportedUntil, NextStats, RefreshStats;
         public long AiUntil; // Local monotonic milliseconds. Zero means idle.
         public string AvatarStyle, AvatarPalette;
@@ -391,6 +393,43 @@ public sealed class PeerWireV1 : IDisposable {
     volatile bool localAiWorking;
     public void SetAiWorking(bool working) { localAiWorking = working; }
 
+    // Optional AI_STATS2 extension: only the pinned TLS channel carries election
+    // state. The signed UDP beacon advertises protocol support, never usage.
+    string localQuota;
+    long localQuotaUntil;
+    static bool ValidQuota(string s) {
+        if (s==null || s.Length>89 || !Regex.IsMatch(s,@"\A[0-9A-F]{8},[012],(?:-1|[0-9]{1,2}|100),(?:0|[0-9]{10}),(?:0|[0-9]{10}),(?:0|[0-9]{10}),[0-9]{10},(?:-|[A-F0-9]{8})\z")) return false;
+        var f=s.Split(',');
+        long sent=Int64.Parse(f[6]), observed=Int64.Parse(f[3]), reset=Int64.Parse(f[4]), retry=Int64.Parse(f[5]);
+        if (retry>sent+86400 || (f[1]!="2" && retry!=0)) return false;
+        if (f[2]=="-1") return observed==0 && reset==0;
+        return f[1]=="2" && observed>sent-90 && observed<=sent &&
+            ((reset==0 && f[2]=="100") || (reset>sent && reset<=observed+604860));
+    }
+    public void SetClaudeState(string value) {
+        Require(ValidQuota(value),"Invalid weekly quota state");
+        lock(gate) { localQuota=value; localQuotaUntil=aiClock.ElapsedMilliseconds+10000; }
+    }
+    string LocalQuota() {
+        lock(gate) return localQuotaUntil>aiClock.ElapsedMilliseconds ? localQuota : null;
+    }
+    void ReceiveQuota(Binding b,string value) {
+        var fields=value.Split(',');
+        long sent=Int64.Parse(fields[6]);
+        long clock=aiClock.ElapsedMilliseconds;
+        if (Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeSeconds()-sent)>300 ||
+            (clock<b.QuotaUntil && sent<=b.QuotaStamp)) return;
+        b.QuotaStamp=sent;
+        b.QuotaUntil=clock+45000;
+        b.Quota=value;
+    }
+    public string[] ClaudeStates() {
+        lock(gate) {
+            long now=aiClock.ElapsedMilliseconds;
+            return trust.Where(x=>x.Value.QuotaUntil>now && ReachableEndpoint(x.Key,x.Value)!=null)
+                .Select(x=>x.Key+","+x.Value.Quota).ToArray();
+        }
+    }
     volatile string localStats;
     Task statsSend;
     long nextStatsCheck;
@@ -436,10 +475,12 @@ public sealed class PeerWireV1 : IDisposable {
         statsSend=Task.Run(()=>{
             try {
                 IPAddress target;
-                Exchange(peer,Guid.NewGuid().ToString(),payload,out target,"AI_STATS1",null,b.Pin,2000);
+                bool extend;
+                lock(gate) extend=b.QuotaCapUntil>aiClock.ElapsedMilliseconds && LocalQuota()!=null;
+                Exchange(peer,Guid.NewGuid().ToString(),payload,out target,extend ? "AI_STATS2" : "AI_STATS1",null,b.Pin,2000);
                 lock (gate) {
                     b.SentStats=payload;
-                    b.RefreshStats=aiClock.ElapsedMilliseconds+120000;
+                    b.RefreshStats=aiClock.ElapsedMilliseconds+(extend ? 15000 : 120000);
                 }
             } catch (IOException) { }
               catch (SocketException) { }
@@ -520,7 +561,8 @@ public sealed class PeerWireV1 : IDisposable {
         bool info = p.Length == 9 && ValidRelease(p[6]) && (p[7] == "FILE2" || p[7] == "FILE1" || p[7] == "NONE");
         bool avatar = p.Length == 10 && p[6] == "AVATAR1" && ValidAvatar(p[7],p[8]);
         bool ai = p.Length == 9 && p[6] == "AI1" && (p[7] == "ACTIVE" || p[7] == "IDLE");
-        bool statsCap = p.Length == 8 && p[6] == "STATS1";
+        bool quotaCap = p.Length == 8 && p[6] == "QSTATS2";
+        bool statsCap = quotaCap || (p.Length == 8 && p[6] == "STATS1");
         bool recovery = p.Length == 10 && p[6] == "REC1";
         if ((!info && !avatar && !ai && !statsCap && !recovery && p.Length != 7) || p[0] != Version) return;
         if (p[1] == id) return;
@@ -555,7 +597,7 @@ public sealed class PeerWireV1 : IDisposable {
                 if (info || avatar || ai || statsCap) {
                     Binding b;
                     if (!trust.TryGetValue(p[1],out b) || b.Name != displayName || b.Pin != pin ||
-                        stamp <= (statsCap ? b.StatsStamp : ai ? b.AiStamp : avatar ? b.AvatarStamp : b.InfoStamp)) return;
+                        stamp <= (quotaCap ? b.QuotaCapStamp : statsCap ? b.StatsStamp : ai ? b.AiStamp : avatar ? b.AvatarStamp : b.InfoStamp)) return;
                 } else if (!recovery && locations.TryGetValue(pin,out old) && stamp <= old.Stamp) return;
             }
             using (var key = remote.GetRSAPublicKey()) {
@@ -571,8 +613,13 @@ public sealed class PeerWireV1 : IDisposable {
             if (statsCap) {
                 lock (gate) {
                     Binding b;
-                    if (trust.TryGetValue(p[1],out b) && b.Pin==pin && b.Name==displayName && stamp>b.StatsStamp) {
-                        b.StatsStamp=stamp;
+                    if (trust.TryGetValue(p[1],out b) && b.Pin==pin && b.Name==displayName &&
+                        stamp>(quotaCap ? b.QuotaCapStamp : b.StatsStamp)) {
+                        if(quotaCap) {
+                            b.QuotaCapStamp=stamp;
+                            b.QuotaCapUntil=aiClock.ElapsedMilliseconds+40000;
+                            if(b.QuotaUntil==0) { b.NextStats=0; b.RefreshStats=0; }
+                        } else b.StatsStamp=stamp;
                         b.StatsSupportedUntil=aiClock.ElapsedMilliseconds+40000;
                     }
                 }
@@ -801,6 +848,10 @@ public sealed class PeerWireV1 : IDisposable {
                             nextStatsCap=elapsed+12000;
                             byte[] capability=SignedBeacon(false,"|STATS1");
                             foreach (var ip in peers) Announce(capability,ip);
+                            if(LocalQuota()!=null) {
+                                var extension=SignedBeacon(false,"|QSTATS2");
+                                foreach(var ip in peers) Announce(extension,ip);
+                            }
                         }
                     }
                 }
@@ -1565,14 +1616,18 @@ public sealed class PeerWireV1 : IDisposable {
                 else Frame(tls,Version,"GIPHY_CONFIG1_ACK",id,sender,p[4],key);
                 return;
             }
-            if (p[1]=="AI_STATS1") {
-                Require(p.Length==6 && ValidStats(p[5]),"Invalid AI statistics");
+            if (p[1]=="AI_STATS1" || p[1]=="AI_STATS2") {
+                bool extended=p[1]=="AI_STATS2";
+                Require(p.Length==(extended ? 7 : 6) && ValidStats(p[5]) && (!extended || ValidQuota(p[6])),"Invalid AI statistics");
                 CheckUuid(p[4]);
                 lock (gate) {
                     AssertBinding(sender,Fingerprint(tls.RemoteCertificate));
                     trust[sender].AiStats=p[5];
+                    if(extended) ReceiveQuota(trust[sender],p[6]);
                 }
-                Frame(tls,Version,"AI_STATS1_ACK",id,sender,p[4]);
+                string response=extended ? LocalQuota() : null;
+                if(response!=null) Frame(tls,Version,"AI_STATS2_ACK",id,sender,p[4],response);
+                else Frame(tls,Version,p[1]+"_ACK",id,sender,p[4]);
                 return;
             }
             if (p[1]=="INFO1" || p[1]=="INFO2") {
@@ -1943,11 +1998,20 @@ public sealed class PeerWireV1 : IDisposable {
                         string pin = Fingerprint(tls.RemoteCertificate);
                         lock (gate) AssertBinding(recipient,pin);
                         Require(selectedPin==null || selectedPin==pin,"Selected peer certificate changed");
-                        if (op=="AI_STATS1") {
+                        if (op=="AI_STATS1" || op=="AI_STATS2") {
                             Require(selectedPin!=null && ValidStats(body),"Invalid AI statistics");
-                            Frame(tls,Version,op,id,recipient,uuid,body);
+                            if(op=="AI_STATS2") {
+                                string q=LocalQuota();
+                                if(q==null) return uuid;
+                                Frame(tls,Version,op,id,recipient,uuid,body,q);
+                            } else Frame(tls,Version,op,id,recipient,uuid,body);
                             var reply=ReadFrame(tls);
-                            Require(reply.SequenceEqual(new[]{Version,op+"_ACK",recipient,id,uuid}),"Invalid AI statistics receipt");
+                            Require((reply.Length==5 || (op=="AI_STATS2" && reply.Length==6 && ValidQuota(reply[5]))) &&
+                                reply.Take(5).SequenceEqual(new[]{Version,op+"_ACK",recipient,id,uuid}),"Invalid AI statistics receipt");
+                            if(reply.Length==6) lock(gate) {
+                                AssertBinding(recipient,pin);
+                                ReceiveQuota(trust[recipient],reply[5]);
+                            }
                             return uuid;
                         }
                         if (op=="GIPHY_CONFIG1" || op=="GIPHY_CONFIG2") {

@@ -219,7 +219,13 @@ Set-ClaudePollFailure $backoff (New-ClaudeQuotaFailure 'api' 429 600) $now
 Assert (($backoff.NextPoll - $now).TotalSeconds -eq 600) 'Server delay overrides transient retry'
 Assert ($backoff.PollSeconds -eq 120) 'First 429 doubles normal 60 second interval'
 Set-ClaudePollFailure $backoff (New-ClaudeQuotaFailure 'api' 429) $now
-Assert ($backoff.PollSeconds -eq 180 -and ($backoff.NextPoll-$now).TotalSeconds -eq 180) 'Repeated 429 keeps 180 second cap'
+Assert ($backoff.PollSeconds -eq 240 -and ($backoff.NextPoll-$now).TotalSeconds -eq 240) 'Repeated 429 backs off'
+foreach ($seconds in 480,900,900) {
+    Set-ClaudePollFailure $backoff (New-ClaudeQuotaFailure 'api' 429) $now
+    Assert (($backoff.NextPoll-$now).TotalSeconds -eq $seconds) '429 bounded exponential retries'
+}
+Set-ClaudePollFailure $backoff (New-ClaudeQuotaFailure 'api' 429 1200) $now
+Assert (($backoff.NextPoll-$now).TotalSeconds -eq 1200) 'Long server delay takes precedence'
 foreach ($status in @(401,403)) {
     $backoff.VerifiedProfile=$verified
     Set-ClaudePollFailure $backoff (New-ClaudeQuotaFailure 'auth' $status) $now
@@ -264,6 +270,17 @@ foreach ($offset in @(-90,1)) {
 }
 # Real separate runspace runs only synthetic functions, with no local file access.
 function Read-ClaudeQuota($VerifiedProfile) { [pscustomobject]@{ VerifiedProfile=$VerifiedProfile; Kind='QuotaSuccess'; Remaining=66; ResetAt=[DateTimeOffset]::UtcNow.AddHours(1); FetchedAt=[DateTimeOffset]::UtcNow; Fingerprint=(Get-AccountFingerprint 'marketing@tiras.ua') } }
+$poller = New-ClaudeQuotaPoller
+Set-ClaudePollFailure $poller (New-ClaudeQuotaFailure 'api' 429) ([DateTimeOffset]::UtcNow.AddMinutes(-3))
+try {
+    Update-ClaudeQuotaPoller $poller
+    Assert ($poller.Pending.AsyncWaitHandle.WaitOne(5000)) 'Throttle recovery worker completed'
+    Update-ClaudeQuotaPoller $poller
+    Assert ($poller.PollSeconds -eq 150 -and $poller.Quota.Remaining -eq 66) 'Successful retry retains cooldown'
+    $sample=$poller.Quota.FetchedAt
+    Update-ClaudeQuotaPoller $poller ($sample.AddSeconds(91))
+    Assert ($null -eq $poller.Quota -and $null -eq $poller.Pending) 'Cooldown never extends fresh quota'
+} finally { Stop-ClaudeQuotaWorker $poller }
 $poller = New-ClaudeQuotaPoller
 $poller.VerifiedProfile=$verified; $poller.PollSeconds=180
 $poller.LastFailure = 'network'; $poller.LastStatus = 'network/0'; $poller.Failures = 2

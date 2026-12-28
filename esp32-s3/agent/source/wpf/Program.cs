@@ -136,6 +136,7 @@ namespace OfficeChat {
 . (Get-OfficeChatScript $InstallDirectory) -MailboxRoot $MailboxRoot
 . $BridgePath",false));
                 BuildTray();
+                Guard(StartLimitPanel);
                 signals=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(80)};
                 signals.Tick+=delegate {
                     if((stop!=null && stop.WaitOne(0)) || (parent!=null && parent.HasExited)) { ExitChat(); return; }
@@ -149,6 +150,10 @@ namespace OfficeChat {
                 RefreshTray();
                 application.Run();
             } finally {
+                if(orderHook!=IntPtr.Zero) TaskShell.UnhookWinEvent(orderHook);
+                if(focusHook!=IntPtr.Zero) TaskShell.UnhookWinEvent(focusHook);
+                if(hoverTimer!=null) hoverTimer.Stop();
+                if(limitTimer!=null) limitTimer.Stop();
                 if(signals!=null) signals.Stop();
                 if(poll!=null) poll.Stop();
                 if(tray!=null) {
@@ -266,6 +271,7 @@ namespace OfficeChat {
             menu.Items.Add(more);
             var extra=more.DropDown;
             extra.Padding=menu.Padding;
+            limitMenu=AddAction(extra.Items,"LimitPanel","Ліміти ШІ",MaterialIcons.Office,ToggleLimitPanel);
             AddAction(extra.Items,"Connection","Мережа і діагностика",MaterialIcons.Network,ShowPeers);
             if(!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("LED_FORGE_TRAY_UPDATE")))
                 updateItem=AddAction(extra.Items,"UpdateCheck","Перевірити оновлення",MaterialIcons.Update,delegate {CheckUpdate(true);});

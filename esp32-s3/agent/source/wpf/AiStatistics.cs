@@ -42,11 +42,12 @@ namespace OfficeChat {
         static string TokenCount(long value) {
             return value<0 ? "—" : value.ToString("N0",CultureInfo.InvariantCulture).Replace(",","\u00a0");
         }
-        List<AiUsage> AiUsers() {
+        List<AiUsage> AiUsers() { return AiUsers(liveComposerRoster); }
+        static List<AiUsage> AiUsers(IEnumerable<Dictionary<string,object>> seats) {
             var now=DateTimeOffset.UtcNow;
             var week=AiMonday(now).ToString("yyyyMMdd",CultureInfo.InvariantCulture);
             var users=new List<AiUsage>();
-            foreach(var seat in liveComposerRoster) {
+            foreach(var seat in seats) {
                 var id=Detail(seat,"id");
                 if(!IsPeerId(id)) continue;
                 var item=new AiUsage {Id=id,Name=Detail(seat,"name")};
@@ -64,7 +65,7 @@ namespace OfficeChat {
                 var sent=DateTimeOffset.FromUnixTimeSeconds(n[7]);
                 if(AiMonday(sent).ToString("yyyyMMdd",CultureInfo.InvariantCulture)!=fields[0]) continue;
                 item.Stamp=item.TokenStamp=n[7];
-                item.Offline=Detail(seat,"status")=="Поза мережею";
+                item.Offline=String.Equals(Detail(seat,"online"),"false",StringComparison.OrdinalIgnoreCase) || Detail(seat,"status")=="Поза мережею";
                 var times=Detail(seat,"ai_token_at").Split(',');
                 if(times.Length==4) for(int i=0;i<4;i++) {
                     long at;
@@ -115,9 +116,12 @@ namespace OfficeChat {
             return new Border {Height=height,Background=Tone("#28456982",SystemColors.ControlDarkBrush),
                 Child=line,CornerRadius=new CornerRadius(height/2),VerticalAlignment=VerticalAlignment.Center};
         }
-        FrameworkElement AiQuota(List<AiUsage> users,int service) {
-            var sample=users.Where(u=>(service==1 ? u.LimitCodex : u.LimitClaude)>=0)
+        static AiUsage LatestQuota(List<AiUsage> users,int service) {
+            return users.Where(u=>(service==1 ? u.LimitCodex : u.LimitClaude)>=0)
                 .OrderByDescending(u=>u.Stamp).FirstOrDefault();
+        }
+        FrameworkElement AiQuota(List<AiUsage> users,int service) {
+            var sample=LatestQuota(users,service);
             int value=sample==null ? -1 : service==1 ? sample.LimitCodex : sample.LimitClaude;
             var box=new StackPanel();
             var header=AiLine(1,0);

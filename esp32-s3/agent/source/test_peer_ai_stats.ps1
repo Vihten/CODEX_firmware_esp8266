@@ -1,4 +1,5 @@
 #requires -Version 5.1
+param([switch]$Election)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot agent_chat_peer.ps1)
 Initialize-ChatPeerWire
@@ -40,6 +41,50 @@ try {
     $alice,$bob = $peers
     $first = '20261214,123456789,-1,9876543210,0,100,-1,1797598800'
     $last = '20261214,123456790,4,9876543211,4,99,0,1797598815'
+    if ($Election) {
+        # Real signed discovery and two-way TLS on loopback. Replace only the API result.
+        $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'codex_lan_agent.ps1'),[ref]$null,[ref]$null)
+        foreach ($fnName in 'Get-AccountFingerprint','Test-ClaudeQuotaFresh','New-ClaudeQuotaPoller','Update-ClaudeElection') {
+            $fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName},$true)
+            . ([scriptblock]::Create($fn.Extent.Text))
+        }
+        function Write-AgentStatus($msg) { Write-Host $msg }
+        $a=New-ClaudeQuotaPoller; $b=New-ClaudeQuotaPoller
+        $a.Configured=$b.Configured=$true
+        $alice.Trust($ids[1],$names[1],$bob.Pin)
+        $bob.Trust($ids[0],$names[0],$alice.Pin)
+        $alice.SetAiStats($first)
+        $bob.SetAiStats($last)
+        Wait-State 'single elected poller and quota delivered' {
+            $now=[DateTimeOffset]::UtcNow
+            Update-ClaudeElection $a $alice $ids[0] '53197668' $now
+            Update-ClaudeElection $b $bob $ids[1] '53197668' $now
+            Check $b.Passive 'Second agent tried to poll during discovery'
+            if (!$a.Passive -and !$a.Quota) {
+                $a.Quota=@{Remaining=47;Fingerprint='53197668';FetchedAt=$now;ResetAt=$now.AddDays(2)}
+            }
+            $null -ne $b.Remote -and $b.Remote.Remaining -eq 47 -and
+                $alice.ClaudeStates()[0].EndsWith(',AAAAAAAA')
+        } 55
+        Check ($a.Quota.FetchedAt.ToUnixTimeSeconds() -eq $b.Remote.FetchedAt.ToUnixTimeSeconds()) 'Wrong sample date'
+        $alice.Dispose()
+        $peers=@($bob)
+        Wait-State 'leader takeover' {
+            Update-ClaudeElection $b $bob $ids[1] '53197668' ([DateTimeOffset]::UtcNow)
+            !$b.Passive -and $b.Leader -eq $ids[1] -and !$b.Remote
+        } 50
+        'PASS loopback election, TLS delivery and leader exit'
+        return
+    }
+    $stamp=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $claim="53197668,2,47,$stamp,$($stamp+3600),0,$stamp,AAAAAAAA"
+    $alice.SetClaudeState($claim)
+    $bob.SetClaudeState("53197668,1,-1,0,0,0,$stamp,-")
+    foreach ($invalid in @("53197668,1,47,$stamp,$($stamp+3600),0,$stamp,AAAAAAAA","53197668,2,101,$stamp,$($stamp+3600),0,$stamp,AAAAAAAA","$claim|extra")) {
+        $rejected=$false
+        try { $alice.SetClaudeState($invalid) } catch [IO.InvalidDataException] { $rejected=$true }
+        Check $rejected 'Invalid Claude payload accepted'
+    }
     $alice.SetAiStats($first)
     foreach ($bad in '20261215,1,2,3,4,5,6,7','20260230,1,2,3,4,5,6,7',
             '20261214,-2,2,3,4,5,6,7','20261214,1,2,3,4,101,6,7',
@@ -55,7 +100,12 @@ try {
     Wait-State 'untrusted discovery' { $bob.Candidates().Count -gt 0 }
     Check (!$bob.Candidates()[0].ai_stats) 'Candidate exposed usage'
     $bob.Trust($ids[0],$names[0],$alice.Pin)
-    Wait-State 'trusted stats' { $bob.Roster()[0].ai_stats -ceq $first } 22
+    Wait-State 'trusted stats' {
+        $alice.SetClaudeState($claim)
+        $bob.SetClaudeState("53197668,1,-1,0,0,0,$stamp,-")
+        $bob.Roster()[0].ai_stats -ceq $first -and $bob.ClaudeStates().Count -eq 1 -and $alice.ClaudeStates().Count -eq 1
+    } 28
+    Check ($bob.ClaudeStates()[0] -ceq "AAAAAAAA,$claim") 'Quota did not follow the pinned sender'
     Check (!$alice.Roster()[0].ai_stats) 'Missing measurements became numbers'
     $alice.SetAiStats('-1,-1,-1,-1,-1,-1,-1,-1')
     $alice.SetAiStats($last)
@@ -68,7 +118,7 @@ try {
     while ($tap.Available) {
         $remote = [Net.IPEndPoint]::new([ipaddress]::Any,0)
         $packet = [Text.Encoding]::UTF8.GetString($tap.Receive([ref]$remote))
-        Check ($packet -notmatch '12345678|987654321|17975988|AI_STATS1') 'Usage leaked over UDP'
+        Check ($packet -notmatch '12345678|987654321|17975988|AI_STATS[12]|53197668,2,47') 'Usage leaked over UDP'
         if ($packet -match '\|STATS1\|') { $cap = $true }
     }
     Check $cap 'No capability captured'
@@ -76,6 +126,7 @@ try {
     $bob.Remove($ids[0])
     $bob.Trust($ids[0],$names[0],$alice.Pin)
     Check (!$bob.Roster()[0].ai_stats) 'Stats survived removal'
+    Check ($bob.ClaudeStates().Count -eq 0) 'Claude state survived trust removal'
     'PASS: trusted stats, validation, throttle, UDP privacy, activity, INFO1 and removal'
 } finally {
     foreach ($p in $peers) { $p.Dispose() }

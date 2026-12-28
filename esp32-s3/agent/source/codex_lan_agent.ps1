@@ -1250,9 +1250,136 @@ function New-ChatAiStatsPayload($Codex, $Claude, [string]$Identity, $CodexQuota,
     return ($fields -join ',')
 }
 
+# Keep reset metadata local. The authenticated peer payload remains eight fields.
+function Save-LocalQuotaResets($Payload,$CodexQuota,$ClaudeQuota) {
+    $fields = $Payload.Split(',')
+    $snapshot = @{ stamp=[long]$fields[7]; codex=[int]$fields[5]; claude=[int]$fields[6]; codexAt=0; claudeAt=0 }
+    if ($snapshot.codex -ge 0 -and $null -ne $CodexQuota.ResetEpoch) {
+        $snapshot.codexAt = [long]$CodexQuota.ResetEpoch
+    }
+    if ($snapshot.claude -ge 0 -and $ClaudeQuota.ResetAt -is [DateTimeOffset]) {
+        $snapshot.claudeAt = $ClaudeQuota.ResetAt.ToUnixTimeSeconds()
+    }
+    $key = "$($snapshot.codex),$($snapshot.codexAt),$($snapshot.claude),$($snapshot.claudeAt)"
+    if ($script:lastResetKey -ceq $key -and $snapshot.stamp -ge $script:lastResetWrite -and
+        $snapshot.stamp -lt $script:lastResetWrite + 60) { return }
+    $path = Join-Path $env:LOCALAPPDATA 'CodexLanAgent/chat/quota-resets.json'
+    # UI-only fallback. Never copy this record back into quota or transport state.
+    if ($snapshot.claude -ge 0) {
+        $snapshot.savedClaude = $snapshot.claude
+        $snapshot.savedStamp = $ClaudeQuota.FetchedAt.ToUnixTimeSeconds()
+        $snapshot.savedReset = $snapshot.claudeAt
+    } elseif ([IO.File]::Exists($path)) {
+        try {
+            $old = Read-ChatObject $path 1024
+            if ($old.savedStamp -gt ($snapshot.stamp - 900) -and $old.savedReset -gt $snapshot.stamp) {
+                $snapshot.savedClaude = [int]$old.savedClaude
+                $snapshot.savedStamp = [long]$old.savedStamp
+                $snapshot.savedReset = [long]$old.savedReset
+            }
+        } catch { }
+    }
+    Write-ChatObject $path $snapshot
+    $script:lastResetKey = $key
+    $script:lastResetWrite = $snapshot.stamp
+}
+
+# One poller per connected trusted group. Keep local API state separate from
+# peer observations so a forwarded value can never become a new measurement.
+function Update-ClaudeElection($State,$Peer,[string]$Self,[string]$Account,[DateTimeOffset]$Now) {
+    $epoch = $Now.ToUnixTimeSeconds()
+    if ($null -eq $State.DiscoverUntil) { $State.DiscoverUntil = $epoch + 24 }
+    $eligible = $State.Configured -and $epoch -ge $State.YieldUntil
+    if ($State.LastFailure -and $Now -lt $State.NextPoll -and
+        ($State.LastFailure -in @('identity','auth','expired','refresh') -or
+        $State.HttpStatus -in @(401,403) -or ($State.Failures -ge 2 -and $State.HttpStatus -ne 429))) {
+        if ($State.YieldFailure -ne $State.NextPoll) {
+            $State.YieldFailure = $State.NextPoll
+            $State.YieldUntil = $epoch + 120
+        }
+        $eligible = $false
+    }
+    $leader = ''
+    $candidate = ''
+    $selected = $null
+    if ($eligible) {
+        $candidate = $Self
+        if ($State.Leader -ceq $Self) { $leader = $Self }
+    }
+    $State.Coordinated = $false
+    if ($Peer) {
+        foreach ($record in $Peer.ClaudeStates()) {
+            $f = $record.Split(',')
+            if ($f.Count -ne 9 -or $f[1] -cne $Account -or $f[0] -ceq $Self) { continue }
+            if (($f[2] -eq '2') -ne ($f[8] -ceq $f[0])) { continue }
+            $State.Coordinated = $true
+            if ($f[2] -eq '0') { continue }
+            if (!$candidate -or $f[0] -clt $candidate) { $candidate = $f[0] }
+            if ($f[2] -eq '2') {
+                if (!$leader -or $f[0] -clt $leader) { $leader = $f[0]; $selected = $f }
+                # A failover must respect the observed service cooldown.
+                if ([long]$f[6] -gt $epoch -and [long]$f[6] -le $epoch+86400) {
+                    $pause = [DateTimeOffset]::FromUnixTimeSeconds([long]$f[6])
+                    if ($pause -gt $State.NextPoll) { $State.NextPoll = $pause }
+                }
+            }
+        }
+    }
+    if (!$leader -and $epoch -ge $State.DiscoverUntil) { $leader = $candidate }
+    if ($State.Leader -cne $leader) {
+        if ($leader) { Write-AgentStatus "Claude weekly leader: $leader (local $Self)." }
+        else { Write-AgentStatus 'Claude weekly leader: waiting for a capable agent.' }
+        $State.Leader = $leader
+    }
+    $State.Passive = $leader -cne $Self
+    $State.Remote = $null
+    if ($selected -and [int]$selected[3] -ge 0) {
+        $sample = [pscustomobject]@{ Fingerprint=$Account; Remaining=[int]$selected[3]
+            FetchedAt=[DateTimeOffset]::FromUnixTimeSeconds([long]$selected[4]); ResetAt=$null }
+        if ([long]$selected[5] -gt 0) { $sample.ResetAt=[DateTimeOffset]::FromUnixTimeSeconds([long]$selected[5]) }
+        if (Test-ClaudeQuotaFresh $sample $Now) { $State.Remote = $sample }
+    }
+    if (!$Peer) { return }
+    $role = 0; $left = -1; $read = 0; $reset = 0; $retry = 0
+    if ($eligible) { $role = 1 }
+    if (!$State.Passive) {
+        $role = 2
+        if ($State.HttpStatus -eq 429 -and $State.NextPoll -gt $Now) { $retry=$State.NextPoll.ToUnixTimeSeconds() }
+        if ((Test-ClaudeQuotaFresh $State.Quota $Now) -and $State.Quota.Fingerprint -ceq $Account) {
+            $read=$State.Quota.FetchedAt.ToUnixTimeSeconds()
+            $left=$State.Quota.Remaining
+            if ($State.Quota.ResetAt) { $reset=$State.Quota.ResetAt.ToUnixTimeSeconds() }
+            if ($read -le $epoch-90 -or ($reset -and $reset -le $epoch)) { $left=-1; $read=0; $reset=0 }
+        }
+    }
+    $choice = if ($leader) { $leader } else { '-' }
+    $Peer.SetClaudeState("$Account,$role,$left,$read,$reset,$retry,$epoch,$choice")
+}
+
+function Sync-ClaudeElection($State,$Session,$Self,$Account) {
+    $now=[DateTimeOffset]::UtcNow
+    if ($State.NextElection -gt $now) { return }
+    $State.NextElection=$now.AddSeconds(1)
+    try {
+        if ($State.CheckLocal -le $now) {
+            $State.CheckLocal=$now.AddSeconds(60)
+            $State.Configured=Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.claude.json')
+        }
+        Update-ClaudeElection $State $Session.Transport.Peer $Self $Account $now
+        if ($Session.Transport) { $Session.Transport.ClaudeLeader=$State.Leader }
+        $State.ElectionError=$false
+    } catch {
+        if (!$State.ElectionError) { Write-AgentStatus 'Claude LAN unavailable; using local quota polling.' }
+        if ($Session.Transport) { $Session.Transport.ClaudeLeader='' }
+        $State.ElectionError=$true
+        $State.Passive=$false; $State.Remote=$null; $State.Coordinated=$false
+    }
+}
+
 function New-ClaudeQuotaPoller {
     @{ Worker = $null; Pending = $null; Stopping = $null; Started = [DateTimeOffset]::MinValue
         NextPoll = [DateTimeOffset]::MinValue; Failures = 0; Quota = $null; VerifiedProfile = $null; PollSeconds = 60
+        RateLimitUntil = [DateTimeOffset]::MinValue
         LastFailure = ''; HttpStatus = 0; LastStatus = ''; LastSource = ''; RetrySeconds = 0
         Configured = (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.claude.json')) }
 }
@@ -1283,7 +1410,9 @@ function Set-ClaudePollFailure($State, $Result, [DateTimeOffset]$Now) {
     $delay = [Math]::Min(900, 15 * [Math]::Pow(2, $State.Failures - 1))
     if ($httpStatus -eq 401 -or $httpStatus -eq 403 -or $failure -in @('auth','identity','expired')) { $State.VerifiedProfile = $null }
     if ($httpStatus -eq 429) {
-        $State.PollSeconds = [Math]::Min(180, $State.PollSeconds * 2)
+        # A weekly window does not need a burst of retries after throttling.
+        $State.RateLimitUntil = $Now.AddMinutes(20)
+        $State.PollSeconds = [Math]::Min(900, $State.PollSeconds * 2)
         $delay = [Math]::Max($State.PollSeconds, $delay)
     }
     $delay = [Math]::Max($delay, $retrySeconds)
@@ -1319,8 +1448,8 @@ function Update-ClaudeQuotaPoller($State, [DateTimeOffset]$Now = [DateTimeOffset
                 }
                 $State.LastSource = $source
                 $State.LastFailure = ''; $State.HttpStatus = 0; $State.RetrySeconds = 0; $State.LastStatus = 'ok'
-                # Retry delays apply only to failures. Refresh successful reads before their 90s TTL.
-                $State.PollSeconds = 60
+                # One success does not end throttling. Keep the actual 90s sample TTL.
+                $State.PollSeconds = if ($State.Coordinated) { 180 } elseif ($Now -lt $State.RateLimitUntil) { 150 } else { 60 }
                 $State.NextPoll = $result.FetchedAt.AddSeconds($State.PollSeconds)
                 if ($State.NextPoll -lt $Now.AddSeconds(5)) { $State.NextPoll = $Now.AddSeconds(5) }
             }
@@ -1333,7 +1462,7 @@ function Update-ClaudeQuotaPoller($State, [DateTimeOffset]$Now = [DateTimeOffset
         }
     }
     if ($null -ne $State.Quota -and -not (Test-ClaudeQuotaFresh $State.Quota $Now)) { $State.Quota = $null }
-    if ($null -eq $State.Worker -and $Now -ge $State.NextPoll) {
+    if (!$State.Passive -and $null -eq $State.Worker -and $Now -ge $State.NextPoll) {
         $State.Worker = [PowerShell]::Create()
         try {
             foreach ($name in @('Get-AccountFingerprint', 'ConvertTo-ClaudeQuota', 'New-ClaudeQuotaFailure',
@@ -1461,7 +1590,7 @@ function Send-Heartbeat {
         $script:nextOriginHttpAt = $now.AddSeconds(5)
         Start-ClaudeHttpSend $script:originHttpSender $originBytes $DirectHost $DirectHttpPort
     }
-    if ($null -ne $script:claudePoller -and $script:claudePoller.Configured -and
+    if ($null -ne $script:claudePoller -and $script:claudePoller.Configured -and !$script:claudePoller.Passive -and
         $now -ge $script:nextClaudeReportAt -and -not $DisableLimitPolling) {
         $script:nextClaudeReportAt = $now.AddSeconds(5)
         $claudeBytes = [Text.Encoding]::ASCII.GetBytes((New-ClaudeQuotaPacket $script:claudePoller $AccountFingerprint $clientHash))
@@ -1472,7 +1601,7 @@ function Send-Heartbeat {
     if (-not $DisableLimitPolling -and $now -ge $script:nextResetReportAt) {
         $script:nextResetReportAt = $now.AddSeconds(5)
         foreach ($provider in @('codex', 'claude')) {
-            $quota = if ($provider -ceq 'codex') { $script:codexResetQuota } else { $script:claudePoller.Quota }
+            $quota = if ($provider -ceq 'codex') { $script:codexResetQuota } elseif (!$script:claudePoller.Passive) { $script:claudePoller.Quota } else { $null }
             if ($null -eq $quota) { continue }
             $resetPacket = New-QuotaResetPacket $AccountFingerprint $clientHash $provider $quota
             if (-not $resetPacket) { continue }
@@ -1871,7 +2000,12 @@ try {
                 Write-AgentStatus 'Chat startup failed; retrying in 30 seconds.'
             }
         }
-        if ($null -ne $claudePoller) { Update-ClaudeQuotaPoller $claudePoller }
+        if ($null -ne $claudePoller) {
+            if ($chatEnabled -and $AccountFingerprint -ieq (Get-AccountFingerprint 'marketing@tiras.ua')) {
+                Sync-ClaudeElection $claudePoller $chatSession $clientHash $AccountFingerprint.ToUpperInvariant()
+            }
+            Update-ClaudeQuotaPoller $claudePoller
+        }
         Update-ClaudeHttpSender $claudeHttpSender
         Update-ClaudeHttpSender $originHttpSender
         foreach ($sender in $resetHttpSenders.Values) { Update-ClaudeHttpSender $sender }
@@ -1936,9 +2070,20 @@ try {
         if ($chatSession -and $measured -ge $nextAiStats) {
             $nextAiStats = $measured.AddSeconds(15)
             try {
+                $visibleQuota = if ($claudePoller.Passive) { $claudePoller.Remote } else { $claudePoller.Quota }
                 $payload = New-ChatAiStatsPayload $weeklyTokens $claudeStats $reportIdentity $codexStatsQuota `
-                    $remainingPercent $claudePoller.Quota $measured
-                Set-ChatAiStats $chatSession $payload
+                    $remainingPercent $visibleQuota $measured
+                # The leader already advertises its quota. A follower cannot renew
+                # it by forwarding it under the timestamp of its own token counters.
+                $outgoing = $payload
+                if ($claudePoller.Passive) {
+                    $parts = $payload.Split(',')
+                    $parts[6] = '-1'
+                    $outgoing = $parts -join ','
+                }
+                Set-ChatAiStats $chatSession $outgoing
+                try { Save-LocalQuotaResets $payload $codexStatsQuota $visibleQuota }
+                catch { Write-AgentStatus 'Local quota reset snapshot unavailable.' }
             } catch {
                 $nextAiStats = $measured.AddSeconds(30)
                 Write-AgentStatus 'Chat AI stats unavailable; retrying in 30 seconds.'

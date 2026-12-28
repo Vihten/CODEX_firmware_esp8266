@@ -41,14 +41,20 @@ Check ((New-ClaudeQuotaPacket $c $account $clientHash $start.AddSeconds(900)) -l
 Step 900
 Check ($calls -eq 2) 'idle fallback'
 $peer.Records=@("BBBBBBBB,$account,$($ts+903),$($ts+903),0,AAAAAAAA,0,0,-1,0")
-$c.NextPoll=$start.AddSeconds(1800);$c.LastRead=$ts+900
+$c.NextPoll=$start.AddSeconds(1800);$c.LastRead=$ts+780
 Step 904
 Check ($calls -eq 2 -and $c.Dirty) 'spacing'
 Step 915
 Check ($calls -eq 3 -and $c.NextPoll -eq $start.AddSeconds(1800)) 'Codex event'
+Step 959
+Check ($c.NextPoll -eq $start.AddSeconds(1800)) 'Claude usage burst not coalesced'
 Step 960
 Check ($calls -eq 3 -and $c.NextPoll -eq $start.AddSeconds(960)) 'Claude event'
-$c.Dirty=$false;$c.NextPoll=$start.AddSeconds(1800)
+$c.NextPoll=$start.AddSeconds(1800)
+$c.RateLimitUntil=$start.AddHours(1)
+Step 960
+Check ($c.NextPoll -eq $start.AddSeconds(1800)) 'Claude throttled spacing'
+$c.Dirty=$false
 Step 961
 Check (!$c.Dirty -and $calls -eq 3) 'replayed event'
 $c.ResetDue=$start.AddSeconds(962);$x.Reset=$ts+962

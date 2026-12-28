@@ -734,6 +734,8 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
                     $row.claude_leader=$choice[8]
                     $row.claude_reported=[long]$choice[7]
                     $row.claude_polling=$choice[2] -eq '2'
+                    $row.claude_observed=[long]$choice[4]
+                    $row.claude_retry_at=[long]$choice[6]
                 }
                 if (!$peer.online -and $changedKeys.ContainsKey($peer.id)) {
                     $row.key_changed = $true

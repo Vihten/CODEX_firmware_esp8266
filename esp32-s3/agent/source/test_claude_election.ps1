@@ -55,6 +55,16 @@ Round $ids ($now.AddSeconds(116))
 Round $ids ($now.AddSeconds(117))
 Round $ids[1..2] ($now.AddSeconds(170))
 Check (!$b.Passive -and $c.Passive -and $b.NextPoll.ToUnixTimeSeconds() -eq $epoch+600) 'Lost cooldown on failover'
+Check ($nodes[$ids[1]].Wire.Published.Split(',')[5] -eq [string]($epoch+600)) 'Replacement lost retry advertisement'
+$late=Node
+$late.State.EventMode=$true
+$late.Wire.Received=@("$($ids[1]),$($nodes[$ids[1]].Wire.Published)")
+foreach ($tick in 171,180) { Update-ClaudeElection $late.State $late.Wire '44444444' $account $now.AddSeconds($tick) }
+$late.Wire.Received=@()
+Update-ClaudeElection $late.State $late.Wire '44444444' $account $now.AddSeconds(230)
+Check (!$late.State.Passive -and $late.State.NextPoll.ToUnixTimeSeconds() -eq $epoch+600) 'Second failover shifted deadline'
+Update-ClaudeElection $late.State $late.Wire '44444444' $account $now.AddSeconds(601)
+Check ($late.Wire.Published.Split(',')[5] -eq '0') 'Expired cooldown relayed'
 $a.HttpStatus=0; $a.Leader=''; $a.DiscoverUntil=$epoch+215
 $nodes[$ids[0]].Wire.Published=''
 Round $ids ($now.AddSeconds(191))

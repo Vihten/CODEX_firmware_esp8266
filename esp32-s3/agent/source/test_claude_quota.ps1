@@ -270,6 +270,27 @@ foreach ($offset in @(-90,1)) {
 }
 # Real separate runspace runs only synthetic functions, with no local file access.
 function Read-ClaudeQuota($VerifiedProfile) { [pscustomobject]@{ VerifiedProfile=$VerifiedProfile; Kind='QuotaSuccess'; Remaining=66; ResetAt=[DateTimeOffset]::UtcNow.AddHours(1); FetchedAt=[DateTimeOffset]::UtcNow; Fingerprint=(Get-AccountFingerprint 'marketing@tiras.ua') } }
+$eventPoller=New-ClaudeQuotaPoller
+$eventPoller.EventMode=$true
+$eventPoller.Coordinated=$true
+try {
+    Update-ClaudeQuotaPoller $eventPoller
+    Assert ($eventPoller.Pending.AsyncWaitHandle.WaitOne(5000)) 'Event worker timeout'
+    Update-ClaudeQuotaPoller $eventPoller
+    $sample=$eventPoller.Quota
+    Assert ($eventPoller.NextPoll -eq $sample.FetchedAt.AddMinutes(8)) 'Idle refresh overlaps expiry'
+    $failedAt=$eventPoller.NextPoll.AddSeconds(20)
+    Set-ClaudePollFailure $eventPoller @{Kind='QuotaFailure';Failure='api';HttpStatus=429;RetrySeconds=0} $failedAt
+    Assert ($eventPoller.NextPoll -eq $failedAt.AddSeconds(360)) 'Do not shorten backoff'
+    Assert (Test-ClaudeQuotaFresh $eventPoller.Quota $eventPoller.NextPoll.AddSeconds(30) $true) 'No retry margin'
+    Assert (!(Test-ClaudeQuotaFresh $eventPoller.Quota $sample.FetchedAt.AddMinutes(15) $true)) 'Stale observation extended'
+    Set-ClaudePollFailure $eventPoller @{Kind='QuotaFailure';Failure='api';HttpStatus=429;RetrySeconds=1200} $eventPoller.NextPoll
+    Assert ($eventPoller.NextPoll -eq $failedAt.AddSeconds(1560)) 'Long server Retry-After ignored'
+    $limit=$eventPoller.NextPoll
+    Assert ($eventPoller.RateLimitUntil -eq $limit.AddHours(1)) 'Local throttle period differs from peers'
+    Set-ClaudePollFailure $eventPoller $null $failedAt.AddSeconds(365)
+    Assert ($eventPoller.NextPoll -eq $limit -and $eventPoller.BlockedUntil -eq $limit) 'Late failure shortened shared cooldown'
+} finally { Stop-ClaudeQuotaWorker $eventPoller }
 $poller = New-ClaudeQuotaPoller
 Set-ClaudePollFailure $poller (New-ClaudeQuotaFailure 'api' 429) ([DateTimeOffset]::UtcNow.AddMinutes(-3))
 try {

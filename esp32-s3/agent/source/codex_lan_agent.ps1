@@ -1463,6 +1463,13 @@ function Update-ClaudeElection($State,$Peer,[string]$Self,[string]$Account,[Date
                     $pause = [DateTimeOffset]::FromUnixTimeSeconds([long]$f[6])
                     if ($pause -gt $State.NextPoll) { $State.NextPoll = $pause }
                     if ($pause -gt $State.BlockedUntil) { $State.BlockedUntil=$pause }
+                    if ($pause -gt $State.SharedRetryUntil) {
+                        $State.SharedRetryUntil=$pause
+                        if ($State.EventMode -and $State.RateLimitUntil -lt $pause.AddHours(1)) {
+                            $State.RateLimitUntil=$pause.AddHours(1)
+                        }
+                        Write-AgentStatus "Claude weekly cooldown from $($f[0]) until $($pause.ToString('u'))."
+                    }
                 }
             }
         }
@@ -1493,6 +1500,8 @@ function Update-ClaudeElection($State,$Peer,[string]$Self,[string]$Account,[Date
     if (!$State.Passive) {
         $role = 2
         if ($State.HttpStatus -eq 429 -and $State.NextPoll -gt $Now) { $retry=$State.NextPoll.ToUnixTimeSeconds() }
+        # Preserve the absolute deadline across a second handover, without extending it on each heartbeat.
+        if ($State.SharedRetryUntil -gt $Now) { $retry=[Math]::Max([long]$retry,$State.SharedRetryUntil.ToUnixTimeSeconds()) }
         if ((Test-ClaudeQuotaFresh $State.Quota $Now ([bool]$State.EventMode)) -and $State.Quota.Fingerprint -ceq $Account) {
             $read=$State.Quota.FetchedAt.ToUnixTimeSeconds()
             $left=$State.Quota.Remaining
@@ -1598,7 +1607,8 @@ function Update-QuotaSchedule($Claude,$Codex,$Peer,[string]$Self,[string]$Accoun
         return
     }
     if ($Claude.LastFailure -or $Claude.Worker) { return }
-    $spacing=if ($Claude.RateLimitUntil -gt $Now) { 180 } else { 60 }
+    # Coalesce usage bursts across all PCs sharing the same weekly window.
+    $spacing=if ($Claude.RateLimitUntil -gt $Now) { 300 } else { 180 }
     if ($Claude.ResetDue -and $Claude.ResetDue -le $Now) {
         $Claude.NextPoll=$Now; $Claude.Reason='reset'
     } elseif ($Claude.Dirty -and $epoch -ge $Claude.LastRead+$spacing) {
@@ -1680,7 +1690,7 @@ function Publish-QuotaEvents($Session,$Claude,$Codex) {
 function New-ClaudeQuotaPoller {
     @{ Worker = $null; Pending = $null; Stopping = $null; Started = [DateTimeOffset]::MinValue
         NextPoll = [DateTimeOffset]::MinValue; Failures = 0; Quota = $null; VerifiedProfile = $null; PollSeconds = 60
-        RateLimitUntil = [DateTimeOffset]::MinValue
+        RateLimitUntil = [DateTimeOffset]::MinValue; SharedRetryUntil = [DateTimeOffset]::MinValue
         LastFailure = ''; HttpStatus = 0; LastStatus = ''; LastSource = ''; RetrySeconds = 0
         Configured = (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.claude.json')) }
 }
@@ -1712,15 +1722,24 @@ function Set-ClaudePollFailure($State, $Result, [DateTimeOffset]$Now) {
     if ($httpStatus -eq 401 -or $httpStatus -eq 403 -or $failure -in @('auth','identity','expired')) { $State.VerifiedProfile = $null }
     if ($httpStatus -eq 429) {
         # A weekly window does not need a burst of retries after throttling.
-        $State.RateLimitUntil = $Now.AddMinutes(20)
+        if (!$State.EventMode) { $State.RateLimitUntil = $Now.AddMinutes(20) }
         $State.PollSeconds = [Math]::Min(900, $State.PollSeconds * 2)
         $delay = [Math]::Max($State.PollSeconds, $delay)
     }
     $delay = [Math]::Max($delay, $retrySeconds)
     # DateTimeOffset has a finite range even when an upstream header is malformed.
     $delay = [Math]::Min([double]$delay, ([DateTimeOffset]::MaxValue - $Now).TotalSeconds - 1)
+    # A worker started before a LAN merge may finish inside an inherited cooldown.
+    if ($State.SharedRetryUntil -gt $Now) {
+        $delay = [Math]::Max([double]$delay, ($State.SharedRetryUntil - $Now).TotalSeconds)
+    }
     $State.LastFailure = $failure; $State.HttpStatus = $httpStatus; $State.RetrySeconds = $delay
     $State.NextPoll = $Now.AddSeconds($delay)
+    if ($State.EventMode -and $httpStatus -eq 429) {
+        $State.SharedRetryUntil=$State.NextPoll
+        $until=$State.NextPoll.AddSeconds([Math]::Min(3600.0,([DateTimeOffset]::MaxValue-$State.NextPoll).TotalSeconds-1))
+        if ($State.RateLimitUntil -lt $until) { $State.RateLimitUntil=$until }
+    }
     $State.BlockedUntil = $State.NextPoll
     if ($failure -in @('identity','auth','expired','refresh') -or $httpStatus -in @(401,403)) {
         $State.Quota=$null
@@ -1753,13 +1772,16 @@ function Update-ClaudeQuotaPoller($State, [DateTimeOffset]$Now = [DateTimeOffset
                 }
                 $State.LastSource = $source
                 $State.LastFailure = ''; $State.HttpStatus = 0; $State.RetrySeconds = 0; $State.LastStatus = 'ok'
-                # Preserve backoff separately from the 15-minute idle deadline.
+                # Preserve backoff separately from the idle refresh deadline.
                 $State.PollSeconds = if ($State.Coordinated) { 180 } elseif ($Now -lt $State.RateLimitUntil) { 150 } else { 60 }
                 $State.NextPoll = $result.FetchedAt.AddSeconds($State.PollSeconds)
                 if ($State.EventMode) {
-                    $State.NextPoll=$result.FetchedAt.AddMinutes(15)
+                    # 900s validity minus 480s idle leaves 360s for one typical 429
+                    # retry and another 60s for the workers and LAN propagation.
+                    $State.NextPoll=$result.FetchedAt.AddMinutes(8)
                     $State.ResetDue=$result.ResetAt
-                    $State.BlockedUntil=[DateTimeOffset]::MinValue
+                    $State.BlockedUntil=$State.SharedRetryUntil
+                    if ($State.NextPoll -lt $State.BlockedUntil) { $State.NextPoll=$State.BlockedUntil }
                     $State.LastRead=$result.FetchedAt.ToUnixTimeSeconds()
                     Write-AgentStatus "Claude checked ($($State.Reason), remaining=$($result.Remaining)%)."
                 }

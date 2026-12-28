@@ -466,12 +466,103 @@ function Invoke-CodexTokenScan([hashtable]$Cache, [string]$SessionsRoot, [string
         $Cache.State = $state
     }
     $dailyRows = @($state.DailyLedger.Days.Values | Sort-Object { $_.Day } -Descending | ForEach-Object { $_.Clone() })
+    $more=$false
+    foreach ($path in $state.Files.Keys) { if ($state.Files[$path].Deferred -and [IO.File]::Exists($path)) { $more=$true; break } }
+    foreach ($path in $state.DailyLedger.Files.Keys) { if (!$state.DailyLedger.Files[$path].Signature -and [IO.File]::Exists($path)) { $more=$true; break } }
     # Only fully scanned, durably committed snapshots cross the boundary.
-    [pscustomobject]@{ Week = $state.Week; Total = $state.Total; LifetimeTotal = $state.LifetimeTotal; Revision = $state.Revision; ReportIdentity = $state.ReportIdentity; Daily = $dailyRows; DailyError = '' }
+    [pscustomobject]@{ Week = $state.Week; Total = $state.Total; LifetimeTotal = $state.LifetimeTotal; Revision = $state.Revision; ReportIdentity = $state.ReportIdentity; Daily = $dailyRows; DailyError = ''; MoreWork=$more }
+}
+
+# FileSystemWatcher callbacks run outside PowerShell. Keep a bounded set of paths,
+# never an event queue or transcript data. The worker owns scans and checkpoints.
+function New-TokenWatch([string]$Root) {
+    if (!('OfficeTokenWatch' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Collections.Generic;
+public sealed class OfficeTokenWatch : IDisposable {
+    readonly FileSystemWatcher watcher;
+    readonly HashSet<string> paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    bool broken;
+    public OfficeTokenWatch(string root) {
+        watcher = new FileSystemWatcher(root, "*.jsonl");
+        try {
+            watcher.IncludeSubdirectories = true;
+            watcher.NotifyFilter = NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.LastWrite;
+            watcher.Created += Changed; watcher.Changed += Changed;
+            watcher.Deleted += Changed; watcher.Renamed += Changed;
+            watcher.Error += delegate { lock(paths) broken = true; };
+            watcher.EnableRaisingEvents = true;
+        } catch { watcher.Dispose(); throw; }
+    }
+    void Changed(object sender, FileSystemEventArgs e) {
+        lock(paths) {
+            if (paths.Count < 256) paths.Add(e.FullPath);
+            else broken = true;
+        }
+    }
+    public string[] Drain() {
+        lock(paths) {
+            if (broken) throw new IOException("Token watch requires reconciliation");
+            string[] changed = new string[paths.Count];
+            paths.CopyTo(changed); paths.Clear();
+            return changed;
+        }
+    }
+    public void Dispose() { watcher.Dispose(); }
+}
+"@
+    }
+    return [OfficeTokenWatch]::new($Root)
+}
+
+function Update-TokenWatch($Scanner,[string]$Root,[DateTimeOffset]$Now) {
+    $Scanner.Paths=@()
+    if ($Now -ge $Scanner.CheckRoot) {
+        $Scanner.CheckRoot=$Now.AddSeconds(15)
+        if (![IO.Directory]::Exists($Root)) {
+            if ($Scanner.Watch) { $Scanner.Watch.Dispose(); $Scanner.Watch=$null }
+            $Scanner.Missing=$true
+            return
+        }
+        $Scanner.Missing=$false
+        if (!$Scanner.Watch) {
+            try {
+                $Scanner.Watch=New-TokenWatch $Root
+                $Scanner.Dirty=$true
+            } catch { $Scanner.Due=$Now }
+        }
+    }
+    if (!$Scanner.Watch) { return }
+    try {
+        $Scanner.Paths=$Scanner.Watch.Drain()
+        if ($Scanner.Paths.Count) { $Scanner.Dirty=$true }
+    } catch {
+        $Scanner.Watch.Dispose(); $Scanner.Watch=$null
+        $Scanner.Dirty=$true; $Scanner.CheckRoot=$Now.AddSeconds(5)
+    }
+}
+
+function Request-TokenScan($Scanner,[string]$Root,[string]$StatePath,[string]$Identity,
+        [DateTimeOffset]$Now,[switch]$ClaudeDaily) {
+    if ($Scanner.Pending -or $Now -lt $Scanner.NotBefore) { return }
+    # Keep committed Claude history available even when projects were moved.
+    if ($Scanner.Missing -and (!$ClaudeDaily -or ![IO.File]::Exists($StatePath))) { return }
+    $day=Get-TokenDay $Now
+    if (!$Scanner.Dirty -and $Now -lt $Scanner.Due -and $day -ceq $Scanner.Day -and $Identity -ceq $Scanner.Identity) { return }
+    if (Start-WeeklyTokenScan $Scanner (Join-Path $PSScriptRoot 'weekly_tokens.ps1') $Root $StatePath $Now $Identity -ClaudeDaily:$ClaudeDaily) {
+        $Scanner.Day=$day; $Scanner.Identity=$Identity
+        $Scanner.Dirty=$false
+        $Scanner.NotBefore=$Now.AddSeconds(10)
+        $Scanner.Due=if ($Scanner.Watch -or $Scanner.Missing) { $Now.AddMinutes(5) } else { $Now.AddSeconds(15) }
+    }
 }
 
 function New-WeeklyTokenScanner {
-    return @{ Worker = [PowerShell]::Create(); Pending = $null; Cache = @{} }
+    return @{ Worker=[PowerShell]::Create(); Pending=$null; Cache=@{}; Watch=$null; Dirty=$true
+        CheckRoot=[DateTimeOffset]::MinValue; NotBefore=[DateTimeOffset]::MinValue
+        Due=[DateTimeOffset]::MinValue; Paths=@() }
 }
 
 function Start-WeeklyTokenScan($Scanner, [string]$HelperPath, [string]$SessionsRoot, [string]$StatePath,
@@ -491,7 +582,8 @@ function Start-WeeklyTokenScan($Scanner, [string]$HelperPath, [string]$SessionsR
                 $hash = $null
                 $state = Read-ClaudeDailyTokenState $StatePath
             }
-            $changed = Update-ClaudeDailyTokenState $state $SessionsRoot $Now $ReportIdentity
+            $progress=@{}
+            $changed = Update-ClaudeDailyTokenState $state $SessionsRoot $Now $ReportIdentity $progress
             if ($changed -and ($state.Files.Count -gt 0 -or $state.LastPath -or (Test-Path -LiteralPath $StatePath))) {
                 Save-DailyTokenState $state $StatePath $script:ClaudeTokenCheckpointBytes $Cache
                 $hash = $Cache.Hash
@@ -501,7 +593,9 @@ function Start-WeeklyTokenScan($Scanner, [string]$HelperPath, [string]$SessionsR
                 $Cache.Path = $StatePath
                 $Cache.Hash = $hash
             }
-            New-ClaudeTokenSnapshot $state $Now
+            $snapshot=New-ClaudeTokenSnapshot $state $Now
+            $snapshot | Add-Member NoteProperty MoreWork ([bool]$progress.MoreWork)
+            $snapshot
             return
         }
         Invoke-CodexTokenScan $Cache $SessionsRoot $StatePath $Now $ReportIdentity
@@ -517,9 +611,12 @@ function Receive-WeeklyTokenScan($Scanner) {
         $result = $Scanner.Worker.EndInvoke($Scanner.Pending)
         # A shared snapshot is valid only after its single durable commit.
         if ($Scanner.Worker.Streams.Error.Count -ne 0 -or $result.Count -ne 1) { throw "Token scan failed before commit (results=$($result.Count), errors=$($Scanner.Worker.Streams.Error.Count))." }
+        if ($result[0].MoreWork) { $Scanner.Dirty=$true }
         return $result[0]
     }
     catch {
+        $Scanner.Dirty=$true
+        $Scanner.NotBefore=[DateTimeOffset]::UtcNow.AddSeconds(15)
         # Windows PowerShell can retain failed pipeline state when a worker is
         # reused. Retry in a fresh runspace; keep the durable checkpoint intact.
         $Scanner.Cache.Clear()
@@ -532,6 +629,7 @@ function Receive-WeeklyTokenScan($Scanner) {
 
 function Stop-WeeklyTokenScanner($Scanner) {
     if ($null -eq $Scanner) { return }
+    if ($Scanner.Watch) { $Scanner.Watch.Dispose(); $Scanner.Watch=$null }
     try {
         if ($null -ne $Scanner.Pending) {
             $Scanner.Worker.Stop()
@@ -1124,7 +1222,7 @@ function New-ClaudeTokenSnapshot($State, [DateTimeOffset]$Now) {
     }
 }
 
-function Update-ClaudeDailyTokenState($State, [string]$Root, [DateTimeOffset]$Now, [string]$ReportIdentity) {
+function Update-ClaudeDailyTokenState($State, [string]$Root, [DateTimeOffset]$Now, [string]$ReportIdentity, $Progress=@{}) {
     $local = [TimeZoneInfo]::ConvertTime($Now, $script:KyivTimeZone)
     $oldest = $local.Date.AddDays(-365).ToString('yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture)
     $today = Get-TokenDay $Now
@@ -1180,7 +1278,7 @@ function Update-ClaudeDailyTokenState($State, [string]$Root, [DateTimeOffset]$No
             catch [IO.IOException] { $slice = $null }
             # Charge a failed read at its maximum size as it may have consumed a
             # whole slice before detecting rotation.
-            if ($null -eq $slice) { $remaining -= $buffer.Length; continue }
+            if ($null -eq $slice) { $Progress.MoreWork=$true; $remaining -= $buffer.Length; continue }
             $remaining -= $slice.Count
             $position = 0
             while ($position -le $slice.LastLf) {
@@ -1204,13 +1302,16 @@ function Update-ClaudeDailyTokenState($State, [string]$Root, [DateTimeOffset]$No
                     $prior.Tokens = [Math]::Max([long]$prior.Tokens, [long]$entry.Tokens)
                 }
             }
+            if (!$slice.Cursor.Complete) { $Progress.MoreWork=$true }
             $State.Files[$path] = $slice.Cursor
             $changed = $true
         }
     }
     finally { $hasher.Dispose() }
+    if ($i -lt $paths.Count) { $Progress.MoreWork=$true }
     $totals = @{}
     foreach ($entry in $State.Evidence.Values) {
+        if ($entry.At -gt $Now.UtcTicks) { $Progress.MoreWork=$true }
         if ($entry.At -gt $Now.UtcTicks -or $entry.Tokens -eq 0) { continue }
         $day = Get-TokenDay ([DateTimeOffset]::new([long]$entry.At, [TimeSpan]::Zero))
         if ([long]$totals[$day] -gt $script:WeeklyTokenMaximum - [long]$entry.Tokens) { throw 'Claude daily token total overflow' }

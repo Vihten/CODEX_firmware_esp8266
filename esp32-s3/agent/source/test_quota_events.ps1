@@ -2,7 +2,7 @@
 # Synthetic clock, no credentials, logs or network.
 $ErrorActionPreference='Stop'
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'codex_lan_agent.ps1'),[ref]$null,[ref]$null)
-foreach($n in 'Update-QuotaSchedule','Update-CodexEventQuota','Publish-QuotaEvents','Update-AccountRemaining','Apply-SessionLine','Apply-ClaudeActivityLine','New-ClaudeQuotaPacket','Test-ClaudeQuotaFresh','Get-AccountFingerprint','New-ClaudeQuotaPoller') {
+foreach($n in 'Get-CodexLogSample','Receive-CodexLogSample','ConvertTo-ClaudeQuota','Update-QuotaSchedule','Update-CodexEventQuota','Publish-QuotaEvents','Update-AccountRemaining','Apply-SessionLine','Apply-ClaudeActivityLine','New-ClaudeQuotaPacket','Test-ClaudeQuotaFresh','Get-AccountFingerprint','New-ClaudeQuotaPoller') {
     $fn=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $n},$true)
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -108,3 +108,57 @@ $event.timestamp=[DateTimeOffset]::UtcNow.ToString('o')
 Apply-ClaudeActivityLine @{} ($event|ConvertTo-Json) $start.UtcDateTime
 Check ($claudeSignal -gt 0) 'Claude start'
 'PASS local and remote usage, idle, cooldown, reset, takeover, cache and replay'
+
+# A change in a live session is useful only in a verified matching window.
+function Read-QuotaAccountFingerprint($process){$script:accountReads++;return $script:who}
+$script:accountReads=0
+$script:who=$AccountFingerprint=$script:quotaFingerprint=$account
+$script:limitServer=@{HasExited=$false}
+$now=[DateTimeOffset]::UtcNow
+$script:quotaWatchStart=$now.AddMinutes(-1)
+$sampledPaths=@{}
+$stamp=$now.AddSeconds(-1)
+$expires=$now.AddDays(3).ToUnixTimeSeconds()
+$script:codexStatsQuota=@{FetchedAt=$now.AddSeconds(-20);Minutes=10080;ResetEpoch=$expires}
+$script:codexResetQuota=@{FetchedAt=$now.AddSeconds(-20);ResetEpoch=$expires}
+$state=@{Ready=$true;Leader=$clientHash;Next=$ts+900;Last=$ts-20}
+$script:remainingPercent=48
+$script:codexSignal=0L
+$window=@{used_percent=53;window_minutes=10080;resets_at=$expires}
+$log=@{type='event_msg';timestamp=$stamp.ToString('o');payload=@{type='token_count';rate_limits=@{limit_id='codex';primary=$window}}}
+Apply-SessionLine a ($log|ConvertTo-Json -Depth 6 -Compress) $false
+Check ($pendingCodexSample.Remaining -eq 47) 'missing journal sample'
+Receive-CodexLogSample $state $pendingCodexSample $now
+Check ($remainingPercent -eq 47 -and !$codexSignal -and $accountReads -eq 1) 'direct update'
+$pendingCodexSample.FetchedAt=$now
+Receive-CodexLogSample $state $pendingCodexSample $now
+Check ($accountReads -eq 1 -and $codexStatsQuota.FetchedAt -lt $now) 'duplicate renewed the sample'
+$pendingCodexSample.Remaining=46
+$script:who='FFFFFFFF'
+Receive-CodexLogSample $state $pendingCodexSample $now
+Check ($remainingPercent -eq 47 -and $codexSignal) 'account mismatch'
+$script:codexSignal=0L
+$state.Passive=$true
+$state.Remote=@{Remaining=46;ResetEpoch=$expires}
+Receive-CodexLogSample $state $pendingCodexSample $now
+Check (!$codexSignal) 'unchanged follower triggered a request'
+$pendingCodexSample.Remaining=45
+Receive-CodexLogSample $state $pendingCodexSample $now
+Check ($codexSignal -and $remainingPercent -eq 47) 'follower must only signal'
+$log.payload.rate_limits.limit_id='model'
+Check ($null -eq (Get-CodexLogSample $log $now)) 'model-specific bucket'
+$log.payload.rate_limits.limit_id='codex'
+$window.used_percent=110
+Check ($null -eq (Get-CodexLogSample $log $now)) 'invalid percent'
+$window.used_percent=52
+Check ($null -eq (Get-CodexLogSample $log $now.AddMinutes(3))) 'replayed sample'
+$claudePoller=@{Passive=$true;Remote=@{Remaining=48;ResetAt=[DateTimeOffset]::FromUnixTimeSeconds($expires)}}
+$meter=@{kind='weekly_all';percent=52;resets_at=$claudePoller.Remote.ResetAt.ToString('o')}
+$report=@{timestamp=$stamp.ToString('o');type='assistant';usage_report=@{rate_limits=@{limits=@($meter)}}}
+$script:claudeSignal=0L
+Apply-ClaudeActivityLine @{} ($report|ConvertTo-Json -Depth 7) $stamp.UtcDateTime
+Check (!$claudeSignal) 'unnecessary Claude refresh'
+$meter.percent=53
+Apply-ClaudeActivityLine @{} ($report|ConvertTo-Json -Depth 7) $stamp.UtcDateTime
+Check ($claudeSignal) 'Claude weekly change missed'
+'PASS journal updates, ownership, replay, Claude reports, follower hints'

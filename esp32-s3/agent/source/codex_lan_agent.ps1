@@ -39,14 +39,12 @@ $weeklyTokens = $null
 $claudeStats = $null
 $codexStatsQuota = $null
 $nextAiStats = [DateTimeOffset]::MinValue
-$nextTokenScan = [DateTime]::MinValue
 $weeklyTokensReady = $false
 $codexDailyTokens = $null
 $nextDailyReportAt = [DateTime]::MinValue
 $tokenScanner = $null
 $claudeDailyScanner = $null
 $claudeDailyTokens = $null
-$nextClaudeDailyScan = [DateTime]::MinValue
 $preferClaudeDaily = $false
 $lastTokenSendWasWeekly = $false
 $claudePoller = $null
@@ -97,6 +95,8 @@ $lastReportedActivity = -1.0
 $remainingPercent = -1
 $quotaFingerprint = '00000000'
 $quotaWatchStart=[DateTimeOffset]::UtcNow
+$sampledPaths=@{}
+$pendingCodexSample=$null
 $codexSignal = 0L
 $claudeSignal = 0L
 $codexEvents = @{ Ready=$false; Next=0L; Sent=0L; Last=0L; Leader=''; Retry=0L; Remote=$null }
@@ -362,6 +362,10 @@ function Get-RemainingPercent {
             if ($null -eq $expires) { $expires = $limitingWindow.resets_at }
             if ($null -eq $expires) { $expires = $limitingWindow.reset_at }
             $script:codexStatsQuota = @{ FetchedAt = $observedAt; ResetEpoch = $expires }
+            if ($limits.Count -eq 1 -and $null -eq $limits[0].secondary -and
+                (!$limits[0].limitId -or $limits[0].limitId -ceq 'codex')) {
+                $script:codexStatsQuota.Minutes=$resetWindowMinutes
+            }
         }
         return [Math]::Round($remaining, 2)
     }
@@ -381,6 +385,13 @@ function Get-RecentSessionFiles {
     $result = @{}
     if (-not (Test-Path -LiteralPath $SessionsRoot -PathType Container)) { return }
     $now = Get-Date
+    if ($tokenScanner.Watch -and $now -lt $nextSessionDiscovery) {
+        foreach ($path in $tokenScanner.Paths) {
+            $file=Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+            if ($file -is [IO.FileInfo] -and !($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $result[$path]=$file }
+        }
+        return $result.Values
+    }
     foreach ($day in @((Get-Date), (Get-Date).AddDays(-1))) {
         $directory = Join-Path $SessionsRoot $day.ToString('yyyy')
         $directory = Join-Path $directory $day.ToString('MM')
@@ -398,7 +409,7 @@ function Get-RecentSessionFiles {
         if ($null -ne $file) { $result[$path] = $file }
     }
     if ($now -ge $nextSessionDiscovery) {
-        $script:nextSessionDiscovery = $now.AddSeconds(15)
+        $script:nextSessionDiscovery = if ($tokenScanner.Watch) { $now.AddSeconds(60) } else { $now.AddSeconds(15) }
         foreach ($file in Get-ChildItem -LiteralPath $SessionsRoot -Filter '*.jsonl' -File -Recurse -ErrorAction SilentlyContinue) {
             if ($file.LastWriteTime -gt $now.AddMinutes(-10)) {
                 $result[$file.FullName] = $file
@@ -406,6 +417,58 @@ function Get-RecentSessionFiles {
         }
     }
     return $result.Values
+}
+
+function Get-CodexLogSample($Event,[DateTimeOffset]$Now) {
+    # Do not confuse model-specific buckets, multiple windows or replayed history
+    # with the account-wide single window we validated at startup.
+    $limit=$Event.payload.rate_limits
+    if ($limit.limit_id -cne 'codex' -or $null -ne $limit.secondary) { return }
+    $window=$limit.primary
+    $used=$window.used_percent
+    if ($null -eq $used -or $used -is [string] -or $used -is [bool] -or
+        [double]::IsNaN([double]$used) -or [double]$used -lt 0 -or [double]$used -gt 100 -or
+        [string]$window.window_minutes -cnotin @('300','10080') -or
+        [string]$window.resets_at -cnotmatch '\A[0-9]{10}\z') { return }
+    $at=[DateTimeOffset]::MinValue
+    if ($Event.timestamp -is [DateTime]) { $at=[DateTimeOffset]$Event.timestamp }
+    elseif (![DateTimeOffset]::TryParse([string]$Event.timestamp,[ref]$at)) { return }
+    $reset=[long]$window.resets_at
+    if ($at -lt $script:quotaWatchStart -or $at -gt $Now -or $at -lt $Now.AddSeconds(-30) -or
+        $reset -le $Now.ToUnixTimeSeconds() -or $reset -gt $at.ToUnixTimeSeconds()+60*[long]$window.window_minutes+60) { return }
+    return @{FetchedAt=$at; ResetEpoch=$reset; Minutes=[int]$window.window_minutes
+        Remaining=[int][Math]::Round(100.0-[double]$used)}
+}
+
+function Receive-CodexLogSample($State,$Sample,[DateTimeOffset]$Now) {
+    if (!$Sample -or $Sample.FetchedAt -lt $Now.AddSeconds(-30) -or $Sample.ResetEpoch -le $Now.ToUnixTimeSeconds()) { return }
+    # A follower reports only a change hint. No peer can claim a shared percentage
+    # from an unbound transcript, or extend another agent's sample lifetime.
+    if ($State.Passive -and $State.Remote) {
+        if ($Sample.ResetEpoch -eq $State.Remote.ResetEpoch -and $Sample.Remaining -eq $State.Remote.Remaining) { return }
+    } elseif ($State.Ready -and $script:codexStatsQuota -and $State.Leader -ceq $clientHash -and
+        $script:quotaFingerprint -ceq $AccountFingerprint.ToUpperInvariant() -and
+        $Sample.Minutes -eq $script:codexStatsQuota.Minutes -and
+        $Sample.ResetEpoch -eq $script:codexStatsQuota.ResetEpoch -and
+        $Sample.ResetEpoch -eq $script:codexResetQuota.ResetEpoch -and
+        $State.Next -gt $Now.ToUnixTimeSeconds()) {
+        if ($Sample.FetchedAt -le $script:codexStatsQuota.FetchedAt -or $Sample.Remaining -eq $script:remainingPercent) { return }
+        # Usage can only reduce the balance within this window. A reset,
+        # account switch or unexpected increase must go through a verified read.
+        if ($Sample.Remaining -lt $script:remainingPercent -and $script:limitServer -and !$script:limitServer.HasExited) {
+            try {
+                if ((Read-QuotaAccountFingerprint $script:limitServer) -ceq $script:quotaFingerprint) {
+                    $script:codexResetQuota.FetchedAt=$Sample.FetchedAt
+                    $script:codexStatsQuota.FetchedAt=$Sample.FetchedAt
+                    $script:remainingPercent=$Sample.Remaining
+                    $State.Last=$Sample.FetchedAt.ToUnixTimeSeconds()
+                    Write-AgentStatus "Codex from session event (remaining=$script:remainingPercent%)."
+                    return
+                }
+            } catch { Stop-LimitAppServer }
+        }
+    }
+    $script:codexSignal=$Now.ToUnixTimeSeconds()
 }
 
 function Apply-SessionLine(
@@ -423,7 +486,7 @@ function Apply-SessionLine(
         $event = $Line | ConvertFrom-Json
         if ($event.type -ne 'event_msg') { return }
         $eventType = [string]$event.payload.type
-        # Initial tail replay restores activity only. Events are hints, never a source of percentages.
+        # Initial tail replay restores activity but cannot refresh old quotas.
         $eventAt=[DateTimeOffset]::MinValue
         $recent=$AllowTokenBoost
         if (!$recent -and $event.timestamp) {
@@ -434,7 +497,22 @@ function Apply-SessionLine(
         }
         if ($recent -and $eventType -in @('task_started','task_complete','turn_aborted','token_count')) {
             $tick = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-            if ($eventType -ne 'token_count' -or $tick -ge $script:codexSignal+30) { $script:codexSignal=$tick }
+            if ($eventType -eq 'token_count' -and $event.payload.rate_limits -and $null -ne $script:sampledPaths) {
+                $sample=Get-CodexLogSample $event ([DateTimeOffset]::UtcNow)
+                if ($sample) {
+                    if (!$script:pendingCodexSample -or $sample.FetchedAt -gt $script:pendingCodexSample.FetchedAt) {
+                        $script:pendingCodexSample=$sample
+                    }
+                    $script:sampledPaths[$Path]=$tick
+                } elseif ($tick -ge $script:codexSignal+30) { $script:codexSignal=$tick }
+            } elseif ($eventType -eq 'token_count') {
+                if ($tick -ge $script:codexSignal+30) { $script:codexSignal=$tick }
+            } elseif ($eventType -eq 'task_started') {
+                if ($script:sampledPaths) { $script:sampledPaths.Remove($Path) }
+                if (!$codexEvents.Ready -and !$codexEvents.Remote) { $script:codexSignal=$tick }
+            } elseif (!$script:sampledPaths -or $script:sampledPaths[$Path] -lt $tick-30) {
+                $script:codexSignal=$tick
+            }
         }
         switch ($eventType) {
             'task_started' {
@@ -523,6 +601,7 @@ function Read-NewSessionContent([System.IO.FileInfo]$File) {
         $sessionActive[$path] = $false
     }
     if ($length -eq $offset) { return }
+    if ($tokenScanner) { $tokenScanner.Dirty=$true }
 
     $stream = [System.IO.File]::Open(
         $path,
@@ -606,8 +685,25 @@ function Apply-ClaudeActivityLine($State, [string]$Line, [DateTime]$WrittenAt) {
     if (
         $at -ge $utc.AddSeconds(-30) -and $at -le $utc.AddSeconds(2)) {
         $tick=$at.ToUnixTimeSeconds()
+        # Structured /usage reports are optional. Only use the account-wide
+        # weekly row, never the scoped model meter or the token count itself.
+        $weekly=$null
+        if ($kind -eq 'assistant' -and $record.usage_report -and $at -ge $script:quotaWatchStart -and $at -le $utc) {
+            foreach ($meter in $record.usage_report.rate_limits.limits) {
+                if ($meter.kind -cne 'weekly_all') { continue }
+                $weekly=ConvertTo-ClaudeQuota @{seven_day=@{utilization=$meter.percent; resets_at=$meter.resets_at}} $utc
+                break
+            }
+        }
         $start = $kind -eq 'user' -and !@($message.content | Where-Object { $_.type -eq 'tool_result' }).Count
-        if ($tick -gt $script:claudeSignal -and ($start -or
+        if ($weekly -and $weekly.ResetAt -and $claudePoller) {
+            $baseline=if ($claudePoller.Passive) { $claudePoller.Remote } else { $claudePoller.Quota }
+            if (!$baseline -or $baseline.ResetAt -ne $weekly.ResetAt -or $baseline.Remaining -ne $weekly.Remaining) {
+                # A local report is not proof of account ownership. Let the elected
+                # worker verify any change, preserving retries and 429 cooldowns.
+                $script:claudeSignal=[Math]::Max([long]$script:claudeSignal,$tick)
+            }
+        } elseif ($tick -gt $script:claudeSignal -and ($start -or
             $kind -in @('message_stop','result','end_turn','turn_aborted','stop','session_end') -or
             ($kind -eq 'system' -and $record.subtype -eq 'turn_duration') -or
             ($kind -in @('assistant','message_delta','content_block_delta') -and
@@ -644,8 +740,11 @@ function Apply-ClaudeActivityLine($State, [string]$Line, [DateTime]$WrittenAt) {
 }
 
 function Find-ClaudeActivityFiles([DateTime]$Now) {
+    foreach ($path in $claudeDailyScanner.Paths) {
+        if (!$claudeActivityState.ContainsKey($path)) { $script:nextClaudeActivityDiscovery=[DateTime]::MinValue; break }
+    }
     if ($Now -lt $script:nextClaudeActivityDiscovery) { return }
-    $script:nextClaudeActivityDiscovery = $Now.AddSeconds(15)
+    $script:nextClaudeActivityDiscovery = if ($claudeDailyScanner.Watch -and !$claudeDiscoveryStack.Count) { $Now.AddSeconds(60) } else { $Now.AddSeconds(15) }
     foreach ($path in @($claudeActivityState.Keys)) {
         $file = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
         if ($null -eq $file -or $file.LastWriteTimeUtc -lt $Now.AddDays(-1)) {
@@ -754,7 +853,12 @@ function Get-ClaudeActivity {
     $activeCount = 0
     foreach ($path in @($claudeActivityState.Keys)) {
         $state = $claudeActivityState[$path]
-        Read-ClaudeActivityFile $path $state
+        if (!$claudeDailyScanner.Watch -or $state.Offset -lt 0 -or $path -in $claudeDailyScanner.Paths -or $now -ge $state.CheckAt) {
+            $state.CheckAt=$now.AddSeconds(10)
+            $priorOffset=$state.Offset
+            Read-ClaudeActivityFile $path $state
+            if ($claudeDailyScanner -and $priorOffset -ge 0 -and $state.Offset -ne $priorOffset) { $claudeDailyScanner.Dirty=$true }
+        }
         $working = $state.Active -and $now - $state.OutputAt -le [TimeSpan]::FromSeconds(15)
         $completed = $null -ne $state.CompletedAt -and $now - $state.CompletedAt -le [TimeSpan]::FromSeconds(4)
         if (($working -or $completed) -and
@@ -1512,6 +1616,7 @@ function Watch-CodexIdentity($State,[DateTimeOffset]$Now) {
         $script:remainingPercent=-1; $script:quotaFingerprint='00000000'
         $script:codexResetQuota=$null; $script:codexStatsQuota=$null
         $State.Ready=$false; $State.Probed=$false; $State.Next=0L
+        $script:pendingCodexSample=$null
     }
     $State.AuthStamp=$stamp
 }
@@ -2215,9 +2320,25 @@ try {
         Update-ClaudeHttpSender $originHttpSender
         foreach ($sender in $resetHttpSenders.Values) { Update-ClaudeHttpSender $sender }
         $reportIdentity = ("$AccountFingerprint,$clientHash,$($metadata.ColorHex6),$($metadata.NameUtf8Hex)").ToUpperInvariant()
+        $scanTime=[DateTimeOffset]::UtcNow
+        Update-TokenWatch $tokenScanner $SessionsRoot $scanTime
+        Update-TokenWatch $claudeDailyScanner $ClaudeRoot $scanTime
+        $watchStatus="Codex=$([bool]$tokenScanner.Watch), Claude=$([bool]$claudeDailyScanner.Watch)"
+        if ($watchStatus -ne $previousWatchStatus) {
+            $previousWatchStatus=$watchStatus
+            Write-AgentStatus "Token file watchers: $watchStatus."
+        }
+        foreach ($file in Get-RecentSessionFiles) {
+            try { Read-NewSessionContent $file }
+            catch [System.IO.IOException] { $script:nextSessionDiscovery=[DateTime]::MinValue }
+        }
+        $activity = Get-CurrentActivity
         try {
             $committedTokens = Receive-WeeklyTokenScan $tokenScanner
             if ($null -ne $committedTokens) {
+                if ($weeklyTokens.Total -ne $committedTokens.Total -or $weeklyTokens.Week -ne $committedTokens.Week) {
+                    $nextAiStats=[DateTimeOffset]::MinValue
+                }
                 $weeklyTokens = $committedTokens
                 $weeklyTokensReady = $true
                 if ($null -ne $committedTokens.Daily) {
@@ -2227,38 +2348,25 @@ try {
                 }
                 if ($committedTokens.DailyError) { Write-AgentStatus "Daily token checkpoint unavailable; retrying: $($committedTokens.DailyError)" }
             }
-            if ($null -eq $tokenScanner.Pending -and $now -ge $nextTokenScan) {
-                $nextTokenScan = $now.AddSeconds(15)
-                [void](Start-WeeklyTokenScan $tokenScanner (Join-Path $PSScriptRoot 'weekly_tokens.ps1') $SessionsRoot $TokenStatePath -ReportIdentity $reportIdentity)
-            }
+            Request-TokenScan $tokenScanner $SessionsRoot $TokenStatePath $reportIdentity $scanTime
         }
         catch { Write-AgentStatus "Weekly token checkpoint unavailable; retrying: $($_.Exception.Message)" }
         try {
             $committed = Receive-WeeklyTokenScan $claudeDailyScanner
             if ($null -ne $committed) {
+                if ($claudeStats.Total -ne $committed.Total -or $claudeStats.Week -ne $committed.Week) {
+                    $nextAiStats=[DateTimeOffset]::MinValue
+                }
                 $claudeStats = $committed
                 $claudeDailyTokens = Update-DailyReplay $claudeDailyTokens $committed.Daily $committed.ReportIdentity 28 ([DateTimeOffset]$now)
             }
-            if ($null -eq $claudeDailyScanner.Pending -and $now -ge $nextClaudeDailyScan) {
-                $nextClaudeDailyScan = $now.AddSeconds(15)
-                [void](Start-WeeklyTokenScan $claudeDailyScanner (Join-Path $PSScriptRoot 'weekly_tokens.ps1') $ClaudeRoot "${TokenStatePath}.claude-daily-v1.json" -ReportIdentity $reportIdentity -ClaudeDaily)
-            }
+            Request-TokenScan $claudeDailyScanner $ClaudeRoot "${TokenStatePath}.claude-daily-v1.json" $reportIdentity $scanTime -ClaudeDaily
         }
         catch {
             $claudeDailyTokens = $null
             $claudeStats = $null
             Write-AgentStatus "Claude daily token checkpoint unavailable; retrying: $($_.Exception.Message)"
         }
-        foreach ($file in Get-RecentSessionFiles) {
-            try {
-                Read-NewSessionContent $file
-            }
-            catch [System.IO.IOException] {
-                # Codex may rotate a session while it is being inspected.
-            }
-        }
-
-        $activity = Get-CurrentActivity
         if ($chatSession) { Set-ChatCometActivity $chatSession ($activity -gt 0) }
         $measured = [DateTimeOffset]::UtcNow
         if ($null -ne $claudePoller) {
@@ -2270,6 +2378,10 @@ try {
                 }
             }
             Watch-CodexIdentity $codexEvents $measured
+            if ($pendingCodexSample) {
+                Receive-CodexLogSample $codexEvents $pendingCodexSample $measured
+                $pendingCodexSample=$null
+            }
             Update-QuotaSchedule $claudePoller $codexEvents $wire $clientHash $AccountFingerprint.ToUpperInvariant() $measured
             Update-ClaudeQuotaPoller $claudePoller $measured
             Update-CodexEventQuota $codexEvents $measured

@@ -116,11 +116,24 @@ try {
     Check ($bob.Roster()[0].ai_stats -ceq $first) 'Stats burst bypassed throttle'
     Check ($alice.AuthenticatedRelease($ids[1],$bob.Pin) -eq '-') 'INFO1 failed'
     Wait-State 'latest coalesced stats' { $bob.Roster()[0].ai_stats -ceq $last } 20
+    # Negotiate event frames after an ordinary v2 exchange.
+    $stamp=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $events="$stamp,0,1,AAAAAAAA,$stamp,$($stamp+600),42,$($stamp-300)"
+    $alice.SetUsageState($events)
+    $bob.SetUsageState("0,$stamp,0,AAAAAAAA,0,0,-1,0")
+    $bob.SetAiStats($first)
+    Wait-State 'trusted events and idle sample' {
+        $sent=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $alice.SetClaudeState("53197668,2,47,$($stamp-300),$($stamp+3600),0,$sent,AAAAAAAA")
+        $bob.SetClaudeState("53197668,1,-1,0,0,0,$sent,AAAAAAAA")
+        $bob.UsageStates().Count -gt 0 -and $bob.UsageStates()[0] -ceq "AAAAAAAA,53197668,$events" -and
+            $bob.ClaudeStates()[0].Contains(",47,$($stamp-300),") -and $alice.UsageStates().Count -gt 0
+    } 36
     $cap = $false
     while ($tap.Available) {
         $remote = [Net.IPEndPoint]::new([ipaddress]::Any,0)
         $packet = [Text.Encoding]::UTF8.GetString($tap.Receive([ref]$remote))
-        Check ($packet -notmatch '12345678|987654321|17975988|AI_STATS[12]|53197668,2,47') 'Usage leaked over UDP'
+        Check ($packet -notmatch '12345678|987654321|17975988|AI_STATS[123]|53197668,2,47|,42,') 'Usage leaked over UDP'
         if ($packet -match '\|STATS1\|') { $cap = $true }
     }
     Check $cap 'No capability captured'
@@ -128,6 +141,7 @@ try {
     $bob.Remove($ids[0])
     $bob.Trust($ids[0],$names[0],$alice.Pin)
     Check (!$bob.Roster()[0].ai_stats) 'Stats survived removal'
+    Check ($bob.UsageStates().Count -eq 0) 'Usage state survived removal'
     Check ($bob.ClaudeStates().Count -eq 0) 'Claude state survived trust removal'
     'PASS: trusted stats, validation, throttle, UDP privacy, activity, INFO1 and removal'
 } finally {

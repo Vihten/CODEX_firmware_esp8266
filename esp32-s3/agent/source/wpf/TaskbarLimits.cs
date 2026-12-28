@@ -315,6 +315,12 @@ namespace OfficeChat {
                         long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                         codexAt=ReadReset(snapshot,"codex",codex,now);
                         long until;
+                        // A roster heartbeat is not a new measurement during idle periods.
+                        if(claude>=0 && Detail(snapshot,"claude")==claude.ToString() &&
+                           long.TryParse(Detail(snapshot,"savedStamp"),out storedAt) && storedAt>0 && storedAt<=now) {
+                            observed=storedAt;
+                            if(now-observed>=900) claude=-1;
+                        }
                         if(claude<0 && long.TryParse(Detail(snapshot,"savedStamp"),out storedAt) &&
                            storedAt<=now && storedAt>now-900 && long.TryParse(Detail(snapshot,"savedReset"),out until) &&
                            until>now && until<=storedAt+7*86400+60) {
@@ -345,6 +351,7 @@ namespace OfficeChat {
                     if(claude>=0) {
                         cachedClaude=claude;
                         cachedClaudeStamp=observed;
+                        saved=current-observed>=90;
                     } else if(cachedClaude>=0 && current>=cachedClaudeStamp && current-cachedClaudeStamp<900 &&
                               claudeAt>current) {
                         // Presentation only. Never feed a saved reading into the agent or board.

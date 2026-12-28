@@ -661,6 +661,14 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
     $rows = @([ordered]@{id=$Context.Client;name=$Context.Name;online=$true})
     # Current decisions only. Do not persist these in ai-history or use them for elections.
     $choices=@{}
+    $eventReports=@{}
+    if ($Context.Transport.QuotaEvents) { $rows[0].quota_events=$Context.Transport.QuotaEvents }
+    if ($Context.Peer -and $Context.Peer.PSObject.Methods['UsageStates']) {
+        foreach ($report in $Context.Peer.UsageStates()) {
+            $eventParts=$report.Split(',',3)
+            if ($eventParts.Count -eq 3) { $eventReports[$eventParts[0]]=$eventParts[2] }
+        }
+    }
     if ($Context.Transport.ClaudeLeader) { $rows[0].claude_leader=$Context.Transport.ClaudeLeader }
     if ($Context.Peer -and $Context.Peer.PSObject.Methods['ClaudeStates']) {
         foreach ($report in $Context.Peer.ClaudeStates()) {
@@ -679,7 +687,7 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
             } catch { }
         }
         Import-ChatStats $Context.StatsCache $Context.Transport.PreviousRoster $Context.Client $Context.Peer.Pin
-        $Context.Transport.PreviousRoster=$null
+        if ($Context.Transport.PreviousRoster) { $Context.Transport.PreviousRoster=$null }
         $Context.StatsLoaded=$true
     }
     if ($Context.Peer.Pin) {
@@ -720,6 +728,7 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
                 if ($peer.online) { $Context.Online[$peer.id] = $true }
                 $row = [ordered]@{id=$peer.id;name=$binding.name;online=[bool]$peer.online;trusted=$true;fingerprint=$binding.fingerprint}
                 if ($peer.online -and $peer.PSObject.Properties['widget'] -and $peer.widget) { $row.widget=$peer.widget }
+                if ($peer.online -and $eventReports.ContainsKey($peer.id)) { $row.quota_events=$eventReports[$peer.id] }
                 if ($peer.online -and $choices.ContainsKey($peer.id)) {
                     $choice=$choices[$peer.id]
                     $row.claude_leader=$choice[8]

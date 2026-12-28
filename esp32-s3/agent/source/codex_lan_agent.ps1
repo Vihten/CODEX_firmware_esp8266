@@ -1250,7 +1250,8 @@ function Test-ClaudeQuotaFresh($Quota, [DateTimeOffset]$Now = [DateTimeOffset]::
     $ttl = if ($AllowIdle) { 900 } else { 90 }
     if ($null -eq $Quota -or $Quota.Fingerprint -cne (Get-AccountFingerprint 'marketing@tiras.ua') -or
         $Quota.Remaining -lt 0 -or $Quota.Remaining -gt 100 -or
-        $Quota.FetchedAt -isnot [DateTimeOffset] -or $Quota.FetchedAt -gt $Now -or
+        $Quota.FetchedAt -isnot [DateTimeOffset] -or
+        ($Quota.FetchedAt -gt $Now -and !($AllowIdle -and $Quota.FromPeer -and $Quota.FetchedAt -le $Now.AddSeconds(60))) -or
         ($Now - $Quota.FetchedAt).TotalSeconds -ge $ttl) { return $false }
     if ($null -eq $Quota.ResetAt) { return $Quota.Remaining -eq 100 }
     return $Quota.ResetAt -is [DateTimeOffset] -and $Quota.ResetAt -gt $Now
@@ -1376,7 +1377,8 @@ function Update-ClaudeElection($State,$Peer,[string]$Self,[string]$Account,[Date
     $State.Passive = $leader -cne $Self
     $State.Remote = $null
     if ($selected -and [int]$selected[3] -ge 0) {
-        $sample = [pscustomobject]@{ Fingerprint=$Account; Remaining=[int]$selected[3]
+        # Preserve the leader's clock on LAN samples, including small positive clock skew.
+        $sample = [pscustomobject]@{ FromPeer=$true; Fingerprint=$Account; Remaining=[int]$selected[3]
             FetchedAt=[DateTimeOffset]::FromUnixTimeSeconds([long]$selected[4]); ResetAt=$null }
         if ([long]$selected[5] -gt 0) { $sample.ResetAt=[DateTimeOffset]::FromUnixTimeSeconds([long]$selected[5]) }
         if (Test-ClaudeQuotaFresh $sample $Now ([bool]$State.EventMode)) { $State.Remote = $sample }
@@ -1440,6 +1442,9 @@ function Sync-ClaudeElection($State,$Session,$Self,$Account) {
 function Update-QuotaSchedule($Claude,$Codex,$Peer,[string]$Self,[string]$Account,[DateTimeOffset]$Now) {
     $epoch=$Now.ToUnixTimeSeconds()
     if (!$Claude.Seen) { $Claude.Seen=@{} }
+    # Prefer the common Claude leader when it can also measure Codex.
+    # A lower-ID PC may only be reachable from part of the office.
+    $preferred=$Claude.Leader
     $candidate=if ($Codex.Ready) { $Self } else { '' }
     $Codex.Remote=$null
     $signals=@{}
@@ -1449,7 +1454,8 @@ function Update-QuotaSchedule($Claude,$Codex,$Peer,[string]$Self,[string]$Accoun
             $f=$record.Split(',')
             if ($f.Count -ne 10 -or $f[1] -cne $Account -or $f[0] -ceq $Self) { continue }
             $signals[$f[0]]=@([long]$f[2],[long]$f[3])
-            if ($f[4] -ne '1' -or ($candidate -and $candidate -cle $f[0])) { continue }
+            if ($f[4] -ne '1' -or ($candidate -and ($candidate -ceq $preferred -or
+                ($f[0] -cne $preferred -and $candidate -cle $f[0])))) { continue }
             $read=[long]$f[6]; $reset=[long]$f[7]; $left=[int]$f[8]
             if ($f[5] -ceq $f[0] -and $read -gt $epoch-900 -and $read -le $epoch+60 -and
                 $left -ge 0 -and $left -le 100 -and (!$reset -or $reset -gt $epoch)) {
@@ -1467,6 +1473,13 @@ function Update-QuotaSchedule($Claude,$Codex,$Peer,[string]$Self,[string]$Accoun
             if ($tick -lt $epoch-300) { continue }
             if ($i -eq 0) { $Codex.Dirty=$true } else { $Claude.Dirty=$true }
         }
+    }
+    # An agent that joined as a follower may never have checked its own account.
+    # Probe once on promotion or credential change. Never advertise an unverified value.
+    if ($preferred -ceq $Self -and !$Codex.Ready -and !$Codex.Probed -and $Codex.Retry -le $epoch) {
+        $candidate=''
+        $Codex.Remote=$null
+        $Codex.Next=$epoch
     }
     if ($Codex.Leader -cne $candidate) {
         $Codex.Leader=$candidate
@@ -1498,7 +1511,7 @@ function Watch-CodexIdentity($State,[DateTimeOffset]$Now) {
         Stop-LimitAppServer
         $script:remainingPercent=-1; $script:quotaFingerprint='00000000'
         $script:codexResetQuota=$null; $script:codexStatsQuota=$null
-        $State.Ready=$false; $State.Next=0L
+        $State.Ready=$false; $State.Probed=$false; $State.Next=0L
     }
     $State.AuthStamp=$stamp
 }
@@ -1517,6 +1530,7 @@ function Update-CodexEventQuota($State,[DateTimeOffset]$Now) {
     $event=$State.Dirty -and $epoch -ge $State.Last+$LimitPollSeconds
     if ($State.Retry -gt $epoch -or (!$due -and !$event -and !$reset)) { return }
     $State.Dirty=$false
+    $State.Probed=$true
     $latest=Get-RemainingPercent
     if ($null -eq $latest -or $latest -lt 0) {
         $State.Ready=$false; $State.Leader=''; $State.Retry=$epoch+60; $State.Next=$State.Retry

@@ -65,6 +65,32 @@ Check ($x.Passive -and $x.Remote.Remaining -eq 45 -and $remainingPercent -eq -1)
 $peer.Records=@()
 Step 980
 Check (!$x.Passive -and $calls -eq 5) 'takeover'
+$c.Leader='CCCCCCCC'
+$lower="11111111,$account,0,0,1,11111111,$($ts+980),$($ts+7200),44,0"
+$shared="CCCCCCCC,$account,0,0,1,CCCCCCCC,$($ts+980),$($ts+7200),43,0"
+$peer.Records=@($lower,$shared)
+Step 981
+Check ($x.Leader -ceq $c.Leader -and $x.Remote.Remaining -eq 43) 'prefer shared leader'
+$peer.Records=@($shared,$lower)
+Step 982
+Check ($x.Leader -ceq $c.Leader) 'leader depends on peer order'
+$peer.Records=@($lower)
+Step 983
+Check ($x.Leader -ceq '11111111') 'fallback without shared reading'
+$c.Leader=$clientHash
+Step 984
+Check (!$x.Passive -and $calls -eq 6) 'promote shared leader'
+$x.Probed=$x.Ready=$false
+Step 985
+Check ($x.Probed -and $calls -eq 7) 'first shared probe'
+$x.Ready=$false
+Step 986
+Check ($x.Passive -and $calls -eq 7) 'unavailable account must not keep probing'
+$future=@{Fingerprint=$account;Remaining=41;FetchedAt=$start.AddSeconds(30);ResetAt=$start.AddDays(1)}
+Check (!(Test-ClaudeQuotaFresh $future $start $true)) 'future local sample'
+$future.FromPeer=$true
+Check (Test-ClaudeQuotaFresh $future $start $true) 'LAN clock skew'
+Check (!(Test-ClaudeQuotaFresh $future $start.AddSeconds(-31) $true)) 'excessive clock skew'
 $codexSignal=$claudeSignal=0L
 $sessionActive=@{}
 Apply-SessionLine a '{"type":"event_msg","payload":{"type":"task_started"}}' $false

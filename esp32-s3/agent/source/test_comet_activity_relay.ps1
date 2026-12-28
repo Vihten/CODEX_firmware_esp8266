@@ -65,6 +65,18 @@ try {
     Check (!(Snapshot).agents[1].ai_working) 'String coerced to activity'
     $peer.PSObject.Properties.Remove('ai_working')
     Check (!(Snapshot).agents[1].ai_working) 'Legacy peer advertised activity'
+    foreach ($i in 1..10) {
+        $path=Join-Path $ClaudeRoot "cold$i.jsonl"
+        [IO.File]::WriteAllText($path,'{"type":"user"}'+[Environment]::NewLine)
+    }
+    $nextClaudeActivityDiscovery=[datetime]::MinValue
+    $claudeDailyScanner=@{Watch=$true;Paths=@($path)}
+    $null=Get-ClaudeActivity
+    $cold=@($claudeActivityState.Values | Where-Object Offset -lt 0).Count
+    Check ($cold -ge 6 -and $cold -lt 10) 'Unbounded cold batch or stalled'
+    Check ($claudeActivityState[$path].Offset -gt 0) 'Changed transcript deferred'
+    foreach ($i in 1..10) { $null=Get-ClaudeActivity }
+    Check (@($claudeActivityState.Values | Where-Object Offset -lt 0).Count -eq 0) 'Deferred transcripts lost'
     'PASS background Codex/Claude comet signal, relay, freshness and trusted roster'
 } finally {
     foreach ($iterator in $claudeDiscoveryStack) { $iterator.Dispose() }

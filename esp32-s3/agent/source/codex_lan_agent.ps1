@@ -851,8 +851,20 @@ function Get-ClaudeActivity {
     $now = [DateTime]::UtcNow
     Find-ClaudeActivityFiles $now
     $activeCount = 0
-    foreach ($path in @($claudeActivityState.Keys)) {
+    # Tail parsing is synchronous. Spread the initial batch across heartbeats,
+    # with new file events first. This does not limit the independent token scan.
+    $budget=[Diagnostics.Stopwatch]::StartNew()
+    $coldReads=0
+    $paths=@($claudeActivityState.Keys)
+    if ($paths.Count -gt 4 -and $paths.Where({$claudeActivityState[$_].Offset -lt 0},'First').Count) {
+        $paths=@($paths | Sort-Object -Descending -Property {$_ -in $claudeDailyScanner.Paths},{$claudeActivityState[$_].WrittenAt})
+    }
+    foreach ($path in $paths) {
         $state = $claudeActivityState[$path]
+        if ($state.Offset -lt 0) {
+            if ($coldReads -ge 4 -or ($coldReads -gt 0 -and $budget.ElapsedMilliseconds -ge 250)) { continue }
+            $coldReads++
+        }
         if (!$claudeDailyScanner.Watch -or $state.Offset -lt 0 -or $path -in $claudeDailyScanner.Paths -or $now -ge $state.CheckAt) {
             $state.CheckAt=$now.AddSeconds(10)
             $priorOffset=$state.Offset

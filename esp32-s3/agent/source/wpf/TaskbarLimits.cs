@@ -289,6 +289,21 @@ namespace OfficeChat {
             }
             TaskShell.Place(resetTip,x,y,w,h,measuredBar);
         }
+        // Roster writers atomically replace the snapshot. A reader should not
+        // prevent the replacement or mistake a brief sharing violation for no data.
+        static string ReadLimitSnapshot(string path,int maximum) {
+            for(int attempt=0;;attempt++) {
+                try {
+                    using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)) {
+                        if(stream.Length>maximum) throw new InvalidDataException();
+                        using(var reader=new StreamReader(stream)) return reader.ReadToEnd();
+                    }
+                } catch(IOException) {
+                    if(attempt>=2) throw;
+                    Thread.Sleep(15);
+                }
+            }
+        }
         void ReadLimits(IntPtr bar,int trayLeft,bool measure) {
             limitBusy=true;
             var dispatcher=limitPanel.Dispatcher;
@@ -300,7 +315,7 @@ namespace OfficeChat {
                 try {
                     var file=new FileInfo(Path.Combine(Root,"roster.json"));
                     if(file.Length<=1024*1024) {
-                        var data=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(File.ReadAllText(file.FullName));
+                        var data=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(ReadLimitSnapshot(file.FullName,1024*1024));
                         var users=AiUsers(DetailRows(data,"agents"));
                         var a=LatestQuota(users,1);
                         var b=LatestQuota(users,2);
@@ -311,7 +326,7 @@ namespace OfficeChat {
                 try {
                     var file=new FileInfo(Path.Combine(Root,"quota-resets.json"));
                     if(file.Exists && file.Length<=1024) {
-                        var snapshot=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(File.ReadAllText(file.FullName));
+                        var snapshot=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(ReadLimitSnapshot(file.FullName,1024));
                         long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                         codexAt=ReadReset(snapshot,"codex",codex,now);
                         long until;

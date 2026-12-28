@@ -91,6 +91,7 @@ namespace OfficeChat {
         }
         long cachedClaudeStamp;
         int cachedClaude=-1;
+        bool showingSavedClaude;
         TextBlock cachedNote;
         DispatcherTimer limitTimer;
         System.Windows.Forms.ToolStripMenuItem limitMenu;
@@ -270,7 +271,7 @@ namespace OfficeChat {
                 var label=ResetCountdown(resetTimes[i],now);
                 if(resetLabels[i].Text!=label) resetLabels[i].Text=label;
             }
-            bool saved=limitNumbers[1].Text.StartsWith("≈");
+            bool saved=showingSavedClaude;
             cachedNote.Visibility=saved ? Visibility.Visible : Visibility.Collapsed;
             if(saved) cachedNote.Text="Claude · останні дані о "+DateTimeOffset.FromUnixTimeSeconds(cachedClaudeStamp).LocalDateTime.ToString("HH:mm");
             resetTip.Height=saved ? 104 : 84;
@@ -350,14 +351,14 @@ namespace OfficeChat {
                         claude=cachedClaude;
                         saved=true;
                     } else cachedClaude=-1;
+                    showingSavedClaude=saved;
                     resetTimes[0]=codexAt; resetTimes[1]=claudeAt;
                     nextMeasurement=DateTime.UtcNow.AddSeconds(5);
 
                     for(int i=0;i<2;i++) {
                         int value=i==0 ? codex : claude;
-                        var label=value<0 ? "—" : (saved && i==1 ? "≈" : "")+value+"%";
+                        var label=value<0 ? "—" : value+"%";
                         if(limitNumbers[i].Text==label) continue;
-                        limitNumbers[i].FontSize=saved && i==1 && value==100 ? 10 : 12;
                         limitNumbers[i].Text=label;
                         limitRings[i].Data=LimitArc(i,value);
                     }

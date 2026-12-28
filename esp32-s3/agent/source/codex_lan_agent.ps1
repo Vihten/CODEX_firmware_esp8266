@@ -2265,6 +2265,7 @@ function Recover-DirectController {
         Write-AgentStatus "controller candidate found: $candidate; verifying acknowledgement"
         $script:DirectHost = $candidate
         $script:nextDirectHttpAt = [DateTime]::MinValue
+        if ($wire) { Publish-QuotaEvents $chatSession $claudePoller $codexEvents }
         Send-Heartbeat
         Read-DirectAcknowledgements
         if ($directConnected) { $script:discoveryCandidates = @(); break }
@@ -2358,7 +2359,8 @@ try {
         try {
             $committedTokens = Receive-WeeklyTokenScan $tokenScanner
             if ($null -ne $committedTokens) {
-                if ($weeklyTokens.Total -ne $committedTokens.Total -or $weeklyTokens.Week -ne $committedTokens.Week) {
+                if ($weeklyTokens.Total -ne $committedTokens.Total -or $weeklyTokens.Week -ne $committedTokens.Week -or
+                    $weeklyTokens.LifetimeTotal -ne $committedTokens.LifetimeTotal) {
                     $nextAiStats=[DateTimeOffset]::MinValue
                 }
                 $weeklyTokens = $committedTokens
@@ -2376,7 +2378,8 @@ try {
         try {
             $committed = Receive-WeeklyTokenScan $claudeDailyScanner
             if ($null -ne $committed) {
-                if ($claudeStats.Total -ne $committed.Total -or $claudeStats.Week -ne $committed.Week) {
+                if ($claudeStats.Total -ne $committed.Total -or $claudeStats.Week -ne $committed.Week -or
+                    $claudeStats.LifetimeTotal -ne $committed.LifetimeTotal) {
                     $nextAiStats=[DateTimeOffset]::MinValue
                 }
                 $claudeStats = $committed
@@ -2391,8 +2394,8 @@ try {
         }
         if ($chatSession) { Set-ChatCometActivity $chatSession ($activity -gt 0) }
         $measured = [DateTimeOffset]::UtcNow
+        $wire=$null
         if ($null -ne $claudePoller) {
-            $wire=$null
             if ($chatEnabled -and $AccountFingerprint -ieq (Get-AccountFingerprint 'marketing@tiras.ua')) {
                 Sync-ClaudeElection $claudePoller $chatSession $clientHash $AccountFingerprint.ToUpperInvariant()
                 if ($chatSession.Transport.Peer -and $chatSession.Transport.Peer.PSObject.Methods['UsageStates']) {
@@ -2405,9 +2408,16 @@ try {
                 $pendingCodexSample=$null
             }
             Update-QuotaSchedule $claudePoller $codexEvents $wire $clientHash $AccountFingerprint.ToUpperInvariant() $measured
+            $beforeQuota=$claudePoller.Quota
+            $beforeStatus=$claudePoller.HttpStatus
             Update-ClaudeQuotaPoller $claudePoller $measured
+            # Refresh the advertised claim before emitting the receipt for this sample.
+            if ($wire -and (!$claudePoller.Passive) -and
+                (![object]::ReferenceEquals($beforeQuota,$claudePoller.Quota) -or $beforeStatus -ne $claudePoller.HttpStatus)) {
+                $claudePoller.NextElection=[DateTimeOffset]::MinValue
+                Sync-ClaudeElection $claudePoller $chatSession $clientHash $AccountFingerprint.ToUpperInvariant()
+            }
             Update-CodexEventQuota $codexEvents $measured
-            if ($wire) { Publish-QuotaEvents $chatSession $claudePoller $codexEvents }
             $measured=[DateTimeOffset]::UtcNow
             $visibleQuota = if ($claudePoller.Passive) { $claudePoller.Remote } else { $claudePoller.Quota }
             $key="$remainingPercent,$($codexEvents.Last),$($codexEvents.Leader),$($codexEvents.Remote.FetchedAt),$($claudePoller.Leader),$($visibleQuota.FetchedAt),$($visibleQuota.Remaining)"
@@ -2445,6 +2455,7 @@ try {
                 Write-AgentStatus 'Chat AI stats unavailable; retrying in 30 seconds.'
             }
         }
+        if ($wire) { Publish-QuotaEvents $chatSession $claudePoller $codexEvents }
         Send-Heartbeat
         Read-DirectAcknowledgements
         Recover-DirectController

@@ -87,6 +87,7 @@ try {
     }
     [IO.File]::WriteAllText((Join-Path $alice.MailboxRoot 'taskbar-state.txt'),'compact')
     $alice.SetAiStats($first)
+    $alice.SeedAiStats($last)
     foreach ($bad in '20261215,1,2,3,4,5,6,7','20260230,1,2,3,4,5,6,7',
             '20261214,-2,2,3,4,5,6,7','20261214,1,2,3,4,101,6,7',
             '20261214,1,2,3,4,5,6','20261214,1,2,3,4,5,6,9223372036854775808',
@@ -113,9 +114,9 @@ try {
     $alice.SetAiStats($last)
     $alice.SetAiWorking($true)
     Wait-State 'activity while throttled' { $bob.Roster()[0].ai_working }
-    Check ($bob.Roster()[0].ai_stats -ceq $first) 'Stats burst bypassed throttle'
+    Check ($bob.Roster()[0].ai_stats -in @($first,$last)) 'Intermediate counters escaped coalescing'
     Check ($alice.AuthenticatedRelease($ids[1],$bob.Pin) -eq '-') 'INFO1 failed'
-    Wait-State 'latest coalesced stats' { $bob.Roster()[0].ai_stats -ceq $last } 20
+    Wait-State 'latest coalesced stats' { $bob.Roster()[0].ai_stats -ceq $last } 3
     # Negotiate event frames after an ordinary v2 exchange.
     $stamp=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $events="$stamp,0,1,AAAAAAAA,$stamp,$($stamp+600),42,$($stamp-300)"
@@ -129,11 +130,36 @@ try {
         $bob.UsageStates().Count -gt 0 -and $bob.UsageStates()[0] -ceq "AAAAAAAA,53197668,$events" -and
             $bob.ClaudeStates()[0].Contains(",47,$($stamp-300),") -and $alice.UsageStates().Count -gt 0
     } 36
+    # A later event in the same wire second must survive an earlier ACK.
+    Wait-State 'v4 negotiation' {
+        $sent=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $alice.SetClaudeState("53197668,2,47,$($stamp-300),$($stamp+3600),0,$sent,AAAAAAAA")
+        $bob.SetClaudeState("53197668,1,-1,0,0,0,$sent,AAAAAAAA")
+        [bool]$bob.Roster()[0].stats_links_ms
+    } 30
+    $sent=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $new="53197668,2,42,$sent,$($stamp+3600),0,$sent,AAAAAAAA"
+    $alice.SetClaudeState($new)
+    $alice.SetAiStats("20261214,0,66,9876543212,70,42,42,$sent")
+    Wait-State 'immediate Claude and token updates' {
+        $bob.ClaudeStates()[0] -ceq "AAAAAAAA,$new" -and
+        $bob.Roster()[0].ai_stats -ceq "20261214,0,66,9876543212,70,42,42,$sent"
+    } 3
+    $newEvents="$sent,0,1,AAAAAAAA,$sent,$($sent+600),39,$sent"
+    $alice.SetUsageState($newEvents)
+    Wait-State 'same-second Codex and Claude receipts' {
+        $bob.UsageStates()[0] -ceq "AAAAAAAA,53197668,$newEvents"
+    } 3
+    Check ($alice.Roster()[0].stats_ack_ms -ge 0) 'No transport receipt'
+    $before=$bob.Roster()[0].ai_stats
+    $alice.SetAiStats("20261214,0,66,9876543212,70,42,42,$($sent+1)")
+    Start-Sleep -Milliseconds 1300
+    Check ($bob.Roster()[0].ai_stats -ceq $before) 'Timestamp-only update caused fan-out'
     $cap = $false
     while ($tap.Available) {
         $remote = [Net.IPEndPoint]::new([ipaddress]::Any,0)
         $packet = [Text.Encoding]::UTF8.GetString($tap.Receive([ref]$remote))
-        Check ($packet -notmatch '12345678|987654321|17975988|AI_STATS[123]|53197668,2,47|,42,') 'Usage leaked over UDP'
+        Check ($packet -notmatch '12345678|987654321|17975988|AI_STATS[1234]|53197668,2,47|,42,') 'Usage leaked over UDP'
         if ($packet -match '\|STATS1\|') { $cap = $true }
     }
     Check $cap 'No capability captured'

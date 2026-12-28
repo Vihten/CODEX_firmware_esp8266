@@ -608,7 +608,14 @@ function Set-ChatCometActivity($Session,[bool]$Working) {
 
 # Only aggregate counters and quota percentages cross the worker boundary.
 function Set-ChatAiStats($Session,[string]$Payload) {
-    if ($Session -and $Session.Transport) { $Session.Transport.AiStats = $Payload }
+    if (!$Session -or !$Session.Transport) { return }
+    $Session.Transport.AiStats = $Payload
+    $peer=$Session.Transport.Peer
+    if ($peer -and $peer.PSObject.Methods['SetAiStats']) {
+        # Publish directly; an older roster cycle must never overwrite this payload.
+        if (Test-ChatStatsFormat $Payload) { $peer.SetAiStats($Payload) }
+        else { $peer.SetAiStats('') }
+    }
 }
 
 function Test-ChatStatsFormat($Value) {
@@ -697,7 +704,6 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
     $candidates = @()
     $replacements = @()
     if ($Context.Peer) {
-        if ($Context.Peer.PSObject.Methods['SetAiStats']) { $Context.Peer.SetAiStats($stats) }
         if ($Context.Peer.PSObject.Methods['SetAiWorking']) { $Context.Peer.SetAiWorking($working) }
         if ($Context.Peer.PSObject.Methods['SetAvatar']) {
             $profile = $null
@@ -728,6 +734,13 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
                 if ($peer.online) { $Context.Online[$peer.id] = $true }
                 $row = [ordered]@{id=$peer.id;name=$binding.name;online=[bool]$peer.online;trusted=$true;fingerprint=$binding.fingerprint}
                 if ($peer.online -and $peer.PSObject.Properties['widget'] -and $peer.widget) { $row.widget=$peer.widget }
+                if ($peer.online -and $peer.PSObject.Properties['stats_ack_ms'] -and $peer.stats_ack_ms -ge 0) {
+                    $row.stats_ack_ms=$peer.stats_ack_ms
+                    $row.stats_queue_ms=$peer.stats_queue_ms
+                }
+                if ($peer.online -and $peer.PSObject.Properties['stats_links_ms'] -and $peer.stats_links_ms) {
+                    $row.stats_links_ms=$peer.stats_links_ms
+                }
                 if ($peer.online -and $eventReports.ContainsKey($peer.id)) { $row.quota_events=$eventReports[$peer.id] }
                 if ($peer.online -and $choices.ContainsKey($peer.id)) {
                     $choice=$choices[$peer.id]
@@ -2338,6 +2351,10 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                                 $ctx.Peer = Start-ChatPeerRuntime -Root $root -Client $client -Name $name @peerOptions
                                 $ctx.Peer.AgentVersion = $ctx.AgentVersion
                                 $transport.Peer = $ctx.Peer
+                                $initialStats=$transport.AiStats
+                                if ($ctx.Peer.PSObject.Methods['SeedAiStats'] -and (Test-ChatStatsFormat $initialStats)) {
+                                    $ctx.Peer.SeedAiStats($initialStats)
+                                }
                                 if ($ctx.PeerError) { Write-ChatDiagnosticLog $ctx 'direct chat started after earlier failure' }
                                 $ctx.PeerError = $null; $ctx.PeerErrorUtc = $null
                             } catch {
@@ -2363,7 +2380,24 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                         try { Invoke-ChatCycle $root $endpoint $ctx } catch {
                             if ($stop.WaitOne(1000)) { break }
                         }
-                        [void]$stop.WaitOne(1500)
+                        # Only wake the roster on changed data. Keep outbox, trust and
+                        # diagnostic work on their usual cadence even under heavy traffic.
+                        if (!$ctx.Peer -or $ctx.Peer.StatsReady -isnot [Threading.WaitHandle]) {
+                            if ($ctx.Peer -and $ctx.Peer.PSObject.Methods['SetAiStats']) {
+                                $ctx.Peer.SetAiStats([string]$transport.AiStats)
+                            }
+                            [void]$stop.WaitOne(1500)
+                            continue
+                        }
+                        $wake=[Threading.WaitHandle[]]@($stop,$ctx.Peer.StatsReady)
+                        $idle=[Diagnostics.Stopwatch]::StartNew()
+                        while ($idle.ElapsedMilliseconds -lt 1500) {
+                            $ms=[Math]::Max(0,1500-[int]$idle.ElapsedMilliseconds)
+                            if ([Threading.WaitHandle]::WaitAny($wake,$ms) -ne 1) { break }
+                            if ($stop.WaitOne(180) -or $idle.ElapsedMilliseconds -ge 1400) { break }
+                            try { Publish-ChatRoster $root $ctx $endpoint } catch { break }
+                            if ($stop.WaitOne(200)) { break }
+                        }
                     }
                 } finally {
                     foreach ($prep in $ctx.ManifestJobs.Values) { $prep.Shell.Stop(); $prep.Shell.Dispose() }

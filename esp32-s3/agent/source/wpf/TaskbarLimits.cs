@@ -98,7 +98,7 @@ namespace OfficeChat {
         bool limitEnabled,limitBusy;
         IntPtr measuredBar;
         int occupiedRight;
-        DateTime nextMeasurement,validUntil;
+        DateTime nextMeasurement,validUntil,nextLimitRead;
         readonly TextBlock[] limitNumbers=new TextBlock[2];
         const int PanelWidth=142, PanelHeight=42;
         readonly System.Windows.Shapes.Path[] limitRings=new System.Windows.Shapes.Path[2];
@@ -289,14 +289,14 @@ namespace OfficeChat {
             }
             TaskShell.Place(resetTip,x,y,w,h,measuredBar);
         }
-        void ReadLimits(IntPtr bar,int trayLeft) {
+        void ReadLimits(IntPtr bar,int trayLeft,bool measure) {
             limitBusy=true;
             var dispatcher=limitPanel.Dispatcher;
             ThreadPool.QueueUserWorkItem(delegate {
                 int edge=0,codex=-1,claude=-1;
                 long codexAt=0,claudeAt=0,observed=0,storedAt=0;
                 int stored=-1;
-                try { edge=TaskShell.LastButton(bar,trayLeft); } catch(Exception) { /* Explorer can restart mid-query. */ }
+                if(measure) try { edge=TaskShell.LastButton(bar,trayLeft); } catch(Exception) { /* Explorer can restart mid-query. */ }
                 try {
                     var file=new FileInfo(Path.Combine(Root,"roster.json"));
                     if(file.Length<=1024*1024) {
@@ -360,7 +360,8 @@ namespace OfficeChat {
                     } else cachedClaude=-1;
                     showingSavedClaude=saved;
                     resetTimes[0]=codexAt; resetTimes[1]=claudeAt;
-                    nextMeasurement=DateTime.UtcNow.AddSeconds(5);
+                    if(measure) nextMeasurement=DateTime.UtcNow.AddSeconds(5);
+                    nextLimitRead=DateTime.UtcNow.AddMilliseconds(500);
 
                     for(int i=0;i<2;i++) {
                         int value=i==0 ? codex : claude;
@@ -397,7 +398,9 @@ namespace OfficeChat {
                 !TaskShell.GetWindowRect(TaskShell.FindWindowEx(bar,IntPtr.Zero,"TrayNotifyWnd",null),out notify)) {
                 HideLimits("shell"); return;
             }
-            if(!limitBusy && DateTime.UtcNow>=nextMeasurement) ReadLimits(bar,notify.Left);
+            // Data reads use the existing timer. Explorer measurement remains infrequent.
+            if(!limitBusy && DateTime.UtcNow>=nextLimitRead)
+                ReadLimits(bar,notify.Left,DateTime.UtcNow>=nextMeasurement);
             double scale=TaskShell.GetDpiForWindow(bar)/96.0;
             if(scale<=0 || measuredBar!=bar || DateTime.UtcNow>=validUntil || occupiedRight<=0) {
                 HideLimits("measure"); return;

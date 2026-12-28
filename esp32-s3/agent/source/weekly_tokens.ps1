@@ -554,7 +554,8 @@ function Request-TokenScan($Scanner,[string]$Root,[string]$StatePath,[string]$Id
     if (Start-WeeklyTokenScan $Scanner (Join-Path $PSScriptRoot 'weekly_tokens.ps1') $Root $StatePath $Now $Identity -ClaudeDaily:$ClaudeDaily) {
         $Scanner.Day=$day; $Scanner.Identity=$Identity
         $Scanner.Dirty=$false
-        $Scanner.NotBefore=$Now.AddSeconds(10)
+        # Debounce file events while keeping the idle reconciliation cadence.
+        $Scanner.NotBefore=$Now.AddSeconds(5)
         $Scanner.Due=if ($Scanner.Watch -or $Scanner.Missing) { $Now.AddMinutes(5) } else { $Now.AddSeconds(15) }
     }
 }

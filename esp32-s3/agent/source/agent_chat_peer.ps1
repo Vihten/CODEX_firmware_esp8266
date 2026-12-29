@@ -340,6 +340,7 @@ public sealed class PeerWireV1 : IDisposable {
             readWorker.Start();
             discovery.Start();
             stageMaintenance=new Timer(SweepStages,null,60000,60000);
+            WatchOutbox();
         } catch { Dispose(); throw; }
     }
 
@@ -512,6 +513,26 @@ public sealed class PeerWireV1 : IDisposable {
     const int StatsParallelism=4;
     long nextStatsCheck, statsChange, quotaChange, countersChange, changedAt;
     public readonly AutoResetEvent StatsReady=new AutoResetEvent(false);
+    // A hint only. Missed/overflowed notifications are covered by the normal poll.
+    public readonly AutoResetEvent OutboxReady=new AutoResetEvent(false);
+    public static WaitHandle CompletionHandle(IAsyncResult task) { return task.AsyncWaitHandle; }
+    FileSystemWatcher outboxWatcher;
+    void WatchOutbox() {
+        string path=Path.Combine(root,"outbox");
+        try {
+            if (!Directory.Exists(path) || (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0) return;
+            outboxWatcher=new FileSystemWatcher(path,"*.json") {NotifyFilter=NotifyFilters.FileName};
+            outboxWatcher.Created+=OutboxChanged;
+            outboxWatcher.Renamed+=OutboxChanged;
+            outboxWatcher.EnableRaisingEvents=true;
+        } catch (IOException) { }
+          catch (UnauthorizedAccessException) { }
+          catch (ArgumentException) { }
+          catch (System.ComponentModel.Win32Exception) { }
+    }
+    void OutboxChanged(object sender,FileSystemEventArgs args) {
+        lock(gate) { if(!stopped) OutboxReady.Set(); }
+    }
     static string QuotaKey(string value) {
         if(value==null) return null;
         int end=value.LastIndexOf(',');
@@ -1093,9 +1114,13 @@ public sealed class PeerWireV1 : IDisposable {
         return Utf8.GetString(Exact(stream,n)).Split('|');
     }
     static void Frame(Stream stream, params string[] fields) {
-        byte[] data = Utf8.GetBytes(String.Join("|",fields));
-        Require(data.Length <= MaxFrame, "Oversized peer frame");
-        stream.Write(new byte[]{(byte)(data.Length>>8),(byte)data.Length},0,2);
+        string body=String.Join("|",fields);
+        int length=Utf8.GetByteCount(body);
+        Require(length <= MaxFrame, "Oversized peer frame");
+        var data=new byte[length+2];
+        data[0]=(byte)(length>>8);
+        data[1]=(byte)length;
+        Utf8.GetBytes(body,0,body.Length,data,2);
         stream.Write(data,0,data.Length);
         stream.Flush();
     }
@@ -2021,6 +2046,7 @@ public sealed class PeerWireV1 : IDisposable {
         while (!stopped) {
             try {
                 using (var client = listener.AcceptTcpClient()) {
+                    client.NoDelay=true;
                     lock (gate) {
                         if (stopped) return;
                         active.Add(client);
@@ -2148,6 +2174,8 @@ public sealed class PeerWireV1 : IDisposable {
         Binding b;
         IPEndPoint endpoint;
         using (var client = new TcpClient(new IPEndPoint(bind,0))) {
+            // Coalesce TLS segments on bulk uploads, not latency-sensitive controls.
+            client.NoDelay=transfer==null || transfer.Total<1024*1024;
             lock (gate) {
                 Require(!stopped && recipient != id && trust.ContainsKey(recipient), "Untrusted recipient");
                 b = trust[recipient];
@@ -2332,13 +2360,18 @@ public sealed class PeerWireV1 : IDisposable {
         }
     }
     static JavaScriptSerializer BatchJson() { return new JavaScriptSerializer {MaxJsonLength=ManifestLimit,RecursionLimit=8}; }
-    // Only WPF's content-addressed PNG/GIF cache is a selectable source inside
-    // the mailbox. A cached manifest goes through the same rule on replay.
+    // Only content-addressed images are selectable inside the mailbox. Recheck
+    // the exact parent, digest and single-link handle on queueing AND replay.
     static string ClipboardDigest(string mailbox,string path,bool directory) {
         string prefix=Path.GetFullPath(mailbox).TrimEnd(Path.DirectorySeparatorChar)+Path.DirectorySeparatorChar;
         Require(!prefix.StartsWith(path.TrimEnd(Path.DirectorySeparatorChar)+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase),
             "Invalid attachment source");
         if (!path.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)) return null;
+        if (!directory && String.Equals(Path.GetDirectoryName(path),Path.Combine(prefix,"received-media"),StringComparison.OrdinalIgnoreCase)) {
+            string leaf=Path.GetFileName(path);
+            Require(Regex.IsMatch(leaf,@"\A[0-9a-f]{64}\.(gif|png|jpe?g|bmp|tiff?)\z"),"Invalid received image source");
+            return leaf.Substring(0,64).ToUpperInvariant();
+        }
         var match=Regex.Match(Path.GetFileName(path),@"\A(?:Зображення-(?<sha>[0-9A-F]{64})\.png|GIF-(?<sha>[0-9A-F]{64})\.gif)\z");
         Require(!directory && match.Success && String.Equals(Path.GetDirectoryName(path),
             Path.Combine(prefix,"clipboard-images"),StringComparison.OrdinalIgnoreCase),"Invalid clipboard image source");
@@ -2384,12 +2417,20 @@ public sealed class PeerWireV1 : IDisposable {
         var stream=OpenPlain(path,false,false,false,true);
         try {
             if (path.EndsWith(".gif",StringComparison.Ordinal)) CheckGif(stream);
-            else {
+            else if (path.EndsWith(".png",StringComparison.Ordinal)) {
                 byte[] header={137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82};
                 byte[] end={0,0,0,0,73,69,78,68,174,66,96,130};
                 Require(stream.Length>=57 && Exact(stream,header.Length).SequenceEqual(header),"Invalid clipboard PNG");
                 stream.Position=stream.Length-end.Length;
                 Require(Exact(stream,end.Length).SequenceEqual(end),"Invalid clipboard PNG");
+            } else {
+                Require(stream.Length>=4 && stream.Length<=16L*1024*1024,"Invalid received image size");
+                var header=Exact(stream,4);
+                string ext=Path.GetExtension(path);
+                Require((ext==".jpg" || ext==".jpeg") ? header[0]==255 && header[1]==216 && header[2]==255 :
+                    ext==".bmp" ? header[0]==66 && header[1]==77 :
+                    (ext==".tif" || ext==".tiff") && (header.SequenceEqual(new byte[]{73,73,42,0}) ||
+                    header.SequenceEqual(new byte[]{77,77,0,42})),"Invalid received image header");
             }
             stream.Position=0;
             using (var hash=SHA256.Create())
@@ -2452,19 +2493,22 @@ public sealed class PeerWireV1 : IDisposable {
         try {
             ExchangeCore(recipient,uuid,null,out target,"INFO2",null,pin,DeadlineMs,null,null,null,transfer);
             return FileSupport.File2;
-        } catch (IOException first) {
+        } catch (EmptyFrame) {
+            // Legacy receivers close an unknown command without a reply. A timeout
+            // or broken TLS stream is not evidence of a legacy file protocol.
             if (transfer!=null) transfer.Check();
             try { ExchangeCore(recipient,uuid,null,out target,"INFO1",null,pin,DeadlineMs,null,null,null,transfer); }
             catch (EmptyFrame) {
                 lock (gate) {
                     AssertBinding(recipient,pin);
-                    if (first is EmptyFrame && !trust[recipient].Files.HasValue) return FileSupport.PreDiagnostics;
+                    if (!trust[recipient].Files.HasValue) return FileSupport.PreDiagnostics;
                 }
                 throw;
             }
         }
         lock (gate) {
             AssertBinding(recipient,pin);
+            if (trust[recipient].Files2==true) return FileSupport.File2;
             return trust[recipient].Files==true ? FileSupport.File1 : FileSupport.None;
         }
     }
@@ -2509,6 +2553,10 @@ public sealed class PeerWireV1 : IDisposable {
             } catch (Exception ex) {
                 string reason=x.Cancelled ? "cancelled" : ex is FileFailure ? ((FileFailure)ex).Reason :
                     ex is AuthenticationException ? "tls-rejected" : ex.Message=="Peer offline" ? "connect-failed" :
+                    ex.Message=="Invalid transfer receipt" || ex.Message=="Invalid transfer response" ||
+                    ex.Message=="Invalid transfer reply" || ex.Message=="Invalid diagnostic receipt" ||
+                    ex.Message=="Invalid resume offset" || ex.Message=="Invalid peer frame length" ? "invalid-receipt" :
+                    ex.Message=="Clipboard image digest mismatch" ? "source-changed" :
                     ex is ArgumentException || ex is FormatException || ex is OverflowException || ex is InvalidDataException ? "invalid-attachment" :
                     ex is SocketException ? "connect-failed" : "connection-lost";
                 Note(sendErrors,recipient,recipient,null,target,reason,reason,0);
@@ -2774,7 +2822,7 @@ public sealed class PeerWireV1 : IDisposable {
             Frame(tls,"ACK",x.Id);
         } catch (Exception ex) {
             string reason=x.Cancelled ? "cancelled" : ex is FileFailure ? ((FileFailure)ex).Reason :
-                ex is InvalidDataException || ex is ArgumentException || ex is OverflowException ? "remote-rejected" : "remote-save-io";
+                ex is InvalidDataException || ex is ArgumentException || ex is OverflowException ? "remote-rejected" : SaveFailure(ex);
             LastReceiveError=reason;
             Frame(tls,"ERROR",AllowedReason(reason));
         } finally {
@@ -2895,11 +2943,16 @@ public sealed class PeerWireV1 : IDisposable {
             FileInboxSpace();
             CreateRecord(FileInbox(x.Id),receipt);
         }
-        File.Delete(journalPath);
-        if (Directory.Exists(data)) Directory.Delete(data,false);
-        Directory.Delete(stage,false);
-        File.Delete(LeasePath(x.Id));
-        File.Delete(Path.Combine(root,"file2-"+x.Id+".published"));
+        // The inbox record is durable. Cleanup failure cannot undo delivery.
+        // Keep the lease until last so SweepStages can finish after a file lock.
+        try {
+            File.Delete(journalPath);
+            if (Directory.Exists(data)) Directory.Delete(data,false);
+            Directory.Delete(stage,false);
+            File.Delete(Path.Combine(root,"file2-"+x.Id+".published"));
+            File.Delete(LeasePath(x.Id));
+        } catch (IOException) { }
+          catch (UnauthorizedAccessException) { }
     }
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
     static extern bool CreateDirectory(string path,IntPtr security);
@@ -3063,6 +3116,8 @@ public sealed class PeerWireV1 : IDisposable {
         if (readWorker!=null && readWorker.IsAlive) readWorker.Join();
         if (discovery != null && discovery.IsAlive) discovery.Join();
         foreach(var pending in statsSends) pending.GetAwaiter().GetResult();
+        if (outboxWatcher!=null) outboxWatcher.Dispose();
+        OutboxReady.Dispose();
         StatsReady.Dispose();
         if (reconnect != null) reconnect.GetAwaiter().GetResult();
     }

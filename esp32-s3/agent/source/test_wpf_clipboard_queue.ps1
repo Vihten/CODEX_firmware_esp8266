@@ -1,4 +1,5 @@
 ﻿#requires -Version 5.1
+param([switch]$AirDropQueue)
 $ErrorActionPreference='Stop'
 $base=Join-Path ([IO.Path]::GetTempPath()) ('lf-png-'+[guid]::NewGuid().ToString('N'))
 $MailboxRoot=Join-Path $base 'sender'
@@ -44,6 +45,36 @@ try {
     [IO.File]::WriteAllBytes($path,$bytes)
     $clock=[Diagnostics.Stopwatch]::StartNew()
     while (!$a.Roster()[0].online) { Check ($clock.Elapsed.TotalSeconds -lt 15) 'Discovery timeout'; Start-Sleep -Milliseconds 100 }
+    if ($AirDropQueue) {
+        $stop=[Threading.ManualResetEvent]::new($false)
+        $ctx=@{Peer=$a;Client=$aid;Bindings=@{};Online=@{};Stop=$stop}
+        $ctx.Bindings[$bid]=$peer
+        $ctx.Online[$bid]=$true
+        try {
+            # Real desk-drop -> atomic rename -> worker -> TLS -> durable receipt.
+            # No explicit Send-ChatOutbox poll is allowed in this test.
+            foreach ($n in 1..3) {
+                $selection=@{text='';conversation_id=$bid;recipients=@(@{id=$bid;fingerprint=$b.Pin;seat='Олексій'})
+                    attachments=@(@{Path=$path;Name="test~$($n)final.png";Kind='file'})}
+                $clock.Restart()
+                $job=(Action desk-drop (ConvertTo-Json $selection -Depth 5 -Compress)).id
+                Wait-ChatTransportCycle $MailboxRoot $ctx $stop $null
+                $receipt=Get-WpfDelivery $job
+                Check ($receipt.targets[0].state -ceq 'delivered') "No completion wake for $job"
+                $final=Get-Item "$MailboxRoot/deliveries/$job.json"
+                $elapsed=[int]($final.LastWriteTimeUtc-([datetime]::UtcNow-$clock.Elapsed)).TotalMilliseconds
+                $incoming=Read-ChatObject "$remote/inbox/$job.json"
+                Check ((Get-FileHash -LiteralPath $incoming.attachments[0].path).Hash -ceq $digest) 'Delivered data mismatch'
+                "PASS: AirDrop to FILE2 receipt in $elapsed ms"
+            }
+            $blocked=(Action desk-drop (ConvertTo-Json $selection -Depth 5 -Compress)).id
+            [IO.File]::Move("$MailboxRoot/trusted/$bid.json","$MailboxRoot/trusted/$bid.json.revoked")
+            Wait-ChatTransportCycle $MailboxRoot $ctx $stop $null
+            Check ((Get-WpfDelivery $blocked).targets[0].file_error -eq 'binding-changed') 'Fast path reused revoked trust'
+            Check (![IO.File]::Exists("$remote/inbox/$blocked.json")) 'Revoked peer received data'
+        } finally { $stop.Dispose() }
+        return
+    }
     $errors=@()
     foreach ($entry in 'desk','chat','retry') {
         try {
@@ -226,11 +257,23 @@ try {
     [IO.File]::Move($receivedGif,"$base/moved.gif")
     [IO.File]::Move("$remote/inbox/$gifId.json","$remote/seen/$gifId.json")
     Check ((ReceivedPreview $gifId '0') -ceq $cachedGif) 'Moved GIF disappeared from history'
+    function Resend-CachedMedia($file,$displayName,$expectedHash) {
+        $returnId=[guid]::NewGuid().ToString()
+        $refs=@(New-ChatSourceReferences $remote @(@{Path=$file;Name=$displayName;Kind='file'}))
+        Write-ChatSourceManifest $remote @{id=$returnId;sources=$refs} 'fixture'
+        $entry=Read-ChatObject "$remote/attempts/$returnId.manifest" 2MB
+        $task=$b.StartFile2($aid,$returnId,$entry.manifest,'')
+        Check ($task.GetAwaiter().GetResult() -ceq $returnId) 'Resend receipt missing'
+        $back=Read-ChatObject "$MailboxRoot/inbox/$returnId.json"
+        Check ($back.attachments[0].name -ceq $displayName -and (Get-FileHash -LiteralPath $back.attachments[0].path).Hash -ieq $expectedHash) 'Resent bytes or name changed'
+    }
+    Resend-CachedMedia $cachedGif 'forwarded.gif' $gifHash
     & {
         $MailboxRoot=$remote
         Check ((Action ItemPath @($gifId,'0')).path -ceq $cachedGif) 'Moved GIF cannot be opened or dragged'
     }
     [IO.File]::WriteAllBytes($cachedGif,$bytes)
+    Reject { New-ChatSourceReferences $remote @(@{Path=$cachedGif;Name='test.gif';Kind='file'}) } 'Tampered history GIF was forwarded'
     Reject { ReceivedPreview $gifId '0' } 'Modified cache exposed to preview'
     $batchPhoto=$batchReceipt.attachments[$receivedImage]
     $cachedPhoto=Join-Path $remote ("received-media/"+$batchPhoto.sha256+'.png')
@@ -239,6 +282,7 @@ try {
     Check ([IO.File]::Exists($cachedPhoto)) 'Older photo did not backfill'
     [IO.File]::Move($batchPhoto.path,"$base/moved.png")
     Check ((ReceivedPreview $batchId ([string]$receivedImage)) -ceq $cachedPhoto) 'Moved batch PNG unavailable'
+    Resend-CachedMedia $cachedPhoto 'photo~final.png' $batchPhoto.sha256
     'PASS: locked, moved, archived, backfilled and tampered receiver media'
     [IO.File]::WriteAllBytes($gifPath,$bytes)
     Reject { Select-File $gifPath } 'PNG with GIF name'

@@ -1407,6 +1407,7 @@ namespace OfficeChat {
             full=full.TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);
             string name=Path.GetFileName(full);
             if (String.IsNullOrEmpty(name)) throw new IOException("Оберіть папку на диску.");
+            if (name.Length>120) throw new IOException("Скоротіть назву вкладення до 120 символів.");
             return new ComposerSource {Path=full,Name=name,Kind=folder ? "folder" : "file",Available=true};
         }
 
@@ -1727,6 +1728,24 @@ namespace OfficeChat {
             if (state!="delivered" && error.Length>0) {
                 switch (error) {
                     case "peer-update-required": error="оновіть агент на ПК отримувача й повторіть передачу"; break;
+                    case "legacy-unsupported": error="оновіть агент отримувача для передачі папок і кількох файлів"; break;
+                    case "invalid-name": error="перевірте назви у папці, до 120 символів кожна"; break;
+                    case "unsafe-path": error="оберіть оригінал файлу або папки без перенаправлення"; break;
+                    case "too-many-files": error="розділіть вкладення на частини до 4096 файлів і папок"; break;
+                    case "manifest-too-large": error="список файлів завеликий, надішліть папку частинами"; break;
+                    case "invalid-attachment": error="не вдалося перевірити вкладення, додайте його знову"; break;
+                    case "invalid-receipt": error="агент отримувача надіслав некоректне підтвердження"; break;
+                    case "remote-conflict": error="дані попередньої передачі відрізняються, надішліть файл заново"; break;
+                    case "remote-rejected": error="ПК отримувача відхилив вкладення"; break;
+                    case "remote-space": error="на ПК отримувача бракує місця"; break;
+                    case "remote-integrity": error=state=="pending" ? "контрольна сума не збіглася, повторюємо" : "контрольна сума не збіглася"; break;
+                    case "source-changed": error="оригінал змінився, додайте його знову"; break;
+                    case "local-source-io": error="перевірте доступ до оригіналу файлу"; break;
+                    case "local-busy": error="очікуємо завершення інших передач"; break;
+                    case "no-receipt": error="немає підтвердження від отримувача"; break;
+                    case "interrupted": error="передача перервалася"; break;
+                    case "tls-rejected": case "binding-changed": error="перевірте підключення та ключ отримувача"; break;
+                    case "cancelled": error="передачу скасовано"; break;
                     case "peer-offline": error="ПК поза мережею"; break;
                     case "peer-untrusted": error="перевірте прив’язку ПК"; break;
                     case "remote-save-io": error="на ПК не вдалося зберегти файл"; break;
@@ -1734,6 +1753,7 @@ namespace OfficeChat {
                     case "remote-busy": error="ПК отримувача зайнятий"; break;
                     case "connection-lost": error="з’єднання перервано"; break;
                     case "connect-failed": error="немає з’єднання з ПК"; break;
+                    default: error="перевірте стан передачі в діагностиці"; break;
                 }
                 label+=" · "+error;
             }

@@ -1196,6 +1196,11 @@ function Test-ChatSavedLeaf($Original,$Leaf,[bool]$Directory) {
     $Leaf -cmatch ('\A'+[regex]::Escape($stem)+' \([1-9][0-9]{0,2}\)'+[regex]::Escape($ext)+'\z')
 }
 
+function Test-ChatTransferName([string]$Name) {
+    # Reserve internal stage names and DOS short aliases, not every literal tilde.
+    (Test-ChatAttachmentName $Name) -and $Name -notmatch '^(?:\.lf-|[^.]{1,6}~[0-9]+(?:\.|$))'
+}
+
 function Get-ChatReceivedItemPath($Message,[int]$Index) {
     if ($Message.id -cnotmatch $chatUuid -or $Message.attachments -isnot [array] -or
         $Index -lt 0 -or $Index -ge $Message.attachments.Count) { return }
@@ -1204,7 +1209,7 @@ function Get-ChatReceivedItemPath($Message,[int]$Index) {
         $parent = $null
         $names = @{}
         foreach ($item in $Message.attachments) {
-            if (!(Test-ChatAttachmentName $item.name) -or $item.name -match '^\.lf-|~' -or
+            if (!(Test-ChatTransferName $item.name) -or
                 $names.ContainsKey($item.name) -or $item.directory -isnot [bool] -or
                 ($item.size -isnot [int] -and $item.size -isnot [long]) -or $item.size -lt 0 -or
                 $item.path -isnot [string] -or [IO.Path]::GetFullPath($item.path) -cne $item.path) { return }
@@ -1767,7 +1772,7 @@ function Receive-ChatRetryRequests($Root,$Context,$Now) {
                     $target.started = 0L
                     $target.retry = 0L
                     $target.state = 'pending'
-                    foreach ($field in 'text_error','file_error','file_phase','file_bytes','bytes_per_second') { $target.PSObject.Properties.Remove($field) }
+                    foreach ($field in 'text_error','file_error','file_phase','file_bytes','bytes_per_second','file_retries','integrity_retried') { $target.PSObject.Properties.Remove($field) }
                     if ($msg.sources) { $target | Add-Member NoteProperty file_phase 'waiting' -Force }
                     Write-ChatObject $journal $record
                 }
@@ -1782,7 +1787,7 @@ function New-ChatSourceReferences($Root,$Selection) {
     $reserved = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($item in $Selection) {
-        if (!(Test-ChatAttachmentName $item.Name)) { throw 'Invalid attachment name' }
+        if (!(Test-ChatTransferName $item.Name)) { throw 'Перейменуйте вкладення. Використайте звичайну назву до 120 символів.' }
         [void]$reserved.Add($item.Name)
     }
     $mailbox = [IO.Path]::GetFullPath($Root).TrimEnd('\') + '\'
@@ -1793,14 +1798,17 @@ function New-ChatSourceReferences($Root,$Selection) {
             $path -match '(?:^|\\)[^\\]*[. ](?:\\|$)' -or
             !$paths.Add($path) -or
             $item.Kind -cnotin 'file','folder' -or
-            $mailbox.StartsWith(($path.TrimEnd('\')+'\'),[StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid attachment source' }
+            $mailbox.StartsWith(($path.TrimEnd('\')+'\'),[StringComparison]::OrdinalIgnoreCase)) { throw 'Перевірте шлях до вкладення. Не додавайте той самий файл двічі або папку з даними чату.' }
         if ($path.StartsWith($mailbox,[StringComparison]::OrdinalIgnoreCase)) {
             Initialize-ChatPeerWire
-            if ($item.Kind -ceq 'file' -and $path.EndsWith('.gif',[StringComparison]::Ordinal) -and
-                ![IO.Path]::GetFileName($path).StartsWith('GIF-',[StringComparison]::Ordinal)) {
-                $path = [CodexLan.PeerWireV1]::PinPickerGif($Root,$path)
-            }
-            [CodexLan.PeerWireV1]::CheckClipboardSource($Root,$path,($item.Kind -ceq 'folder'))
+            try {
+                if ($item.Kind -ceq 'file' -and $path.EndsWith('.gif',[StringComparison]::Ordinal) -and
+                    [IO.Path]::GetDirectoryName($path) -ieq (Join-Path $Root 'clipboard-images') -and
+                    ![IO.Path]::GetFileName($path).StartsWith('GIF-',[StringComparison]::Ordinal)) {
+                    $path = [CodexLan.PeerWireV1]::PinPickerGif($Root,$path)
+                }
+                [CodexLan.PeerWireV1]::CheckClipboardSource($Root,$path,($item.Kind -ceq 'folder'))
+            } catch { throw 'Не вдалося перевірити копію зображення. Додайте оригінал ще раз.' }
         }
         # Reserve explicit names before allocating aliases so selecting an actual
         # "report (2).txt" never changes its name according to selection order.
@@ -1846,7 +1854,7 @@ function Write-ChatSourceManifest($Root,$Message,$Digest) {
         if ($entry.root -and ($entry.root.mtime -ne $info.LastWriteTimeUtc.Ticks -or $entry.root.size -ne $size -or
             ($entry.root.Kind -ceq 'folder') -ne $dir)) { throw 'Attachment source changed' }
         if ($entry.name.Length -gt 1024 -or $entry.name.Split('/').Count -gt 32 -or
-            [IO.Path]::GetFileName($entry.name) -match '^\.lf-|~' -or !(Test-ChatAttachmentName ([IO.Path]::GetFileName($entry.name))) -or $names.ContainsKey($entry.name)) {
+            !(Test-ChatTransferName ([IO.Path]::GetFileName($entry.name))) -or $names.ContainsKey($entry.name)) {
             throw 'Invalid or duplicate attachment name'
         }
         $names[$entry.name] = $true
@@ -1861,7 +1869,7 @@ function Write-ChatSourceManifest($Root,$Message,$Digest) {
         }
     }
     $json = ConvertTo-Json -InputObject $entries.ToArray() -Depth 4 -Compress
-    if ($json.Length -gt 2MB) { throw 'Attachment manifest too large' }
+    if ($chatUtf8.GetByteCount($json) -gt 2MB) { throw 'Attachment manifest too large' }
     $result = [ordered]@{digest=$Digest;total=$total;root_sizes=@(foreach ($s in $Message.sources) { $rootBytes[$s.Name] });manifest=$json}
     $path = Join-Path $Root "attempts/$($Message.id).manifest"
     $bytes = $chatUtf8.GetBytes((ConvertTo-Json $result -Compress))
@@ -1907,7 +1915,16 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
     $prep = $Context.ManifestJobs[$id]
     if ($prep -and $prep.Task.IsCompleted) {
         try { $null = $prep.Shell.EndInvoke($prep.Task) }
-        catch { $prepError = 'source-changed' }
+        catch {
+            $prepError = switch ($_.Exception.GetBaseException().Message) {
+                'Attachment source changed' { 'source-changed' }
+                'Invalid or duplicate attachment name' { 'invalid-name' }
+                'Attachment contains too many entries' { 'too-many-files' }
+                'Attachment manifest too large' { 'manifest-too-large' }
+                'Reparse path rejected' { 'unsafe-path' }
+                default { 'local-source-io' }
+            }
+        }
         finally { $prep.Shell.Dispose(); $Context.ManifestJobs.Remove($id) }
     }
     $changed = $false
@@ -1955,6 +1972,8 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
                     } catch { $ps.Dispose(); throw }
                 }
             } elseif ($Context.Peer -and $Context.Online.ContainsKey($t.id) -and $Now -ge $t.retry -and $Context.TransferJobs.Count -lt $sendLimit) {
+                # Serialize batches for a single PC, keep different PCs parallel.
+                if ($Context.TransferJobs.Keys -like "*.$($t.id)") { continue }
                 if (!$manifest) { $manifest = Read-ChatObject $manifestPath 32MB }
                 if ($manifest.digest -cne $Record.digest) { throw 'Attachment manifest changed' }
                 if ($manifest.root_sizes -is [array] -and $manifest.root_sizes.Count -eq $Record.items.Count) {
@@ -1968,14 +1987,29 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
                 $Context.TransferJobs[$key] = $Context.Peer.StartFile2($t.id,$id,$manifest.manifest,$Message.text)
             } else { $t.file_phase = 'waiting' }
         } catch {
-            $why = if ($prepError) {$prepError} elseif ($revoked) {'binding-changed'} else {'no-receipt'}
+            $phase = $t.file_phase
+            $why = if ($prepError) {$prepError} elseif ($revoked) {'binding-changed'}
+                elseif ($_.Exception.Message -eq 'Invalid receipt') {'invalid-receipt'}
+                elseif ($_.Exception.Message -eq 'Attachment manifest changed') {'invalid-attachment'}
+                else {'no-receipt'}
             for ($ex = $_.Exception; $ex; $ex = $ex.InnerException) {
                 if ($ex.Data['ChatFileReason']) { $why = [string]$ex.Data['ChatFileReason']; break }
             }
+            $transient = $why -in 'connect-failed','no-receipt','interrupted','local-busy','remote-busy','connection-lost'
+            # The receiver truncates a bad partial prefix. Retry the same UUID once,
+            # never mark complete until it acknowledges the verified full file.
+            $recoverPrefix = $why -eq 'remote-integrity' -and !$t.integrity_retried
             if ($cancel) { $t.state = 'cancelled'; $t.file_phase = 'cancelled' }
-            elseif ($why -in 'connect-failed','no-receipt','interrupted','local-busy','remote-busy','connection-lost' -and !$revoked -and !$prepError) {
-                $t.retry = $Now + 10; $t.file_phase = 'waiting'
+            elseif (($transient -or $recoverPrefix) -and !$revoked -and !$prepError) {
+                if ($recoverPrefix) { $t | Add-Member NoteProperty integrity_retried $true -Force }
+                $attempt = [Math]::Min(5,1+[int]$t.file_retries)
+                $t | Add-Member NoteProperty file_retries $attempt -Force
+                $t.retry = $Now + (1 -shl $attempt) + (Get-Random -Maximum 3)
+                $t.file_phase = 'waiting'
             } else { $t.state = 'failed'; $t.file_phase = 'failed' }
+            if (!$cancel -and ($t.state -eq 'failed' -or $t.file_retries -le 2)) {
+                Write-ChatDiagnosticLog $Context "FILE2 id=$id peer=$($t.id) phase=$phase reason=$why state=$($t.state)"
+            }
             $t | Add-Member NoteProperty file_error $why -Force
             $t | Add-Member NoteProperty bytes_per_second 0.0 -Force
         }
@@ -1995,6 +2029,23 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
 
 function Send-ChatOutbox($Root,$Context) {
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    # A removed envelope must not leave a completed job holding a peer slot.
+    if (!$Context.TransferJobs) { $Context.TransferJobs=@{} }
+    if (!$Context.ManifestJobs) { $Context.ManifestJobs=@{} }
+    foreach ($key in @($Context.TransferJobs.Keys)) {
+        $finished=$Context.TransferJobs[$key]
+        if ($finished.IsCompleted -and ![IO.File]::Exists([IO.Path]::Combine($Root,'outbox',$key.Split('.')[0]+'.json'))) {
+            $null=$finished.Exception
+            $Context.TransferJobs.Remove($key)
+        }
+    }
+    foreach ($jobId in @($Context.ManifestJobs.Keys)) {
+        $prep=$Context.ManifestJobs[$jobId]
+        if ($prep.Task.IsCompleted -and ![IO.File]::Exists([IO.Path]::Combine($Root,'outbox',$jobId+'.json'))) {
+            $prep.Shell.Dispose()
+            $Context.ManifestJobs.Remove($jobId)
+        }
+    }
     Update-ChatFileProgress $Root $Context
     Receive-ChatRetryRequests $Root $Context $now
     foreach ($path in [IO.Directory]::EnumerateFiles((Join-Path $Root 'outbox'),'*.json')) {
@@ -2037,7 +2088,12 @@ function Send-ChatOutbox($Root,$Context) {
                 Write-ChatObject $journal $record
             }
         } catch {
+            # A transient sharing violation during atomic journal replacement does
+            # not invalidate the envelope. Keep it for the next scan.
+            $cause=$_.Exception.GetBaseException()
+            if ($cause -is [IO.IOException] -and $cause.HResult.ToString('X8') -in '80070020','80070021') { continue }
             if (-not [IO.File]::Exists($failed)) { [IO.File]::Move($path,$failed) }
+            if ($id -cmatch $chatUuid) { Write-ChatDiagnosticLog $Context "Outbox id=$id rejected during validation ($($cause.GetType().Name))" }
             continue
         }
         # A writer can publish a journal after this cycle began. Evaluate its
@@ -2094,6 +2150,47 @@ function Send-ChatOutbox($Root,$Context) {
             if ($msg.sources) {
                 [IO.File]::Delete((Join-Path $Root "attempts/$id.manifest"))
             } elseif ($null -ne $msg.attachment) { [IO.File]::Delete((Join-Path $Root "outgoing-attachments/$id.bin")) }
+        }
+    }
+}
+
+function Wait-ChatTransportCycle($Root,$Context,$Stop,$EndpointPath) {
+    # Only dispatch ready queue work between roster polls. Even if a watcher
+    # misses a rename, the full poll remains due at its original deadline.
+    $idle=[Diagnostics.Stopwatch]::StartNew()
+    $peer=$Context.Peer
+    $fast=$peer.OutboxReady -is [Threading.WaitHandle]
+    $handled=[Collections.Generic.HashSet[Threading.WaitHandle]]::new()
+    while ($idle.ElapsedMilliseconds -lt 1500) {
+        $wake=[Collections.Generic.List[Threading.WaitHandle]]::new()
+        $wake.Add($Stop)
+        $wake.Add($peer.StatsReady)
+        if ($fast) {
+            $wake.Add($peer.OutboxReady)
+            foreach ($job in $Context.ManifestJobs.Values) {
+                $handle=[CodexLan.PeerWireV1]::CompletionHandle($job.Task)
+                if (!$handled.Contains($handle)) { $wake.Add($handle) }
+            }
+            foreach ($task in $Context.TransferJobs.Values) {
+                $handle=[CodexLan.PeerWireV1]::CompletionHandle($task)
+                if (!$handled.Contains($handle)) { $wake.Add($handle) }
+            }
+        }
+        $ms=[Math]::Max(0,1500-[int]$idle.ElapsedMilliseconds)
+        $eventIndex=[Threading.WaitHandle]::WaitAny($wake.ToArray(),$ms)
+        if ($eventIndex -eq 0 -or $eventIndex -eq [Threading.WaitHandle]::WaitTimeout) { break }
+        if ($eventIndex -eq 1) {
+            if ($Stop.WaitOne(180) -or $idle.ElapsedMilliseconds -ge 1400) { break }
+            try { Publish-ChatRoster $Root $Context $EndpointPath } catch { break }
+            if ($Stop.WaitOne(200)) { break }
+        } else {
+            if ($Stop.WaitOne(35)) { break }
+            # Do not spin on a completed task whose queue file is no longer present.
+            if ($eventIndex -ge 3) { [void]$handled.Add($wake[$eventIndex]) }
+            try {
+                Sync-ChatTrust $Root $Context
+                Send-ChatOutbox $Root $Context
+            } catch { break }
         }
     }
 }
@@ -2380,8 +2477,7 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                         try { Invoke-ChatCycle $root $endpoint $ctx } catch {
                             if ($stop.WaitOne(1000)) { break }
                         }
-                        # Only wake the roster on changed data. Keep outbox, trust and
-                        # diagnostic work on their usual cadence even under heavy traffic.
+                        # Legacy transports do not expose readiness handles.
                         if (!$ctx.Peer -or $ctx.Peer.StatsReady -isnot [Threading.WaitHandle]) {
                             if ($ctx.Peer -and $ctx.Peer.PSObject.Methods['SetAiStats']) {
                                 $ctx.Peer.SetAiStats([string]$transport.AiStats)
@@ -2389,15 +2485,7 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                             [void]$stop.WaitOne(1500)
                             continue
                         }
-                        $wake=[Threading.WaitHandle[]]@($stop,$ctx.Peer.StatsReady)
-                        $idle=[Diagnostics.Stopwatch]::StartNew()
-                        while ($idle.ElapsedMilliseconds -lt 1500) {
-                            $ms=[Math]::Max(0,1500-[int]$idle.ElapsedMilliseconds)
-                            if ([Threading.WaitHandle]::WaitAny($wake,$ms) -ne 1) { break }
-                            if ($stop.WaitOne(180) -or $idle.ElapsedMilliseconds -ge 1400) { break }
-                            try { Publish-ChatRoster $root $ctx $endpoint } catch { break }
-                            if ($stop.WaitOne(200)) { break }
-                        }
+                        try { Wait-ChatTransportCycle $root $ctx $stop $endpoint } catch { [void]$stop.WaitOne(1500) }
                     }
                 } finally {
                     foreach ($prep in $ctx.ManifestJobs.Values) { $prep.Shell.Stop(); $prep.Shell.Dispose() }

@@ -174,6 +174,20 @@ try {
         Check ($clock.Elapsed.TotalSeconds -ge 27 -and $clock.Elapsed.TotalSeconds -lt 36) '30 second idle disconnect'
         Check (!(Test-Path "$root\b\inbox\$rawId.json") -and !(Test-Path "$folder\raw")) 'Idle transfer published'
     }
+    Raw-Offer 0 {
+        Check (($read.Invoke($null,@($tls)) -join '|') -ceq 'READY') 'No READY for empty file'
+        Check (($read.Invoke($null,@($tls)) -join '|') -ceq 'OFFSET|0') 'No empty offset'
+        # Make final staging cleanup fail without changing the published payload.
+        $extra="$folder\.lf-$rawId\keep"
+        [IO.File]::WriteAllText($extra,'fixture')
+        $sha=[Text.Encoding]::ASCII.GetBytes('SHA|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')
+        $tls.WriteByte(0)
+        $tls.WriteByte($sha.Length)
+        $tls.Write($sha,0,$sha.Length)
+        Check (($read.Invoke($null,@($tls)) -join '|') -ceq 'STORED') 'No empty file storage'
+        Check (($read.Invoke($null,@($tls)) -join '|') -ceq "ACK|$rawId") 'Cleanup hid successful publication'
+        Check ([IO.File]::Exists("$root\b\inbox\$rawId.json") -and [IO.File]::Exists($extra)) 'Receipt or foreign file lost'
+    }
     'PASS FILE2 103 MiB, atomic trees, SHA, cancelled prefix integrity, concurrent text, receipts and collisions'
 } finally {
     Stop-ChatPeerRuntime $a

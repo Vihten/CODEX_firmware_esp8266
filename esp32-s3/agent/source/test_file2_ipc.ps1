@@ -39,6 +39,8 @@ try {
     $sources = @(New-ChatSourceReferences $MailboxRoot $selection)
     Reject { New-ChatSourceReferences $MailboxRoot ($selection + @{Path=$tree;Name='FOLDER.EXT';Kind='folder'}) }
     Reject { New-ChatSourceReferences $MailboxRoot @(@{Path=$tree;Name='bad.';Kind='folder'}) }
+    Reject { New-ChatSourceReferences $MailboxRoot @(@{Path=$tree;Name='REPORT~1.TXT';Kind='folder'}) }
+    Reject { New-ChatSourceReferences $MailboxRoot @(@{Path=$tree;Name='.lf-stage';Kind='folder'}) }
 
     $duplicates = @(foreach ($row in @(@('one','report.txt'),@('two','Report.txt'),@('three','report (2).txt'))) {
         $dir = Join-Path $fixture $row[0]
@@ -93,6 +95,35 @@ try {
     Check (@((Get-WpfDelivery $id).targets | Where-Object state -ne 'delivered').Count -eq 0) 'Retry did not finish all targets'
     Check ((Get-Item -LiteralPath $source).Length -eq 103MB) 'Original file changed'
     Check (![IO.File]::Exists($outbox)) 'Completed queue envelope retained'
+
+    # A peer can reject a corrupt partial prefix after resetting its staging file.
+    # Reuse that transfer ID once. A second integrity error must remain visible.
+    $id=[guid]::NewGuid().ToString()
+    $dest=$ids[0]
+    $message=@{id=$id;text='';recipient_ids=@($dest);sources=$sources} | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+    $journal=Join-Path $MailboxRoot "deliveries/$id.json"
+    $record=New-ChatDelivery $context $message $false
+    Write-ChatSourceManifest $MailboxRoot $message $record.digest
+    $context.TransferJobs["other.$dest"]=[Threading.Tasks.TaskCompletionSource[string]]::new().Task
+    Update-ChatReferenceDelivery $MailboxRoot $context $message $record $journal 100
+    Check (!$context.TransferJobs.ContainsKey("$id.$dest")) 'Concurrent batches for the same PC'
+    $context.TransferJobs["other.$dest"]=[Threading.Tasks.Task]::FromResult('done')
+    Send-ChatOutbox $MailboxRoot $context
+    Check (!$context.TransferJobs.ContainsKey("other.$dest")) 'A missing queue entry kept a completed peer slot'
+    foreach ($now in 100L,110L) {
+        Update-ChatReferenceDelivery $MailboxRoot $context $message $record $journal $now
+        Check $context.TransferJobs.ContainsKey("$id.$dest") 'Lost transfer slot'
+        $error1=[IO.IOException]::new('test')
+        $error1.Data['ChatFileReason']='remote-integrity'
+        $tasks[$dest].SetException($error1)
+        Update-ChatReferenceDelivery $MailboxRoot $context $message $record $journal $now
+        $t=$record.targets[0]
+        if ($now -eq 100) {
+            Check ($t.state -eq 'pending' -and $t.retry -ge 102 -and $t.retry -le 104) 'Invalid retry delay'
+        } else {
+            Check ($t.state -eq 'failed' -and $t.file_error -eq 'remote-integrity') 'Repeated bad data was not stopped'
+        }
+    }
 
     $chat = Join-Path $downloads 'Офісний чат'
     $batch = Join-Path $chat "Transfer $id (2)"

@@ -12,6 +12,19 @@ function Action([string]$name,[string[]]$parameters=@()) {
 function Check($condition,$message) { if (!$condition) { throw $message } }
 try {
     Initialize-ChatMailbox $MailboxRoot
+    & {
+        $endpointFile=Join-Path $fixture 'controller-endpoint.json'
+        function Get-WpfControllerEndpoint { Get-ChatEndpoint $endpointFile }
+        Check (!(Invoke-WpfChatAction 'board-url' | ConvertFrom-Json).ok) 'Missing controller accepted'
+        foreach ($port in 80,8080) {
+            $ip=if ($port -eq 80) {'192.168.1.20'} else {'192.168.1.30'}
+            Write-ChatObject $endpointFile @{Host=$ip;HttpPort=$port;Device='AABBCC';Account='53197668'}
+            $page=Action 'board-url'
+            Check ($page.url -ceq "http://${ip}:$port/" -and @($page.psobject.Properties).Count -eq 1) 'Unexpected board URL or fields'
+        }
+        Write-ChatObject $endpointFile @{Host='other.invalid';HttpPort=80;Device='AABBCC';Account='53197668'}
+        Check (!(Invoke-WpfChatAction 'board-url' | ConvertFrom-Json).ok) 'Invalid host accepted'
+    }
     $peer = @{id='ABCD1234';name='Alex';fingerprint=('A'*64);online=$true;trusted=$true}
     $other = @{id='1234ABCD';name='Alex';fingerprint=('B'*64);online=$false;trusted=$true}
     $roster = @{self_id='FFFFFFFF';self_name='Me';self_fingerprint=('C'*64);agents=@($peer,$other);candidates=@()}

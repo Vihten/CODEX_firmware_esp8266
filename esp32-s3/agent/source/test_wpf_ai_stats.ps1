@@ -66,6 +66,8 @@ try {
     $window.UpdateLayout()
     $button=Control $window 'AiStatsButton'
     Check ($button.IsVisible) 'Stats missing'
+    $boardPage=Control $window 'BoardPageLink'
+    Check ($boardPage.IsVisible -and $boardPage.IsEnabled -and $boardPage.IsTabStop) 'Board link missing from office'
     $offline=@(Invoke-Composer AiUsers | Where-Object Id -eq '00000005')[0]
     Check ($offline.SavedCodex -and $offline.LimitCodex -eq -1 -and $offline.LimitClaude -eq -1) 'Offline stats revived limits'
     Capture $window.Content 'office.png'
@@ -92,6 +94,7 @@ try {
     Invoke-Composer ApplyComposerRoster @((Data $roster))
     $window.Width=520
     $window.UpdateLayout()
+    Check ($boardPage.IsVisible -and $boardPage.ActualWidth -ge 120) 'Board link clipped'
     Capture $window.Content 'narrow.png'
     Click $button
     Check ((Control $popup.Child 'AiLimit1').Text -ceq '—') 'Stale limits'

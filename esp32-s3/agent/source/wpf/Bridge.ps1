@@ -1078,7 +1078,7 @@ function Invoke-WpfChatAction {
         $arity = @{'composer-roster'=0;'composer-load'=0;'composer-clear'=0;'composer-save'=1;'composer-send'=1
             ConversationSnapshot=0;ConversationChanges=1;ConversationEnsure=1;'composer-recover-id'=1;'composer-delivery'=1;'composer-recover'=0;'composer-retry'=2;'composer-cancel'=2;ItemPath=2;ImagePreviewPath=2;IncomingProgress=0;Journal=0;InboxNext=0;InboxShown=1
             MarkRead=1;UnreadCount=0;Reply=2;FilePath=1;peers=0;approve=5;'replace-peer'=6;diagnostic=2;probe=1;TypingStart=2;TypingSnapshot=2
-            'update-status'=0;'update-check'=0;restart=0;'board-pair'=0
+            'update-status'=0;'update-check'=0;restart=0;'board-pair'=0;'board-url'=0
             'giphy-owner'=0;'giphy-save'=1;'giphy-clear'=0;'giphy-refresh'=0}
         if (!$arity.ContainsKey($Action) -or $Arguments.Count -ne $arity[$Action]) { throw 'Некоректна команда або аргументи.' }
         $first = $null; $second = $null
@@ -1246,6 +1246,7 @@ function Invoke-WpfChatAction {
             }
             'diagnostic' { $data = Get-WpfDiagnostic $first $second $false }
             'probe' { $data = Get-WpfDiagnostic $first $null $true }
+            'board-url' { $data = @{url=(Get-WpfControllerEndpoint).Base + '/'} }
             'board-pair' {
                 $endpoint = Get-WpfControllerEndpoint
                 $sha = [Security.Cryptography.SHA256]::Create()

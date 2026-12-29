@@ -1,8 +1,10 @@
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Media;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -12,6 +14,33 @@ using System.Windows.Input;
 namespace OfficeChat {
     partial class ChatApp {
         const string BoardSettingsTitle="Параметри табло";
+
+        Button BuildBoardPageLink() {
+            var link=ComposerLink("Сторінка табло",delegate {});
+            ComposerId(link,"BoardPageLink");
+            link.ToolTip="Відкрити вебсторінку табло у браузері";
+            link.ContentTemplate=ComposerActionFace("M14 4 H20 V10 M20 4 L10 14 M10 5 H4 V20 H19 V14");
+            link.FontSize=13;
+            link.MinHeight=30;
+            link.Margin=new Thickness(0,3,0,0);
+            link.Click+=async delegate {
+                if (!link.IsEnabled) return;
+                link.IsEnabled=false;
+                string error="Адреса табло ще невідома. Перевірте підключення в меню «Мережа і діагностика».";
+                try {
+                    var data=await ComposerWork(delegate {return Call("board-url");});
+                    var url=new Uri(Detail(data,"url"),UriKind.Absolute);
+                    if (url.Scheme!=Uri.UriSchemeHttp || url.HostNameType!=UriHostNameType.IPv4 ||
+                        url.UserInfo.Length!=0 || url.PathAndQuery!="/" || url.Fragment.Length!=0)
+                        throw new UriFormatException();
+                    error="Не вдалося відкрити браузер. Адреса табло — "+url.AbsoluteUri;
+                    await Task.Run(delegate {Process.Start(new ProcessStartInfo(url.AbsoluteUri){UseShellExecute=true});});
+                } catch (Exception) {
+                    if (link.IsVisible) MessageBox.Show(Window.GetWindow(link),error,"Офісний чат");
+                } finally { link.IsEnabled=true; }
+            };
+            return link;
+        }
 
         string defaultBoardSound="note";
         string BoardSound="note";

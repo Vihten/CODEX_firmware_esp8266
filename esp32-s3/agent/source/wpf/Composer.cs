@@ -551,6 +551,7 @@ namespace OfficeChat {
             DockPanel.SetDock(soundButton,Dock.Right);
             boardRow.Children.Add(soundButton);
             boardRow.Children.Add(quick);
+            destinations.Children.Add(BuildBoardPageLink());
             KeyboardNavigation.SetTabIndex(composerAll,0);
             KeyboardNavigation.SetTabIndex(composerBoardTop,1);
             KeyboardNavigation.SetTabIndex(soundButton,2);

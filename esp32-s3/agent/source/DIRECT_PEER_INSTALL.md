@@ -22,8 +22,14 @@
 вхідні повідомлення та AirDrop можуть бути недоступні. Для керованого
 середовища можна виконати install_codex_lan_agent.cmd -SkipPeerFirewall.
 
-Автооновлення не змінює брандмауер. Якщо табло бачить ПК, а чат не бачить
-колег, запустіть configure_peer_firewall.cmd з розпакованого архіву.
+Після успішного автооновлення агент запускає чат і один раз перевіряє
+правила брандмауера. Якщо правил бракує, Windows попросить підтвердити
+дію Windows PowerShell. Відмова не скасовує оновлення. Повторного запиту
+для тієї самої версії не буде. Результат записується до agent.log.
+Параметр -SkipPeerFirewall вимикає перевірку й для наступних автооновлень
+до ручного встановлення без цього параметра.
+
+Для повторної спроби запустіть configure_peer_firewall.cmd з розпакованого архіву.
 Перевірте «Мережа і діагностика» → «Стан зв’язку». Правила не відкривають
 загальнодоступні мережі, не прибирають заборон і не змінюють профіль мережі.
 Якщо діє корпоративна заборона або мережа визначена як Public, зверніться до
@@ -31,11 +37,12 @@
 
 ## For PCs updated from the controller web page
 
-Extract the matching agent bootstrap and run the following from its folder:
+After a successful update, the signed restart helper checks the rules automatically.
+To retry after a refusal, run the following from the extracted bootstrap folder:
 
     .\configure_peer_firewall.cmd
 
-Run this on each participating PC that should accept incoming peer traffic.
+Only the affected PC needs a manual retry.
 The helper can run directly from the extracted folder. Running the manual
 installer again is unnecessary. Administrative privileges apply to firewall
 changes. Normal agent operation and peer chat run as the signed-in user.
@@ -64,4 +71,5 @@ The editable source has a separate agent_chat_peer.ps1 beside
 agent_chat_ipc.ps1. Keep both when running directly from source. The release
 builder and source installer embed the peer functions into agent_chat_ipc.ps1
 for installed use. The existing signed web updater still verifies exactly ten
-files. Firewall setup runs only during interactive setup or explicit repair.
+files. The restart helper embeds the same firewall code as manual setup.
+The regular worker, chat and sign-in launch never request elevation.

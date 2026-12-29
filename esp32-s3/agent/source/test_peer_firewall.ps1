@@ -30,6 +30,11 @@ foreach ($protocol in @('TCP','UDP')) {
         throw "Unexpected $protocol firewall policy"
     }
 }
+$rules['LEDForge.DirectPeerChat.TCP.4215'].Action = 'Block'
+try { & $scriptPath -Action Enable; throw 'Block converted to Allow' }
+catch { if ($_.Exception.Message -notlike 'Refusing to replace*') { throw } }
+if ($rules['LEDForge.DirectPeerChat.TCP.4215'].Action -ne 'Block') {throw 'Block was modified'}
+$rules['LEDForge.DirectPeerChat.TCP.4215'].Action = 'Allow'
 & $scriptPath -Action Remove
 & $scriptPath -Action Remove
 if ($rules.Count) { throw 'Removal failed' }

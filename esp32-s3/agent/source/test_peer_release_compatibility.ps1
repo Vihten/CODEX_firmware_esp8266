@@ -20,7 +20,7 @@ try {
     $names = @(Get-AgentCodeFiles)
     foreach ($name in $names) { [IO.File]::WriteAllText((Join-Path $source $name),"# isolated test fixture") }
     [IO.File]::WriteAllText((Join-Path $source 'agent-version.txt'),'1')
-    foreach ($name in @('agent_update.ps1','agent_metadata.ps1','agent_chat_package.ps1',
+    foreach ($name in @('agent_update.ps1','agent_update_restart.ps1','agent_metadata.ps1','agent_chat_package.ps1',
         'install_codex_lan_agent.ps1','install_codex_lan_agent.cmd','update_codex_lan_agent.ps1',
         'update_codex_lan_agent.cmd','controller_rebind.ps1','rebind_to_s3.ps1','rebind_to_s3.cmd',
         'start_codex_lan_agent.cmd','uninstall_codex_lan_agent.ps1','uninstall_codex_lan_agent.cmd',

@@ -6,8 +6,10 @@ Manual setup and repair check the Office Chat inbound rules and prompt for
 Windows administrator approval only if they need to be created or repaired.
 Only UDP 4214 and TCP 4215 for Windows PowerShell on Private/Domain local
 subnets are enabled. Public profiles and existing block rules are untouched.
-Background updates never prompt. For a previously installed PC, extract the
-current archive and run configure_peer_firewall.cmd to check or repair access.
+A committed automatic update checks the rules after relaunch. If needed,
+Windows asks for permission once per version. Declining does not roll back
+the update. To retry manually, run configure_peer_firewall.cmd from the archive.
+Install with -SkipPeerFirewall to opt out until the next regular manual install.
 See DIRECT_PEER_INSTALL.md for opt-out, diagnostics and removal.
 
 PAIRED-ACCOUNT LIMITS (LFA3)

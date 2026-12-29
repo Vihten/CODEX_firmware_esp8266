@@ -1,5 +1,5 @@
-[CmdletBinding(SupportsShouldProcess)]
-param([Parameter(Mandatory)][ValidateSet('Enable','Remove','Setup')][string]$Action)
+﻿[CmdletBinding(SupportsShouldProcess)]
+param([Parameter(Mandatory)][ValidateSet('Enable','Remove','Setup')][string]$Action, [switch]$AfterUpdate)
 
 $ErrorActionPreference = 'Stop'
 function Get-OfficeFirewallState {
@@ -44,6 +44,9 @@ foreach ($protocol in $ports.Keys) {
     $name = 'LEDForge.DirectPeerChat.' + $protocol + '.' + $port
     $existing = Get-NetFirewallRule -Name $name -PolicyStore PersistentStore -ErrorAction SilentlyContinue
     if ($existing -and $existing.Group -cne $group) { throw ('Rule name belongs to another group: ' + $name) }
+    if ($existing -and ([string]$existing.Action -ne 'Allow' -or [string]$existing.Direction -ne 'Inbound')) {
+        throw ('Refusing to replace a block or outbound rule: ' + $name)
+    }
     $owned[$name] = $existing
 }
 foreach ($protocol in $ports.Keys) {
@@ -73,6 +76,26 @@ if (!$PSCmdlet.ShouldProcess('Office Chat (local subnet, Private/Domain, UDP 421
 $state = Get-OfficeFirewallState
 if (!$state.Ready) {
     Write-Host 'Windows will ask to allow Office Chat inbound UDP 4214 and TCP 4215 (Windows PowerShell, local subnet, Private/Domain only).'
+    if ($AfterUpdate) {
+        # The update handoff runs without a console. Explain why a Windows
+        # PowerShell consent prompt is about to appear without blocking chat.
+        $notice = $null
+        try {
+            Add-Type -AssemblyName System.Windows.Forms
+            $notice = [Windows.Forms.NotifyIcon]::new()
+            $notice.Icon = [Drawing.SystemIcons]::Information
+            $notice.Text = 'Офісний чат'
+            $notice.Visible = $true
+            $notice.ShowBalloonTip(4500,'Офісний чат · Брандмауер',
+                'Для чату й AirDrop Windows попросить дозволити PowerShell налаштувати UDP 4214 і TCP 4215 у локальній мережі.',
+                [Windows.Forms.ToolTipIcon]::Info)
+            Start-Sleep -Seconds 5
+        } catch { } finally { if ($notice) { $notice.Dispose() } }
+        # A concurrent installer or domain policy might have changed the rules.
+        $state = Get-OfficeFirewallState
+    }
+}
+if (!$state.Ready) {
     # Only the constant script block above is passed to Windows PowerShell.
     # No command line arguments, user paths, agent names or downloads are interpolated.
     $command = '& { Import-Module (Join-Path $PSHOME ''Modules\NetSecurity\NetSecurity.psd1'') -ErrorAction Stop; & { ' +

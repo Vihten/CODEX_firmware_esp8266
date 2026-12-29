@@ -107,9 +107,13 @@ $recoveryTask = Get-AgentRecoveryTask
 if ($null -ne $recoveryTask) {
     Assert-AgentRecoveryTaskOwner $installDirectory $recoveryTask
 }
-# Manual installation / repair only. Never request elevation on logon, in
-# the worker or during a background update. Keep the old agent running while
-# the user responds to UAC. A refusal must not strand a partial installation.
+# Remember the administrator's opt-out across signed updates. Manual
+# installation without the switch opts back in. Keep the old worker running
+# during the prompt so refusal cannot strand a partial installation.
+$skipPath = Join-Path $installDirectory '.skip-peer-firewall'
+Assert-AgentPlainPath $skipPath
+if ($SkipPeerFirewall) { Write-AgentDurable $skipPath ([byte[]]@(49)) }
+elseif ([IO.File]::Exists($skipPath)) { [IO.File]::Delete($skipPath) }
 $networkWarning = $null
 if (!$SkipPeerFirewall) {
     try {

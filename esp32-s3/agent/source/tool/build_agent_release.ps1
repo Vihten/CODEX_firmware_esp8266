@@ -56,6 +56,21 @@ try {
             [IO.Directory]::Delete($wpfStage)
         }
     }
+    # Keep compatibility with installed updaters' fixed file list. Never
+    # execute an external helper from Downloads during a background update.
+    $restartPath = Join-Path $source 'agent_update_restart.ps1'
+    $firewallPath = Join-Path $source 'configure_peer_firewall.ps1'
+    Assert-AgentPlainPath $restartPath
+    Assert-AgentPlainPath $firewallPath
+    $restart = [IO.File]::ReadAllText($restartPath)
+    $placeholder = "(?m)^    # @embed-configure-peer-firewall@\r?\n    throw 'Firewall setup requires the packaged restart helper'"
+    $matchesFound = [regex]::Matches($restart,$placeholder)
+    if ($matchesFound.Count -ne 1) { throw 'Expected one update firewall placeholder' }
+    $restart = $restart.Replace($matchesFound[0].Value,[IO.File]::ReadAllText($firewallPath))
+    $tokens = $parseErrors = $null
+    [void][Management.Automation.Language.Parser]::ParseInput($restart,[ref]$tokens,[ref]$parseErrors)
+    if ($parseErrors.Count) { throw "Invalid packaged restart helper: $($parseErrors[0].Message)" }
+    $restartBytes = [byte[]]([Text.Encoding]::UTF8.GetPreamble() + [Text.Encoding]::UTF8.GetBytes($restart))
     $zipPath = Join-Path $OutputDirectory 'package.zip'
     $temp = "$zipPath.new"
     Assert-AgentPlainPath $temp
@@ -71,7 +86,7 @@ try {
                 [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$parseErrors)
                 if ($parseErrors.Count) { throw "Invalid release script: $name" }
             }
-            $bytes = if ($name -eq 'agent-version.txt') { [Text.Encoding]::ASCII.GetBytes("$Version`n") } elseif ($name -eq 'agent_chat_ui.ps1') { $uiBytes } elseif ($name -eq 'agent_chat_ipc.ps1') { Get-AgentChatIpcInstallBytes $source } else { [IO.File]::ReadAllBytes($path) }
+            $bytes = if ($name -eq 'agent-version.txt') { [Text.Encoding]::ASCII.GetBytes("$Version`n") } elseif ($name -eq 'agent_update_restart.ps1') { $restartBytes } elseif ($name -eq 'agent_chat_ui.ps1') { $uiBytes } elseif ($name -eq 'agent_chat_ipc.ps1') { Get-AgentChatIpcInstallBytes $source } else { [IO.File]::ReadAllBytes($path) }
             if ($bytes.Length -eq 0 -or [Array]::IndexOf($bytes, [byte]0) -ge 0) { throw "Empty or NUL-containing release source: $name" }
             $total += $bytes.Length
             if ($total -gt 72MB) { throw 'Expanded package exceeds 72MB' }

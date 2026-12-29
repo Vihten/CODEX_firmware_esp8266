@@ -67,6 +67,8 @@ public sealed class PeerWireV1 : IDisposable {
         public int port;
         public string avatar_style, avatar_palette;
         public string contact_utc, agent_version, last_error, widget;
+        public string network_report, visible_peers;
+        public long report_age_ms, view_age_ms;
         public bool? file_capable, file2_capable;
         public bool online, ai_working;
         public string ai_stats = "";
@@ -181,6 +183,8 @@ public sealed class PeerWireV1 : IDisposable {
         public long EventCapStamp, EventCapUntil;
         public string Widget;
         public long WidgetUntil, WidgetStamp;
+        public string Report, View;
+        public long ReportStamp, ReportAt=-1, ViewAt=-1, NextView;
         public long QuotaStamp, QuotaUntil, QuotaCapStamp, QuotaCapUntil;
         public long StatsStamp, StatsSupportedUntil, NextStats, RefreshStats;
         public long AiUntil; // Local monotonic milliseconds. Zero means idle.
@@ -641,11 +645,78 @@ public sealed class PeerWireV1 : IDisposable {
         }
     }
 
+    // Public discovery carries only a small fixed set of counters/status codes.
+    // Identity lists are exchanged solely inside pinned, mutual TLS sessions.
+    volatile string policyCode="000";
+    long policyUntil, nextReport, nextView;
+    Task viewTask;
+    public void SetNetworkPolicy(string code) {
+        Require(code!=null && Regex.IsMatch(code,@"\A[0-7][0-3]{2}\z"),"Invalid policy code");
+        policyCode=code;
+        Interlocked.Exchange(ref policyUntil,aiClock.ElapsedMilliseconds+210000);
+    }
+    static bool ValidReport(string value) {
+        if (value==null || value.Length>12 || !Regex.IsMatch(value,@"\A[0-7][0-3]{2}(?:,(?:[0-9]|[1-5][0-9]|6[0-4])){3}\z")) return false;
+        var fields=value.Split(',');
+        return Int32.Parse(fields[3],CultureInfo.InvariantCulture)<=Int32.Parse(fields[2],CultureInfo.InvariantCulture);
+    }
+    string NetworkReport() {
+        lock(gate) {
+            var policy=aiClock.ElapsedMilliseconds<Interlocked.Read(ref policyUntil) ? policyCode : "000";
+            return String.Format(CultureInfo.InvariantCulture,"{0},{1},{2},{3}",policy,
+                locations.Values.Where(Fresh).Select(x=>x.Id).Distinct().Count(),trust.Count,
+                trust.Count(x=>ReachableEndpoint(x.Key,x.Value)!=null));
+        }
+    }
+    string VisiblePeers() {
+        lock(gate) {
+            var ids=trust.Where(x=>ReachableEndpoint(x.Key,x.Value)!=null).Select(x=>x.Key).OrderBy(x=>x,StringComparer.Ordinal).ToArray();
+            return ids.Length==0 ? "-" : String.Join(",",ids);
+        }
+    }
+    void SaveView(string peer,string pin,string displayName,string view) {
+        var ids=view=="-" ? new string[0] : view.Split(',');
+        Require(ids.Length<=MaxPeers && ids.All(x=>ValidId(x) && x!=peer) && ids.Distinct().Count()==ids.Length,"Invalid peer view");
+        lock(gate) {
+            string current=AssertBinding(peer,pin);
+            Require(displayName==null || current==displayName,"Peer name changed");
+            var b=trust[peer];
+            b.View=view;
+            b.ViewAt=aiClock.ElapsedMilliseconds;
+            b.NextView=b.ViewAt+45000;
+        }
+    }
+    // One bounded background exchange refreshes both views. Either side can
+    // initiate it, so a PC that only accepts outgoing connections can report.
+    void TryExchangeView() {
+        long now=aiClock.ElapsedMilliseconds;
+        if (now<nextView || (viewTask!=null && !viewTask.IsCompleted)) return;
+        nextView=now+2000;
+        string peer, pin;
+        lock(gate) {
+            var entry=trust.Where(x=>x.Value.ReportAt>=0 && now-x.Value.ReportAt<45000 &&
+                x.Value.NextView<=now && ReachableEndpoint(x.Key,x.Value)!=null)
+                .OrderBy(x=>x.Value.NextView).FirstOrDefault();
+            if(stopped || entry.Value==null) return;
+            peer=entry.Key; pin=entry.Value.Pin;
+            entry.Value.NextView=now+30000;
+        }
+        viewTask=Task.Run(()=>{
+            try {
+                IPAddress target;
+                Exchange(peer,Guid.NewGuid().ToString(),null,out target,"NETVIEW1",null,pin,2200);
+            } catch (Exception) { /* Advisory only. Retry on the next cycle. */ }
+        });
+    }
     public Row[] Roster() {
         lock (gate) return trust.Select(x => {
             Location loc = Find(x.Key,x.Value);
             return new Row {id=x.Key, name=x.Value.Name, pin=x.Value.Pin,
             certificate_key=loc == null ? null : loc.CertificateKey, certificate_expires=loc == null ? 0 : loc.CertificateExpires,
+            network_report=x.Value.ReportAt>=0 && aiClock.ElapsedMilliseconds-x.Value.ReportAt<45000 ? x.Value.Report : null,
+            report_age_ms=aiClock.ElapsedMilliseconds-x.Value.ReportAt,
+            visible_peers=x.Value.ViewAt>=0 && aiClock.ElapsedMilliseconds-x.Value.ViewAt<75000 ? x.Value.View : null,
+            view_age_ms=aiClock.ElapsedMilliseconds-x.Value.ViewAt,
             widget=x.Value.WidgetUntil>aiClock.ElapsedMilliseconds ? x.Value.Widget : null,
             ai_stats=x.Value.AiStats,
             stats_links_ms=x.Value.LinkTimesUntil>aiClock.ElapsedMilliseconds ? x.Value.LinkTimes : null,
@@ -716,12 +787,13 @@ public sealed class PeerWireV1 : IDisposable {
         bool avatar = p.Length == 10 && p[6] == "AVATAR1" && ValidAvatar(p[7],p[8]);
         bool ai = p.Length == 9 && p[6] == "AI1" && (p[7] == "ACTIVE" || p[7] == "IDLE");
         bool widget = p.Length==9 && p[6]=="PANEL1" && Regex.IsMatch(p[7],@"\A(shown|compact|space|measure|shell|covered|hidden|unknown)\z");
+        bool netReport=p.Length==9 && p[6]=="NET1" && ValidReport(p[7]);
         bool fastCap = p.Length==8 && p[6]=="QSTATS4";
         bool eventCap = fastCap || (p.Length==8 && p[6]=="QSTATS3");
         bool quotaCap = p.Length == 8 && p[6] == "QSTATS2";
         bool statsCap = eventCap || quotaCap || (p.Length == 8 && p[6] == "STATS1");
         bool recovery = p.Length == 10 && p[6] == "REC1";
-        if ((!info && !avatar && !ai && !widget && !statsCap && !recovery && p.Length != 7) || p[0] != Version) return;
+        if ((!info && !avatar && !ai && !widget && !netReport && !statsCap && !recovery && p.Length != 7) || p[0] != Version) return;
         if (p[1] == id) return;
         if (!LocalPeer(source.Address)) {
             NoteBeacon(p, source.Address, "outside-lan", "source is not a host in this PC's LAN subnet");
@@ -751,10 +823,10 @@ public sealed class PeerWireV1 : IDisposable {
             bool terminal = p[4][0] == '+';
             lock (gate) {
                 Location old;
-                if (info || avatar || ai || widget || statsCap) {
+                if (info || avatar || ai || widget || netReport || statsCap) {
                     Binding b;
                     if (!trust.TryGetValue(p[1],out b) || b.Name != displayName || b.Pin != pin ||
-                        stamp <= (widget ? b.WidgetStamp : fastCap ? b.FastCapStamp : eventCap ? b.EventCapStamp : quotaCap ? b.QuotaCapStamp : statsCap ? b.StatsStamp : ai ? b.AiStamp : avatar ? b.AvatarStamp : b.InfoStamp)) return;
+                        stamp <= (netReport ? b.ReportStamp : widget ? b.WidgetStamp : fastCap ? b.FastCapStamp : eventCap ? b.EventCapStamp : quotaCap ? b.QuotaCapStamp : statsCap ? b.StatsStamp : ai ? b.AiStamp : avatar ? b.AvatarStamp : b.InfoStamp)) return;
                 } else if (!recovery && locations.TryGetValue(pin,out old) && stamp <= old.Stamp) return;
             }
             using (var key = remote.GetRSAPublicKey()) {
@@ -766,6 +838,17 @@ public sealed class PeerWireV1 : IDisposable {
                     NoteBeacon(p, source.Address, "bad-signature");
                     return;
                 }
+            }
+            if (netReport) {
+                lock(gate) {
+                    Binding b;
+                    if(trust.TryGetValue(p[1],out b) && b.Pin==pin && b.Name==displayName && stamp>b.ReportStamp) {
+                        b.ReportStamp=stamp;
+                        b.Report=p[7];
+                        b.ReportAt=aiClock.ElapsedMilliseconds;
+                    }
+                }
+                return;
             }
             if (widget) {
                 lock(gate) {
@@ -1014,6 +1097,12 @@ public sealed class PeerWireV1 : IDisposable {
                     var avatar = Beacon(false,false,true);
                     Announce(avatar);
                     AnnounceMulticast(packet,info,avatar);
+                    if (clock.ElapsedMilliseconds>=nextReport) {
+                        nextReport=clock.ElapsedMilliseconds+12000;
+                        var report=SignedBeacon(false,"|NET1|"+NetworkReport());
+                        Announce(report);
+                        AnnounceMulticast(report);
+                    }
                     byte[] recovery = recoveryAnnouncement == null ? null : SignedBeacon(false,recoveryAnnouncement);
                     if (recovery != null) { Announce(recovery); AnnounceMulticast(recovery); }
                     if (clock.ElapsedMilliseconds >= nextDirect) {
@@ -1032,6 +1121,7 @@ public sealed class PeerWireV1 : IDisposable {
                 }
                 TryReconnect();
                 TrySendStats();
+                TryExchangeView();
                 bool working = localAiWorking;
                 long elapsed = clock.ElapsedMilliseconds;
                 if (elapsed >= nextAi || (working != lastAiWorking && elapsed >= earliestAi)) {
@@ -1818,6 +1908,14 @@ public sealed class PeerWireV1 : IDisposable {
             var p = ReadFrame(tls);
             Require(p.Length>=4 && p[0]==Version && ValidId(p[2]) && p[3]==id, "Invalid recipient or frame");
             var sender = p[2];
+            if (p[1]=="NETVIEW1") {
+                Require(p.Length==7,"Invalid view frame");
+                CheckUuid(p[4]);
+                string senderPin=Fingerprint(tls.RemoteCertificate);
+                SaveView(sender,senderPin,Decode(p[5]),p[6]);
+                Frame(tls,Version,"NETVIEW1_ACK",id,sender,p[4],VisiblePeers());
+                return;
+            }
             if (p[1]=="GIPHY_CONFIG1" || p[1]=="GIPHY_CONFIG2") {
                 bool status=p[1]=="GIPHY_CONFIG2";
                 Require(p.Length==(status ? 8 : 6),"Invalid GIF configuration request");
@@ -2222,6 +2320,14 @@ public sealed class PeerWireV1 : IDisposable {
                         string pin = Fingerprint(tls.RemoteCertificate);
                         lock (gate) AssertBinding(recipient,pin);
                         Require(selectedPin==null || selectedPin==pin,"Selected peer certificate changed");
+                        if (op=="NETVIEW1") {
+                            Require(selectedPin!=null,"Peer view requires a pinned recipient");
+                            Frame(tls,Version,op,id,recipient,uuid,B64(name),VisiblePeers());
+                            var response=ReadFrame(tls);
+                            Require(response.Length==6 && response.Take(5).SequenceEqual(new[]{Version,"NETVIEW1_ACK",recipient,id,uuid}),"Invalid peer view receipt");
+                            SaveView(recipient,pin,null,response[5]);
+                            return uuid;
+                        }
                         if (op=="AI_STATS1" || op=="AI_STATS2" || op=="AI_STATS3" || op=="AI_STATS4") {
                             Require(selectedPin!=null && ValidStats(body),"Invalid AI statistics");
                             if(op!="AI_STATS1") {
@@ -3194,6 +3300,7 @@ public sealed class PeerWireV1 : IDisposable {
         OutboxReady.Dispose();
         StatsReady.Dispose();
         if (reconnect != null) reconnect.GetAwaiter().GetResult();
+        if (viewTask != null) viewTask.GetAwaiter().GetResult();
     }
 }
 }

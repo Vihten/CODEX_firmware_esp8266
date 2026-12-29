@@ -1026,6 +1026,57 @@ function Update-ChatPeerProbe($Root,$Context) {
     } finally { [IO.File]::Delete($claim) }
 }
 
+# Network diagnostics are advisory. Never send the Windows adapter list,
+# rule names, raw errors or credentials. "Allow" is a rule, not proof of delivery.
+function Get-ChatPolicyCode($Network) {
+    if (!$Network -or !$Network.firewall) { return '000' }
+    try {
+        $age=([DateTimeOffset]::UtcNow-[DateTimeOffset]::Parse([string]$Network.checked_utc)).TotalSeconds
+        if ($age -lt -5 -or $age -gt 210) { return '000' }
+    } catch { return '000' }
+    $mask=0
+    foreach ($profile in ([string]$Network.firewall.current_profiles -split ',')) {
+        switch ($profile) {
+            'Domain'  { $mask=$mask -bor 1 }
+            'Private' { $mask=$mask -bor 2 }
+            'Public'  { $mask=$mask -bor 4 }
+            'Any'     { $mask=7 }
+        }
+    }
+    if (!$mask) { return '000' }
+    $code=[string]$mask
+    foreach ($field in 'udp4214','tcp4215') {
+        $state=2
+        foreach ($rule in $Network.firewall.rules) {
+            if (!$rule.applies -or !$rule.$field) { continue }
+            if ($rule.action -eq 'Block') { $state=3; break }
+            if ($rule.action -eq 'Allow') { $state=1 }
+        }
+        $code+=[string]$state
+    }
+    $code
+}
+
+function Get-ChatRemoteHealth($Row) {
+    if (!$Row.network_report -or $Row.report_age_ms -lt 0 -or $Row.report_age_ms -ge 45000) { return }
+    $parts=$Row.network_report -split ','
+    if ($parts.Count -ne 4 -or $parts[0] -cnotmatch '\A[0-7][0-3]{2}\z') { return }
+    $policy='unknown','allow','missing','block'
+    $mask=[int]$parts[0].Substring(0,1)
+    $result=[ordered]@{
+        profiles=@(if ($mask -band 1) {'Domain'}; if ($mask -band 2) {'Private'}; if ($mask -band 4) {'Public'})
+        udp=$policy[[int]$parts[0].Substring(1,1)]
+        tcp=$policy[[int]$parts[0].Substring(2,1)]
+        heard=[int]$parts[1]; trusted=[int]$parts[2]; online=[int]$parts[3]
+        received_utc=[DateTimeOffset]::UtcNow.AddMilliseconds(-$Row.report_age_ms).ToString('o')
+    }
+    if ($Row.visible_peers -and $Row.view_age_ms -ge 0 -and $Row.view_age_ms -lt 75000) {
+        $result.view_utc=[DateTimeOffset]::UtcNow.AddMilliseconds(-$Row.view_age_ms).ToString('o')
+        $result.visible_ids=@(if ($Row.visible_peers -cne '-') { $Row.visible_peers -split ',' })
+    }
+    $result
+}
+
 function Publish-ChatDiagnostics($Root,$Context,[switch]$Force) {
     if (-not $Context.DiagnosticClock) { $Context.DiagnosticClock = [Diagnostics.Stopwatch]::StartNew(); $Force = $true }
     if (-not $Force -and $Context.DiagnosticClock.Elapsed.TotalSeconds -lt 10) { return }
@@ -1034,6 +1085,9 @@ function Publish-ChatDiagnostics($Root,$Context,[switch]$Force) {
     if ($peer -and -not $Context.PeerSince) { $Context.PeerSince = [Diagnostics.Stopwatch]::StartNew() }
     if (-not $peer) { $Context.PeerSince = $null }
     $network = Read-ChatDiagnosticFile (Join-Path $Root 'network-check.json')
+    if ($peer -and $peer.PSObject.Methods['SetNetworkPolicy']) {
+        try { $peer.SetNetworkPolicy((Get-ChatPolicyCode $network)) } catch { }
+    }
     $board = Read-ChatDiagnosticFile (Join-Path $Root 'board-roster.json')
     if ($board) {
         # A roster is requested only while the report is open; old presence would mislead.
@@ -1065,6 +1119,9 @@ function Publish-ChatDiagnostics($Root,$Context,[switch]$Force) {
             $r.agent_version = $known.agent_version
             $r.file_capable = $known.file_capable
             $r.last_error = $known.last_error
+            if ($r.trusted -and $known.pin -ceq $Context.Bindings[$known.id].fingerprint) {
+                $r.remote_health = Get-ChatRemoteHealth $known
+            }
         }
     }
     foreach ($o in ($observations | Sort-Object age_ms -Descending)) {
@@ -1139,7 +1196,7 @@ function Publish-ChatDiagnostics($Root,$Context,[switch]$Force) {
         warnings=$warnings; peers=$peers; network=$network; board=$board; board_auto=$boardAuto
     }
     # Avoid idle disk churn: rewrite only when a state changes or while the report is open.
-    $signature = (@($peers | ForEach-Object { "$($_.id)|$($_.trusted)|$($_.chat_online)|$($_.board_online)|$($_.last_beacon.reason)|$($_.send.result)|$($_.fingerprint)|$($_.agent_version)|$($_.file_capable)|$($_.last_error)" }) +
+    $signature = (@($peers | ForEach-Object { "$($_.id)|$($_.trusted)|$($_.chat_online)|$($_.board_online)|$($_.last_beacon.reason)|$($_.send.result)|$($_.fingerprint)|$($_.agent_version)|$($_.file_capable)|$($_.last_error)|$($_.remote_health.udp)|$($_.remote_health.tcp)|$($_.remote_health.online)|$($_.remote_health.trusted)|$($_.remote_health.heard)|$($_.remote_health.profiles -join ',')|$($_.remote_health.visible_ids -join ',')" }) +
         $warnings + @([string]$runtime.running, [string]$runtime.error, (@($runtime.lan_links) -join ','))) -join "`n"
     if ($Force -or $signature -cne $Context.DiagnosticSignature -or (Test-ChatDiagnosticsWatched $Root)) {
         try {
@@ -2500,7 +2557,7 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                     # Slow diagnostic checks live here so they never delay peer delivery.
                     # The roster shares the board context: the controller requires one strictly
                     # increasing request sequence per client.
-                    $networkClock = $null; $firewallClock = $null; $outboxClock = $null
+                    $networkClock = $null; $outboxClock = $null
                     while (-not $stop.WaitOne(0)) {
                         if (!$outboxClock -or $outboxClock.ElapsedMilliseconds -ge 1500) {
                             Invoke-ChatBoardCycle $root $endpoint $ctx
@@ -2511,14 +2568,9 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
                         $watched = Test-ChatDiagnosticsWatched $root
                         try { Update-ChatBoardConnection $root $endpoint $ctx $directory $watched } catch { }
                         try {
-                            # Probe once at start, then only while the tray report is open.
-                            if (-not $networkClock -or ($watched -and $networkClock.Elapsed.TotalSeconds -ge 60)) {
-                                $withFirewall = -not $firewallClock -or $firewallClock.Elapsed.TotalSeconds -ge 120
-                                $check = Get-ChatNetworkCheck -Firewall:$withFirewall
-                                if (-not $withFirewall) {
-                                    $previous = Read-ChatDiagnosticFile (Join-Path $root 'network-check.json')
-                                    if ($previous) { $check.firewall = $previous.firewall }
-                                } else { $firewallClock = [Diagnostics.Stopwatch]::StartNew() }
+                            # Keep a bounded, current policy sample even when the local report is closed.
+                            if (-not $networkClock -or $networkClock.Elapsed.TotalSeconds -ge 120 -or ($watched -and $networkClock.Elapsed.TotalSeconds -ge 60)) {
+                                $check = Get-ChatNetworkCheck -Firewall
                                 Write-ChatObject (Join-Path $root 'network-check.json') $check
                                 $networkClock = [Diagnostics.Stopwatch]::StartNew()
                             }

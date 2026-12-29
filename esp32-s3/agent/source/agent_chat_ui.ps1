@@ -3170,6 +3170,48 @@ function Show-History([string]$MessageId) {
     Update-Journal -Choose -MessageId $MessageId
 }
 
+function Format-RemoteChatHealth($peer,$report,[switch]$Compact) {
+    $h=$peer.remote_health
+    if (!$peer.trusted -or !$h) {
+        if (!$Compact) { 'Віддаленого звіту ще немає.' }
+        return
+    }
+    $now=[DateTimeOffset]::UtcNow
+    try { $age=($now-[DateTimeOffset]$h.received_utc).TotalSeconds } catch { return }
+    if ($age -lt -5 -or $age -ge 45) { 'Віддалений звіт застарів. Очікуємо оновлення.'; return }
+    $profile=@(foreach ($value in $h.profiles) {
+        switch ($value) { 'Private' {'приватна'} 'Public' {'загальнодоступна'} 'Domain' {'доменна'} }
+    }) -join ', '
+    if (!$profile) { $profile='невідома' }
+    $labels=@{allow='є дозвіл';missing='немає дозволу';block='є заборона';unknown='невідомо'}
+    $detail="UDP 4214 — $($labels[$h.udp]) · TCP 4215 — $($labels[$h.tcp])"
+    if ($Compact) {
+        "Бачить у чаті: $($h.online) · $profile · $detail"
+        return
+    }
+    "Звіт з ПК $($peer.name) · $([Math]::Max(0,[int]$age)) с тому"
+    "Мережа: $profile"
+    $detail
+    "Отримує оголошення від ПК: $($h.heard) · У чаті бачить: $($h.online) із $($h.trusted)"
+    $fresh=$false
+    if ($h.view_utc) {
+        try { $elapsed=($now-[DateTimeOffset]$h.view_utc).TotalSeconds; $fresh=$elapsed -ge -5 -and $elapsed -lt 75 } catch {}
+    }
+    if ($fresh -and @($h.visible_ids).Count -eq $h.online -and $h.online -gt 0) {
+        $names=foreach ($key in $h.visible_ids) {
+            if ($key -ceq $report.self_id) { 'ви'; continue }
+            $other=$report.peers | Where-Object { $_.id -ceq $key -and $_.trusted } | Select-Object -First 1
+            if ($other.trusted_name) { $other.trusted_name } else { 'інший ПК' }
+        }
+        "Бачить: $($names -join ', ')"
+    } elseif ($h.online -gt 0) { "Список колег очікує захищеного з’єднання." }
+    if ($h.udp -eq 'block' -or $h.tcp -eq 'block') { 'Адміністратору варто перевірити заборонні правила Windows.' }
+    elseif ($h.profiles.Count -eq 1 -and $h.profiles -contains 'Public') { 'Правила чату не діють у загальнодоступній мережі.' }
+    elseif ($h.udp -eq 'missing' -or $h.tcp -eq 'missing') { 'Перевірте дозволи брандмауера на віддаленому ПК.' }
+    elseif ($h.heard -eq 0) { 'Агент не отримує оголошень. Перевірте мережу й вхідний UDP.' }
+    elseif ($h.online -eq 0) { "Оголошення надходять. Перевірте прив’язку колег." }
+}
+
 function Format-ConnectionDiagnostics($report) {
     if (-not $report) { return 'Звіт ще не сформовано. Агент оновлює його кожні 10 секунд після запуску чату.' }
     $nl = [Environment]::NewLine
@@ -3229,6 +3271,8 @@ function Format-ConnectionDiagnostics($report) {
         }
         if ($p.send) { $details += "доставка: $($p.send.result), $($p.send.age_s) с тому" }
         $lines.Add('      ' + ($details -join '; '))
+        $summary=Format-RemoteChatHealth $p $report -Compact
+        if ($summary) { $lines.Add('      '+$summary) }
     }
     $lines.Add('')
     $lines.Add('Примітки: ПК з іншої підмережі сюди взагалі не надсилають оголошень, тому їх видно лише через табло.')
@@ -3275,6 +3319,8 @@ function Format-SeatDiagnostics($target,$report,$result) {
     $failure = if ($peer.last_error) { $peer.last_error } elseif ($peer.send -and $peer.send.result -ne 'ok') { $peer.send.detail } else { 'Немає даних' }
     $status = if ($peer.verdict) { $peer.verdict } else { $target.state }
     $lines = @("$($target.name) $($target.id)",$status,"Останній контакт: $contact","Версія агента: $version","Передавання файлів: $files","Остання помилка: $failure")
+    $lines += ''
+    $lines += @(Format-RemoteChatHealth $peer $report)
     if ($target.token) {
         $outcome = if ($result.token -ceq $target.token -and $result.id -ceq $target.id -and $result.pin -ceq $target.pin) {
             if ($result.status -ceq 'ok') { "Зв’язок підтверджено" } else { $result.status }

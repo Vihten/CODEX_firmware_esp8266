@@ -24,7 +24,7 @@ function New-TestPackage([long]$Version = 2, [string]$BadName = '', [switch]$Mis
             if ($Symlink -and $name -eq 'weekly_tokens.ps1') { $entry.ExternalAttributes = -1577123840 }
             $bytes = [Text.Encoding]::ASCII.GetBytes("DATA ONLY $name")
             if ($name -eq 'agent-version.txt') { $bytes = [Text.Encoding]::ASCII.GetBytes([string]$Version) }
-            if ($Oversized -and $name -eq 'weekly_tokens.ps1') { $bytes = [byte[]]::new(2097153) }
+            if ($Oversized -and $name -eq 'weekly_tokens.ps1') { $bytes = [byte[]]::new(72MB + 1) }
             $stream = $entry.Open()
             try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
         }
@@ -68,7 +68,8 @@ try {
     New-TestPackage -Symlink
     Reject { Test-AgentPackage $root $stage 1 } 'Symlink entry'
     New-TestPackage -Oversized
-    Reject { Test-AgentPackage $root $stage 1 } 'Expanded bound'
+    try { $null = Test-AgentPackage $root $stage 1; throw 'Oversized ZIP was accepted' }
+    catch { Assert ($_.Exception.Message -ceq 'Expanded bound') "Unexpected size check: $($_.Exception.Message)" }
     New-TestPackage
     $failurePath = Join-Path $root '.agent-update-failed-version.txt'
     $busy = [IO.File]::Open((Join-Path $root 'weekly_tokens.ps1'),'Open','ReadWrite','None')

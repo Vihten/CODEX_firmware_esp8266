@@ -257,11 +257,18 @@ try {
     Request-ChatRecipientRetry $mailbox $batch $ids[2]
     # On FILE2 the receiver reports verifying while reading its retained bytes
     # and receiving while writing new payload. Observe a nonempty verified prefix.
-    Wait-Fixture 'receiver to verify retained prefix after restart' {
-        @($peers[2].File2Progress() | Where-Object {
-            $_.id -ceq $batch -and $_.phase -ceq 'verifying' -and $_.completed -ge 1MB
-        }).Count -eq 1
-    } -Pump
+    # Once launched, both TLS tasks proceed independently. Pumping the entire
+    # PowerShell worker on every observation can miss the short verify phase.
+    Wait-Fixture 'retry task after restart' { $context.TransferJobs.Count -eq 1 } -Pump
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    $verified=$false
+    do {
+        foreach($p in $peers[2].File2Progress()) {
+            if ($p.id -ceq $batch -and $p.phase -ceq 'verifying' -and $p.completed -ge 1MB) { $verified=$true }
+        }
+        if (!$verified) { Start-Sleep -Milliseconds 1 }
+    } while (!$verified -and $watch.Elapsed.TotalSeconds -lt 15)
+    Check $verified 'Receiver did not verify the retained prefix after restart'
     Wait-Fixture 'retried recipient receipt after restart' { (Get-Target 2).state -ceq 'delivered' } -Pump
     $secondDirectory = Check-Download 2
     Check ($secondDirectory -eq "$occupied (1)") 'Retry did not select a unique batch folder'

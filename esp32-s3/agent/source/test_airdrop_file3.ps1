@@ -113,6 +113,7 @@ try {
         Check (Test-Path -LiteralPath "$folder/$($e.name)") 'Missing entry'
         if(!$e.directory) { Check ((Get-FileHash $e.path).Hash -eq (Get-FileHash "$folder/$($e.name)").Hash) 'Wrong file SHA' }
     }
+    'PASS FILE3 readiness, DND, throttling, cancel/resume, block repair, retained pack, concurrent text, replay, compressed mixed tree and SHA-256'
     if($LargeManifest) {
         $id=[guid]::NewGuid().ToString()
         $files=@(foreach($i in 0..4096){Entry $tiny "paged/$i.txt"})

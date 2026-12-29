@@ -60,7 +60,8 @@ try {
     })
     $seats[4].status='Не на роботі'
     $seats[4].ai_stats="$week,280000000,4600000,7850000070,650009992,1,2,$t"
-    $roster=@{ready=$true;self_id=$seats[1].id;seats=$seats;map_seats=$seats}
+    $type.GetField('edgeEnabled',$flags).SetValue($app,$true)
+    $roster=@{ready=$true;self_id=$seats[1].id;seats=$seats;map_seats=$seats;activity_expires_ms=$now.AddSeconds(30).ToUnixTimeMilliseconds()}
     Invoke-Composer ApplyComposerRoster @((Data $roster))
     Invoke-Composer SetOfficeView @($true)
     $window.UpdateLayout()
@@ -89,6 +90,10 @@ try {
     $tip.IsOpen=$true
     Capture $tip 'tip.png'
     Check ($tip.Content.Children.Count -ge 6) 'Missing personal totals'
+    $count=[Windows.Forms.Screen]::AllScreens.Length
+    Check ((Control $tip.Content 'OwnDeskDisplays').Text.StartsWith("$count екран")) 'Wrong display count'
+    $directions=(Control $tip.Content 'OwnDeskDirections').Text
+    Check ($directions.Contains('← Влад') -and $directions.Contains('→ Саша') -and $directions.Contains('↗ Нестор')) 'Wrong desk directions'
     $tip.IsOpen=$false
     foreach($seat in $seats){$seat.ai_stats="$week,1,2,3,4,0,0,$($t-600)"}
     Invoke-Composer ApplyComposerRoster @((Data $roster))

@@ -139,11 +139,12 @@ namespace OfficeChat {
                 Margin=service==1 ? new Thickness(0,0,5,0) : new Thickness(5,0,0,0),
                 Background=AeroTheme.Pearl,BorderBrush=opticalEdge,BorderThickness=new Thickness(1)};
         }
-        FrameworkElement AiUserCard(string id,string name) {
+        FrameworkElement AiUserCard(string id,string name,bool desk=false) {
             var users=AiUsers();
             var person=users.FirstOrDefault(x=>x.Id==id);
             var body=new StackPanel {Width=330};
             body.Children.Add(AiText(name+(id==rosterSelfId && id!="" ? "  ·  Ви" : ""),16,Ink,true));
+            if(desk && id!="" && id==rosterSelfId) AppendDeskDirections(body,name);
             if(person==null || person.Stamp==0) {
                 var empty=AiText("Агент ще не надіслав статистику",13,Muted);
                 empty.Margin=new Thickness(0,6,0,0); body.Children.Add(empty);
@@ -191,7 +192,7 @@ namespace OfficeChat {
         }
         void AttachAiStatsTip(MapDesk desk) {
             // Own and offline desks are disabled; their parent is still a tooltip target.
-            UsageTip(desk.Button,()=>AiUserCard(desk.Binding==null ? "" : desk.Binding.Id,desk.Name));
+            UsageTip(desk.Button,()=>AiUserCard(desk.Binding==null ? "" : desk.Binding.Id,desk.Name,true));
         }
 
         void UpdateAiStats() {

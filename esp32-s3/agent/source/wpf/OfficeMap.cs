@@ -344,6 +344,33 @@ namespace OfficeChat {
             return desk.Binding!=null && CanSelectSeat(desk.Binding);
         }
 
+        void AppendDeskDirections(StackPanel body,string name) {
+            int count=System.Windows.Forms.Screen.AllScreens.Length;
+            int last=count%10;
+            string noun=count%100>=11 && count%100<=14 ? "екранів" :
+                last==1 ? "екран" : last>=2 && last<=4 ? "екрани" : "екранів";
+            var self=edgeRoster==null ? null : edgeRoster.Self;
+            string facing=self==null || self.Name!=name ? "" : self.FacingDown ? "  ·  Спиною до табло" : "  ·  Обличчям до табло";
+            var info=AiText(count+" "+noun+facing,13,Muted);
+            info.Margin=new Thickness(0,4,0,0);
+            ComposerId(info,"OwnDeskDisplays");
+            body.Children.Add(info);
+            if(!edgeEnabled || facing=="") return;
+            // Directions describe the physical seats, independent of presence.
+            var neighbors=new List<string>();
+            string[] arrows={"↖","↑","↗","←","","→","↙","↓","↘"};
+            for(int i=0;i<arrows.Length;i++) {
+                var desk=edgeRoster.DeskAt(i%3-1,i/3-1);
+                if(desk!=null) neighbors.Add(arrows[i]+" "+desk.Name);
+            }
+            if(neighbors.Count==0) return;
+            var routes=AiText(String.Join("    ",neighbors),13,Accent,true);
+            routes.TextWrapping=TextWrapping.Wrap;
+            routes.Margin=new Thickness(0,4,0,2);
+            ComposerId(routes,"OwnDeskDirections");
+            body.Children.Add(routes);
+        }
+
         void ApplyMapRoster(Dictionary<string,object> roster) {
             var rows=DetailRows(roster,"map_seats").ToList();
             foreach (var desk in mapDesks) {

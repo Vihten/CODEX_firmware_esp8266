@@ -82,6 +82,7 @@ try {
         }
         Add-Type -AssemblyName System.Windows.Forms
         $bounds=[Windows.Forms.Screen]::PrimaryScreen.Bounds
+        $type.GetField('edgeScreens',$flags).SetValue($app,[Drawing.Rectangle[]]@($bounds))
         [Threading.SynchronizationContext]::SetSynchronizationContext([Windows.Threading.DispatcherSynchronizationContext]::new())
         $type.GetField('edgeEnabled',$flags).SetValue($app,$true)
         $window=[Windows.Window]::new()
@@ -107,7 +108,75 @@ try {
         Check ($r.Neighbor(1,-1).Seat.Name -ceq 'Нестор') 'Diagonal'
         $r.Self=($r.Peers|Where-Object {$_.Place.Name -ceq 'Саша'}).Place
         Check ($r.Neighbor(0,-1).Seat.Name -ceq 'Нестор' -and $r.Neighbor(1,-1).Seat.Name -ceq 'Дімасік') 'Sasha neighbors'
+        # Local screen directions (x,y). Only Nestor and Dimasik face down.
+        # Unlisted directions include seats beyond the two-column reach.
+        $neighbors=@{
+            'Влад'    = @{'1,0'='Олексій'}
+            'Олексій' = @{'-1,0'='Влад';'1,0'='Саша';'1,-1'='Нестор'}
+            'Нестор'  = @{'1,-1'='Олексій';'0,-1'='Саша';'-1,-1'='Микола';'-1,0'='Дімасік'}
+            'Дімасік' = @{'1,0'='Нестор';'1,-1'='Саша';'0,-1'='Микола';'-1,-1'='Олег'}
+            'Саша'    = @{'-1,0'='Олексій';'0,-1'='Нестор';'1,-1'='Дімасік';'1,0'='Микола'}
+            'Микола'  = @{'-1,-1'='Нестор';'-1,0'='Саша';'0,-1'='Дімасік';'1,-1'='Олег'}
+            'Олег'    = @{'-1,-1'='Дімасік';'-1,1'='Микола'}
+        }
+        # Mutate only a private snapshot, keeping the bridge's dictionary types.
+        $office=$app.Call('edge-roster')
+        $byDesk=@{}
+        $places=[Collections.Generic.List[Collections.Generic.Dictionary[string,object]]]::new()
+        foreach($row in $office['map_seats']) {
+            if(!$neighbors.ContainsKey($row.name)){continue}
+            $number=$places.Count+1
+            $row['id']='B{0:X7}' -f $number
+            $row['fingerprint']=([string]$number)*64
+            $row['enabled']=$true
+            $row['status']='У мережі'
+            $row['transfer_status']='ready'
+            $places.Add($row)
+            $byDesk[$row.name]=$row
+        }
+        Check ($places.Count -eq 7 -and $byDesk.Count -eq 7) 'Expected seven unique office desks'
+        $office['map_seats']=$places
+        foreach($name in $neighbors.Keys) {
+            $office['self_id']=$byDesk[$name].id
+            RunUI CacheEdgeRoster @($office)
+            $layout=Field edgeRoster
+            Check ($layout.Self.Name -ceq $name -and $layout.Peers.Count -eq 6) "Wrong local desk or peer count for $name"
+            foreach($x in -1..1) {
+                foreach($y in -1..1) {
+                    if($x -eq 0 -and $y -eq 0){continue}
+                    $expected=$neighbors[$name]["$x,$y"]
+                    $actual=$layout.Neighbor($x,$y)
+                    if($expected) {
+                        Check ($actual.Seat.Name -ceq $expected -and $actual.Seat.Id -ceq $byDesk[$expected].id) "Expected $expected at ($x,$y) from $name"
+                    } else {
+                        Check ($null -eq $actual) "Unexpected neighbor at ($x,$y) from $name"
+                    }
+                }
+            }
+        }
+        $office['self_id']=$byDesk['Нестор'].id
+        $byDesk['Саша']['transfer_status']='offline'
+        $byDesk['Саша']['status']='Не на роботі'
+        RunUI CacheEdgeRoster @($office)
+        $layout=Field edgeRoster
+        Check ($null -eq $layout.Neighbor(0,-1) -and $layout.Neighbor(-1,-1).Seat.Name -ceq 'Микола') 'Offline Sasha replaced or adjacent desk lost'
+        $byDesk['Дімасік']['id']=$office['self_id']
+        RunUI CacheEdgeRoster @($office)
+        Check ($null -ne (Field edgeRoster) -and $null -eq (Field edgeRoster).Self) 'Ambiguous self resolved to a desk'
+
+        # Moving toward the second display must not arm either side of the seam.
         RunUI CacheEdgeRoster @($app.Call('edge-roster'))
+        $second=[Drawing.Rectangle]::new($bounds.Right,$bounds.Y,$bounds.Width,$bounds.Height)
+        $type.GetField('edgeScreens',$flags).SetValue($app,[Drawing.Rectangle[]]@($bounds,$second))
+        Arm ($bounds.Width-1) ($bounds.Height/2)
+        Check (!(Field edgeSide)) 'Right edge leads to a local display'
+        RunUI PlaceDropEdges @($second,[Drawing.Point]::new($second.X,$second.Y+$second.Height/2))
+        Check (!(Field edgeSide)) 'Left edge leads back to a local display'
+        RunUI PlaceDropEdges @($second,[Drawing.Point]::new($second.Right-1,$second.Y+$second.Height/2))
+        Check ((Inner (Field edgeSide) 'target').Seat.Name -ceq 'Саша') 'Wrong outer display target'
+        Arm ($bounds.Width-1) ($bounds.Height/2)
+        Check (!(Inner (Field edgeSide) 'window').IsVisible) 'Drop surface stayed on a seam'
+        $type.GetField('edgeScreens',$flags).SetValue($app,[Drawing.Rectangle[]]@($bounds))
         Arm 1 ($bounds.Height/2)
         $side=Field edgeSide
         $window=Inner $side 'window'
@@ -117,6 +186,13 @@ try {
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $text) -eq 'None' -and !$side.Expanded) 'Accepted text'
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $data) -eq 'Copy' -and $side.Expanded) 'Side expansion'
         Capture 'neighbor.png'
+        $moved=$app.Call('edge-roster')
+        $moved['self_id']='A0000002'
+        RunUI CacheEdgeRoster @($moved)
+        Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDropEvent) $data) -eq 'None') 'Drop accepted after local desk changed'
+        RunUI CacheEdgeRoster @($app.Call('edge-roster'))
+        Arm 1 ($bounds.Height/2)
+        Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $data) -eq 'Copy') 'No recovery after seat change'
         # The surface keeps its layout during a drag, but the binding can change underneath it.
         $changed=$app.Call('edge-roster')
         ($changed.map_seats | Where-Object id -eq 'ABCD1234').fingerprint='E'*64

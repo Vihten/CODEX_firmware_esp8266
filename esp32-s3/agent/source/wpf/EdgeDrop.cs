@@ -22,14 +22,16 @@ namespace OfficeChat {
         sealed class OfficePlace {
             public readonly string Name;
             public readonly int Column,Row,Height;
-            public OfficePlace(string name,int column,int row,int height=1) {
-                Name=name; Column=column; Row=row; Height=height;
+            // From a desk looking away from the board both screen axes reverse.
+            public readonly bool FacingDown;
+            public OfficePlace(string name,int column,int row,int height=1,bool facingDown=false) {
+                Name=name; Column=column; Row=row; Height=height; FacingDown=facingDown;
             }
             public int Centre {get{return 2*Row+Height-1;}}
         }
         static readonly OfficePlace[] OfficeLayout={
             new OfficePlace("Влад",0,2),new OfficePlace("Олексій",1,2),
-            new OfficePlace("Нестор",3,1),new OfficePlace("Дімасік",4,1),
+            new OfficePlace("Нестор",3,1,facingDown:true),new OfficePlace("Дімасік",4,1,facingDown:true),
             new OfficePlace("Саша",3,2),new OfficePlace("Микола",4,2),new OfficePlace("Олег",6,1,2)
         };
         sealed class EdgePeer {
@@ -42,18 +44,25 @@ namespace OfficeChat {
             public OfficePlace Self;
             public readonly List<EdgePeer> Trusted=new List<EdgePeer>();
             public readonly List<EdgePeer> Peers=new List<EdgePeer>();
-            public EdgePeer Neighbor(int x,int y) {
+            public OfficePlace DeskAt(int x,int y) {
                 if(Self==null) return null;
+                if(Self.FacingDown) {x=-x;y=-y;}
                 // Pick the physical seat before filtering availability. Never skip a missing neighbor.
-                var seat=OfficeLayout.Where(p=>p!=Self && Math.Abs(p.Column-Self.Column)<=2 &&
+                return OfficeLayout.Where(p=>p!=Self && Math.Abs(p.Column-Self.Column)<=2 &&
                     Math.Sign(p.Column-Self.Column)==x && Math.Sign(p.Centre-Self.Centre)==y)
                     .OrderBy(p=>Math.Abs(p.Column-Self.Column)+Math.Abs(p.Centre-Self.Centre)).FirstOrDefault();
-                return Peers.FirstOrDefault(p=>p.Place==seat);
+            }
+            public EdgePeer Neighbor(int x,int y) {
+                var seat=DeskAt(x,y);
+                return seat==null ? null : Peers.FirstOrDefault(p=>p.Place==seat);
             }
         }
         EdgeRoster edgeRoster,dragRoster;
         bool edgeEnabled,edgeReading,edgeHeld;
         PixelPoint? edgePress;
+        PixelRect[] edgeScreens;
+        double[] edgeScales;
+        bool waitForEdgeRelease;
         DateTime edgeReadAfter;
         EdgeSurface edgeShelf,edgeSide;
         string EdgeFlag {get{return Path.Combine(Root,"hide-edge-airdrop");}}
@@ -88,17 +97,19 @@ namespace OfficeChat {
             long until;
             string self=Detail(data,"self_id");
             if(!IsPeerId(self) || !Int64.TryParse(Detail(data,"activity_expires_ms"),out until)) {
+                if(deskDrop!=null && deskDrop.Quick) StopDeskGrace();
                 edgeRoster=null;
                 edgeReadAfter=DateTime.MinValue;
                 return;
             }
             var rows=DetailRows(data,"map_seats").ToArray();
             var roster=new EdgeRoster {Until=until};
+            bool uniqueSelf=rows.Count(r=>Detail(r,"id")==self)==1;
             foreach(var place in OfficeLayout) {
                 var row=rows.FirstOrDefault(r=>Detail(r,"name")==place.Name);
                 if(row==null) continue;
                 string id=Detail(row,"id"),pin=Detail(row,"fingerprint");
-                if(id==self) {roster.Self=place;continue;}
+                if(id==self) {if(uniqueSelf) roster.Self=place;continue;}
                 if(!IsPeerId(id) || !ValidComposerIdentity(id,pin) || !ComposerFlag(row,"enabled")) continue;
                 string status=Detail(row,"transfer_status");
                 if(status!="ready" && status!="unknown" && status!="offline" && status!="blocked") continue;
@@ -108,6 +119,8 @@ namespace OfficeChat {
                 roster.Trusted.Add(peer);
                 if(status=="ready" || status=="unknown") roster.Peers.Add(peer);
             }
+            if(deskDrop!=null && deskDrop.Quick && edgeRoster!=null && edgeRoster.Self!=roster.Self)
+                StopDeskGrace();
             edgeRoster=roster;
             // The worker publishes an empty roster before discovery. Let the next
             // tray poll pick up the first neighbors without waiting out the cache.
@@ -121,8 +134,9 @@ namespace OfficeChat {
             try {
                 // No global hooks. A mouse press merely arms small OLE drop targets.
                 // Only Windows drag events carrying FileDrop can open the picker.
-                if(GetAsyncKeyState(Forms.SystemInformation.MouseButtonsSwapped ? 2 : 1)>=0 ||
-                   deskDrop!=null || deskPublishing) {
+                bool down=GetAsyncKeyState(Forms.SystemInformation.MouseButtonsSwapped ? 2 : 1)<0;
+                if(!down) waitForEdgeRelease=false;
+                if(!down || waitForEdgeRelease || deskDrop!=null || deskPublishing) {
                     if(edgeHeld || edgePress.HasValue) HideDropEdges();
                     return;
                 }
@@ -133,14 +147,24 @@ namespace OfficeChat {
                 }
                 if(dragRoster==null) dragRoster=edgeRoster;
                 if(dragRoster==null) return;
-                edgeHeld=true;
+                if(!edgeHeld) {
+                    edgeScreens=Forms.Screen.AllScreens.Select(s=>s.Bounds).ToArray();
+                    edgeScales=edgeScreens.Select(s=>EdgeScale(s.Location)).ToArray();
+                    edgeHeld=true;
+                }
+                if(!SameDesktop()) {
+                    waitForEdgeRelease=true;
+                    HideDropEdges();
+                    return;
+                }
                 if(dragRoster.Until<=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() || dragRoster.Peers.Count==0) {
                     HideDropEdges(); return;
                 }
-                var bounds=Forms.Screen.FromPoint(point).Bounds;
+                var bounds=edgeScreens.FirstOrDefault(s=>s.Contains(point));
                 PlaceDropEdges(bounds,point);
             } catch(Exception ex) {
-                edgeEnabled=false;
+                // A transient display reconfiguration should not disable AirDrop for this session.
+                waitForEdgeRelease=true;
                 HideDropEdges();
                 WriteFailure(Root,ex);
             }
@@ -154,30 +178,47 @@ namespace OfficeChat {
             if(edgeShelf!=null) edgeShelf.Hide();
         }
 
+        // WinForms invalidates its Screen cache on WM_DISPLAYCHANGE. Consult it
+        // only during a drag, including immediately before accepting the files.
+        bool SameDesktop() {
+            if(!edgeHeld) return true;
+            var current=Forms.Screen.AllScreens;
+            if(current.Length!=edgeScreens.Length) return false;
+            for(int i=0;i<current.Length;i++) {
+                if(current[i].Bounds!=edgeScreens[i] || EdgeScale(current[i].Bounds.Location)!=edgeScales[i]) return false;
+            }
+            return true;
+        }
+
+        [DllImport("shcore.dll")]
+        static extern int GetDpiForMonitor(IntPtr monitor,int type,out uint x,out uint y);
+        static double EdgeScale(PixelPoint point) {
+            // Query the destination, not the previous position of a hidden window.
+            IntPtr handle=MonitorFromPoint(new ToastPoint {X=point.X,Y=point.Y},2);
+            uint x,y;
+            return handle!=IntPtr.Zero && GetDpiForMonitor(handle,0,out x,out y)==0 ? Math.Max(1,x/96.0) : 1;
+        }
+
         void PlaceDropEdges(PixelRect screen,PixelPoint p) {
-            int x=p.X-screen.Left,y=p.Y-screen.Top;
-            int side=x<96 ? -1 : x>=screen.Width-96 ? 1 : 0;
-            double scale=edgeShelf==null ? 1 : edgeShelf.Scale;
-            int band=(int)((7+Math.Max(2,dragRoster.Peers.Count)*50)*scale);
-            bool centre=Math.Abs(x-screen.Width/2)<Math.Min(band,screen.Width/2-96);
-            if(edgeShelf!=null && edgeShelf.Expanded && edgeShelf.Area.Contains(p)) return;
+            double scale=EdgeScale(p);
+            if(edgeShelf!=null && edgeShelf.Expanded && edgeShelf.Area.Contains(p) && edgeShelf.Scale==scale) return;
+            if(edgeSide!=null && edgeSide.Expanded && edgeSide.Area.Contains(p) && edgeSide.Scale==scale) return;
             if(edgeShelf!=null && edgeShelf.Expanded) edgeShelf.Hide();
-            if(centre && y<Math.Min(260,screen.Height/3)) {
+            var zone=AirDropZone.Find(edgeScreens ?? new[]{screen},screen,p,scale,dragRoster.Peers.Count);
+            if(zone!=null && zone.Shelf) {
                 if(edgeSide!=null) edgeSide.Hide();
                 if(edgeShelf==null) edgeShelf=new EdgeSurface(this,true);
-                edgeShelf.Place(screen,p,0,-1,null);
+                edgeShelf.Place(zone.Bounds,p,0,-1,null,scale);
                 return;
             }
             if(edgeShelf!=null) edgeShelf.Hide();
-            int vertical=side==0 ? (y<72 ? -1 : y>=screen.Height-72 ? 1 : 0) :
-                (y<screen.Height/4 ? -1 : y>=screen.Height*3/4 ? 1 : 0);
-            EdgePeer peer=side==0 && vertical==0 ? null : dragRoster.Neighbor(side,vertical);
+            EdgePeer peer=zone==null ? null : dragRoster.Neighbor(zone.X,zone.Y);
             if(peer==null) {
                 if(edgeSide!=null) edgeSide.Hide();
                 return;
             }
             if(edgeSide==null) edgeSide=new EdgeSurface(this,false);
-            edgeSide.Place(screen,p,side,vertical,peer);
+            edgeSide.Place(zone.Bounds,p,zone.X,zone.Y,peer,scale);
         }
 
         // Freeze tile positions during a drag, never the recipient's eligibility.
@@ -186,9 +227,9 @@ namespace OfficeChat {
                 edgeRoster.Peers.Any(p=>p.Place==peer.Place && p.Seat.Id==peer.Seat.Id && p.Seat.Pin==peer.Seat.Pin);
         }
 
-        void ReceiveEdgeDrop(EdgePeer peer,string[] paths) {
+        void ReceiveEdgeDrop(EdgePeer peer,string[] paths,OfficePlace origin) {
             if(stopping || composerExit || deskDrop!=null || deskPublishing || !edgeEnabled) return;
-            if(!CurrentEdgePeer(peer)) {
+            if(!CurrentEdgePeer(peer) || (origin!=null && edgeRoster.Self!=origin)) {
                 tray.ShowBalloonTip(3500,"AirDrop","Стіл недоступний. Перевірте отримувача в кабінеті.",Forms.ToolTipIcon.Warning);
                 return;
             }
@@ -215,7 +256,7 @@ namespace OfficeChat {
             PixelRect screen;
             public PixelRect Area;
             public bool Expanded;
-            public double Scale {get{return Math.Max(1.0,TaskShell.GetDpiForWindow(handle)/96.0);}}
+            public double Scale {get;private set;}
 
             public EdgeSurface(ChatApp owner,bool top) {
                 app=owner; shelf=top;
@@ -263,14 +304,14 @@ namespace OfficeChat {
                 }
             }
 
-            public void Place(PixelRect bounds,PixelPoint point,int dx,int dy,EdgePeer peer) {
-                if(window.IsVisible && screen==bounds && target==peer && frozen==app.dragRoster &&
+            public void Place(PixelRect bounds,PixelPoint point,int dx,int dy,EdgePeer peer,double scale) {
+                if(window.IsVisible && screen==bounds && target==peer && frozen==app.dragRoster && Scale==scale &&
                     (shelf || Area.Contains(point))) return;
                 if(window.IsVisible) Hide();
                 screen=bounds;target=peer;frozen=app.dragRoster;
                 var list=shelf ? frozen.Peers.ToArray() : new[]{peer};
                 Fill(list);
-                double scale=Scale;
+                Scale=scale;
                 int width=Math.Min(bounds.Width,(int)((shelf ? 14+Math.Max(2,list.Length)*100 : 116)*scale));
                 int height=Math.Min(bounds.Height,(int)((shelf ? 100 : 94)*scale));
                 int left=shelf ? bounds.Left+(bounds.Width-width)/2 :
@@ -312,7 +353,8 @@ namespace OfficeChat {
             }
 
             Border Hit(DragEventArgs e) {
-                if(frozen==null || frozen.Until<=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() ||
+                if(frozen==null || !app.SameDesktop() || frozen.Until<=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() ||
+                   (!shelf && (app.edgeRoster==null || app.edgeRoster.Self!=frozen.Self)) ||
                    (e.AllowedEffects&DragDropEffects.Copy)==0 || !e.Data.GetDataPresent(DataFormats.FileDrop)) return null;
                 Expand();
                 // The physical screen edge lies in the single target's padding.
@@ -333,14 +375,16 @@ namespace OfficeChat {
                     var tile=Hit(e);
                     if(tile==null || tile!=selected) return;
                     var peer=(EdgePeer)tile.Tag;
+                    OfficePlace origin=shelf ? null : frozen.Self;
                     var paths=e.Data.GetData(DataFormats.FileDrop) as string[];
                     // OLE data retrieval can pump messages and change the active surface or roster.
                     if(paths==null || paths.Length==0 || paths.Length>512 || paths.Any(String.IsNullOrWhiteSpace) ||
-                       tile!=selected || !app.CurrentEdgePeer(peer)) return;
+                       tile!=selected || !app.SameDesktop() || !app.CurrentEdgePeer(peer) ||
+                       (!shelf && (frozen==null || app.edgeRoster.Self!=frozen.Self))) return;
                     // Copy the OLE data synchronously. Open the confirmation after Explorer returns.
                     e.Effects=DragDropEffects.Copy;
                     window.Dispatcher.BeginInvoke(new Action(delegate {
-                        app.Guard(delegate {app.ReceiveEdgeDrop(peer,paths);});
+                        app.Guard(delegate {app.ReceiveEdgeDrop(peer,paths,origin);});
                     }));
                 } catch(COMException) {e.Effects=DragDropEffects.None;}
                 finally {app.HideDropEdges();}

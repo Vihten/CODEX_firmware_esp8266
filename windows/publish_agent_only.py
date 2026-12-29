@@ -36,7 +36,9 @@ Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Utility/Microsoft
                 expected = pkg.read(name)
             elif name == "agent-update-public.xml":
                 expected = (trust / name).read_bytes().strip()
-            elif name in {"install_codex_lan_agent.ps1", "start_codex_lan_agent.cmd", "README.txt"}:
+            elif name in {"install_codex_lan_agent.ps1", "start_codex_lan_agent.cmd", "README.txt",
+                          "install_codex_lan_agent.cmd", "update_codex_lan_agent.cmd",
+                          "configure_peer_firewall.ps1", "configure_peer_firewall.cmd"}:
                 # A setup change must already be committed in the trusted source
                 # tree. Compare the actual Git blob, never a local working copy.
                 committed = subprocess.check_output(
@@ -91,7 +93,7 @@ def main():
             if args.go:
                 release.mkdir()
                 for name in FILES:
-                    blob = subprocess.check_output(["git", "-C", str(repo), "show", f"{commit}:windows/agent/{name}"])
+                    blob = subprocess.check_output(["git", "-C", str(repo), "show", f"{commit}:{(CHANNEL / name).as_posix()}"])
                     (release / name).write_bytes(blob)
             # Verify the exact bytes copied into isolation, before staging.
             frozen = Path(temp) / "verified"

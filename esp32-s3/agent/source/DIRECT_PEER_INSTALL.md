@@ -3,20 +3,35 @@
 ## Незалежні оновлення Windows-агента
 
 Для переходу з попередньої версії один раз оновіть агент через вебсторінку
-табло з перехідною прошивкою або розпакуйте [Windows-архів](https://github.com/Vihten/CODEX_firmware_esp8266/raw/refs/heads/main/windows/agent/bootstrap.zip)
+табло з перехідною прошивкою або розпакуйте [Windows-архів](https://github.com/Vihten/CODEX_firmware_esp8266/raw/refs/heads/main/windows/agent-v2/bootstrap.zip)
 і запустіть `update_codex_lan_agent.cmd` під користувачем Windows, який
 встановив агент.
 
 Починаючи з версії `20261201130000`, агент, прив’язаний до табло, сам
-перевіряє підписані оновлення в `windows/agent/` на GitHub. Для цього ПК
+перевіряє підписані оновлення в `windows/agent-v2/` на GitHub. Для цього ПК
 потрібен доступ до GitHub через HTTPS. Кнопка на оновленому табло дозволяє
 запросити позачергову перевірку. Після встановлення новий номер версії
 з’явиться в картці агента, коли ПК знову зв’яжеться з табло.
 
+## Перше встановлення і відновлення мережі
+
+Розпакуйте весь архів. Запустіть install_codex_lan_agent.cmd від імені
+звичайного користувача. Під час встановлення чи ручного оновлення Windows
+попросить підтвердити створення правил чату, якщо їх немає. Лише ця дія
+потребує прав адміністратора. За відмови встановлення продовжиться, але
+вхідні повідомлення та AirDrop можуть бути недоступні. Для керованого
+середовища можна виконати install_codex_lan_agent.cmd -SkipPeerFirewall.
+
+Автооновлення не змінює брандмауер. Якщо табло бачить ПК, а чат не бачить
+колег, запустіть configure_peer_firewall.cmd з розпакованого архіву.
+Перевірте «Мережа і діагностика» → «Стан зв’язку». Правила не відкривають
+загальнодоступні мережі, не прибирають заборон і не змінюють профіль мережі.
+Якщо діє корпоративна заборона або мережа визначена як Public, зверніться до
+адміністратора. Вимикати захист Windows не потрібно.
+
 ## For PCs updated from the controller web page
 
-Download the matching published agent bootstrap archive and extract it. In an
-Administrator terminal opened in the extracted folder, run one command:
+Extract the matching agent bootstrap and run the following from its folder:
 
     .\configure_peer_firewall.cmd
 
@@ -49,4 +64,4 @@ The editable source has a separate agent_chat_peer.ps1 beside
 agent_chat_ipc.ps1. Keep both when running directly from source. The release
 builder and source installer embed the peer functions into agent_chat_ipc.ps1
 for installed use. The existing signed web updater still verifies exactly ten
-files. Firewall setup is a separate, explicit operation.
+files. Firewall setup runs only during interactive setup or explicit repair.

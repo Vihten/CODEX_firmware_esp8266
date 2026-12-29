@@ -12,7 +12,8 @@ param(
     [string]$ColorHex6 = '',
     [ValidatePattern('\A[0-9A-Fa-f]{6}\z')]
     [string]$ControllerDeviceId,
-    [string]$AgentUpdatePublicKeyPath = ''
+    [string]$AgentUpdatePublicKeyPath = '',
+    [switch]$SkipPeerFirewall
 )
 
 $ErrorActionPreference = 'Stop'
@@ -105,17 +106,39 @@ Assert-AgentStartupShortcutOwner $installDirectory $shortcutPath
 $recoveryTask = Get-AgentRecoveryTask
 if ($null -ne $recoveryTask) {
     Assert-AgentRecoveryTaskOwner $installDirectory $recoveryTask
+}
+# Manual installation / repair only. Never request elevation on logon, in
+# the worker or during a background update. Keep the old agent running while
+# the user responds to UAC. A refusal must not strand a partial installation.
+$networkWarning = $null
+if (!$SkipPeerFirewall) {
+    try {
+        $firewallHelper = Join-Path $PSScriptRoot 'configure_peer_firewall.ps1'
+        Assert-AgentPlainPath $firewallHelper
+        $networkWarning = & $firewallHelper -Action Setup
+    } catch {
+        $networkWarning = 'SetupFailed'
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 1223) {
+            Write-Warning 'Firewall setup was declined. Continuing without changing the firewall.'
+        } else { Write-Warning "Could not verify Office Chat firewall rules: $($cause.Message)" }
+    }
+}
+if ($null -ne $recoveryTask) {
     Disable-ScheduledTask -TaskName $recoveryTask.TaskName -TaskPath '\' -ErrorAction Stop | Out-Null
 }
 try {
 
 Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
     Where-Object {
-        $_.ProcessId -ne $PID -and
-        ($_.CommandLine -like "*$installedAgent*" -or $_.CommandLine -like "*$installedSupervisor*")
+        $_.ProcessId -ne $PID -and $_.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId -and
+        $_.CommandLine -match ('(?i)(?:^|\s)-File\s+"?(' + [regex]::Escape($installedAgent) + '|' + [regex]::Escape($installedSupervisor) + ')"?(?=\s|$)')
     } |
     ForEach-Object { [void](Invoke-CimMethod -InputObject $_ -MethodName Terminate) }
 
+# Resolve an interrupted automatic update before writing any new code. The
+# supervisor would otherwise replay the old journal over this manual install.
+Restore-AgentUpdate $installDirectory
 # An explicit reinstall restores a remotely removed agent without resetting its data.
 Reset-AgentActionForReinstall $installDirectory
 
@@ -166,8 +189,15 @@ $shortcut.Save()
 
 $chatSince = [datetime]::UtcNow
 # Register before removing the legacy logon shortcut: failure retains the old autostart.
-Register-AgentRecoveryTask $installDirectory $arguments
-Remove-AgentStartupShortcut $installDirectory
+$taskRegistered = $false
+try {
+    Register-AgentRecoveryTask $installDirectory $arguments
+    $taskRegistered = $true
+} catch {
+    if ($null -ne $recoveryTask) { throw }
+    Write-Warning "Could not register automatic recovery. Keeping the sign-in shortcut. $($_.Exception.Message)"
+}
+if ($taskRegistered) { Remove-AgentStartupShortcut $installDirectory }
 
 if (-not (Test-Path -LiteralPath (Join-Path $installDirectory 'agent-config.txt'))) { @(
     "CollectorHost=$CollectorHost"
@@ -211,9 +241,18 @@ Write-Host "Controller search seed: ${DirectHost}:$DirectPort (DHCP recovery ena
 Write-Host "Direct controller HTTP: http://${displayHost}:$DirectHttpPort/agent"
 Write-Host "Log: $logPath"
 Write-Host 'The agent will start automatically when this user signs in.'
-Write-Host 'Windows also restores a stopped supervisor within one minute while this user is signed in.'
+if ($taskRegistered) { Write-Host 'Windows also restores a stopped supervisor within one minute while this user is signed in.' }
+if ($networkWarning) {
+    Write-Warning 'Chat and AirDrop may be unavailable. Check Network diagnostics in Office Chat.'
+    if ($networkWarning -eq 'SetupFailed') {
+        Write-Warning 'To retry, run configure_peer_firewall.cmd from the extracted archive.'
+    }
+}
 } finally {
     if ($null -ne $recoveryTask) {
         Enable-ScheduledTask -TaskName $recoveryTask.TaskName -TaskPath '\' -ErrorAction Stop | Out-Null
     }
+}
+if (($networkWarning -or !$taskRegistered) -and $env:OFFICE_CHAT_SETUP_CONSOLE -eq '1' -and ![Console]::IsInputRedirected) {
+    [void](Read-Host 'Press Enter to close')
 }

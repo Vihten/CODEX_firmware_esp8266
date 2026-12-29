@@ -49,7 +49,7 @@ try {
         @{id='ABCD1234';name='Vlad';fingerprint=('A'*64);online=$true;trusted=$true}
         @{id='1234ABCD';name='Mykola';fingerprint=('B'*64);online=$false;trusted=$true}
         @{id='1234AAAA';name='Dima';fingerprint=('D'*64);online=$true;trusted=$true})
-    $roster=@{self_id='FFFFFFFF';self_name='Alex';self_fingerprint=('C'*64);agents=$peers;candidates=@()}
+    $roster=@{self_id='FFFFFFFF';self_name='Alex';self_fingerprint=('C'*64);self_ai_working=$false;agents=$peers;candidates=@()}
     Write-ChatObject "$MailboxRoot\roster.json" $roster
     foreach ($peer in $peers) { Write-ChatObject "$MailboxRoot\trusted\$($peer.id).json" $peer }
     $folder=Join-Path $fixture 'Photos'
@@ -84,15 +84,21 @@ try {
         $bounds=[Windows.Forms.Screen]::PrimaryScreen.Bounds
         [Threading.SynchronizationContext]::SetSynchronizationContext([Windows.Threading.DispatcherSynchronizationContext]::new())
         $type.GetField('edgeEnabled',$flags).SetValue($app,$true)
+        $window=[Windows.Window]::new()
+        Write-ChatObject "$MailboxRoot\roster.json" @{self_id=$roster.self_id;agents=@()}
+        RunUI RefreshEdgeRoster
+        for($i=0;$i -lt 50 -and (Field edgeReading);$i++){Pump 100}
+        Check ((Field edgeRoster) -and (Field edgeRoster).Peers.Count -eq 0) 'Expected empty startup roster'
+        Check ((Field edgeReadAfter) -le [datetime]::UtcNow) 'Empty startup roster delayed discovery'
         $roster.agents+=@(
             @{id='A0000001';name='Sasha';fingerprint=('F'*64);online=$true;trusted=$true}
             @{id='A0000002';name='Nestor';fingerprint=('1'*64);online=$true;trusted=$true}
             @{id='A0000003';name='Oleg';fingerprint=('2'*64);online=$true;trusted=$true})
         Write-ChatObject "$MailboxRoot\roster.json" $roster
         foreach ($peer in $roster.agents) { Write-ChatObject "$MailboxRoot\trusted\$($peer.id).json" $peer }
-        $window=[Windows.Window]::new()
         RunUI RefreshEdgeRoster
-        for($i=0;$i -lt 50 -and !(Field edgeRoster);$i++){Pump 100}
+        for($i=0;$i -lt 50 -and (Field edgeReading);$i++){Pump 100}
+        Check ((Field edgeReadAfter) -gt [datetime]::UtcNow) 'Populated roster lost its cache'
         $window.Close()
         $r=Field edgeRoster
         Check ($r.Peers.Count -eq 5 -and $r.Self.Name -ceq 'Олексій') 'Bad cold roster'
@@ -111,6 +117,25 @@ try {
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $text) -eq 'None' -and !$side.Expanded) 'Accepted text'
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $data) -eq 'Copy' -and $side.Expanded) 'Side expansion'
         Capture 'neighbor.png'
+        # The surface keeps its layout during a drag, but the binding can change underneath it.
+        $changed=$app.Call('edge-roster')
+        ($changed.map_seats | Where-Object id -eq 'ABCD1234').fingerprint='E'*64
+        RunUI CacheEdgeRoster @($changed)
+        Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDropEvent) $data) -eq 'None') 'Changed peer acknowledged to Explorer'
+        Check (!$window.IsVisible -and !$side.Expanded -and !(Inner $side 'selected') -and !(Field dragRoster)) 'Stale drop retained hover'
+        RunUI CacheEdgeRoster @($app.Call('edge-roster'))
+        Arm 1 ($bounds.Height/2)
+        Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $data) -eq 'Copy') 'Side failed to rearm'
+        $null=Gesture $window.Content ([Windows.DragDrop]::PreviewDragLeaveEvent) $data
+        Check (!(Inner $side 'selected')) 'Drag leave retained recipient'
+        Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDropEvent) $data) -eq 'None') 'Side accepted drop after leave'
+        Arm 1 ($bounds.Height/2)
+        $invalid=[Windows.DataObject]::new()
+        $invalid.SetData([Windows.DataFormats]::FileDrop,[string[]]@($file,'  '))
+        $null=Gesture $window.Content ([Windows.DragDrop]::PreviewDragEnterEvent) $invalid
+        Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDropEvent) $invalid) -eq 'None') 'Accepted blank file path'
+        Pump 100
+        Check (!(Field composerWindow) -and !(Field deskDrop) -and !(Field dragRoster) -and !$window.IsVisible) 'Rejected drop retained UI'
         Arm ($bounds.Width/2) 1
         $shelf=Field edgeShelf
         $window=Inner $shelf 'window'
@@ -135,8 +160,9 @@ try {
         Check ((Field deskConfirm).IsEnabled -and (Field deskDrop).Files.Count -eq 2) 'No files on edge drop'
         Check (!(Get-ChildItem "$MailboxRoot/outbox")) 'Edge transfer skipped confirmation'
         Click (Field deskCancel)
-        Check (!(Field deskDrop)) 'Cancel failed'
-        'PASS cold edge roster, seat directions, top panel, drop preview, cancel, no automatic sending'
+        Check (!(Field deskDrop) -and !(Field dragRoster) -and !$shelf.Expanded -and !(Inner $shelf 'selected')) 'Cancel retained drop state'
+        Check (!(Get-ChildItem "$MailboxRoot/outbox")) 'Cancelled transfer queued a file'
+        'PASS cold edge roster, changed peer, drag leave, invalid paths, top panel, drop preview, cancel, no automatic sending'
         return
     }
     RunUI BuildComposer

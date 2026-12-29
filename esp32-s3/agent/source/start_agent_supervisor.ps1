@@ -138,7 +138,7 @@ try {
     ) -join ' '
     while ($true) {
         $startedProvisional = $pendingHealth
-        $restartEvent = $null
+        $restartEvent = $trayHealth = $lastTrayPulse = $null
         $updateMap = $updateView = $null
         $trayCheckPending = $false
         $trayRestart = $false
@@ -167,7 +167,11 @@ try {
             if ([IO.File]::Exists("$control.stop")) { return }
             $previousRestart = $env:LED_FORGE_TRAY_RESTART
             $previousUpdate = $env:LED_FORGE_TRAY_UPDATE
+            $previousParent = $env:LED_FORGE_AGENT_PARENT
+            $previousHealth = $env:LED_FORGE_TRAY_HEALTH
             try {
+                $env:LED_FORGE_AGENT_PARENT = "$PID/" + [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks
+                $env:LED_FORGE_TRAY_HEALTH = $null
                 $env:LED_FORGE_TRAY_RESTART = $null
                 $env:LED_FORGE_TRAY_UPDATE = $null
                 if ($installedTray -and $loadedHelper) {
@@ -179,6 +183,12 @@ try {
                     $restartEvent = [Threading.EventWaitHandle]::new($false,'ManualReset',$name,[ref]$created,$acl)
                     if (-not $created) { throw 'Worker restart event already exists' }
                     $env:LED_FORGE_TRAY_RESTART = $name
+                    if ($startedProvisional) {
+                        $healthName = 'Local\LEDForgeTrayHealth-' + [guid]::NewGuid().ToString('N')
+                        $trayHealth = [Threading.EventWaitHandle]::new($false,'AutoReset',$healthName,[ref]$created,$acl)
+                        if (!$created) { throw 'Worker health event already exists' }
+                        $env:LED_FORGE_TRAY_HEALTH = $healthName
+                    }
                     try {
                         $updateName = 'Local\LEDForgeTrayUpdate-' + [guid]::NewGuid().ToString('N')
                         $mapAcl = [IO.MemoryMappedFiles.MemoryMappedFileSecurity]::new()
@@ -196,6 +206,8 @@ try {
             } finally {
                 $env:LED_FORGE_TRAY_RESTART = $previousRestart
                 $env:LED_FORGE_TRAY_UPDATE = $previousUpdate
+                $env:LED_FORGE_AGENT_PARENT = $previousParent
+                $env:LED_FORGE_TRAY_HEALTH = $previousHealth
             }
             $watch = [Diagnostics.Stopwatch]::StartNew()
             $lastCheck = 0
@@ -246,11 +258,16 @@ try {
                     if ($now -lt $lastHealthCheck -or ($now - $lastHealthCheck).TotalSeconds -ge 8) {
                         # Missed an entire heartbeat freshness window. Revalidate after resume.
                         $healthySince = $null
+                        $lastTrayPulse = $null
                         $healthDeadline = $now.AddSeconds(60)
                     }
                     $lastHealthCheck = $now
                     $stamp = [IO.File]::GetLastWriteTimeUtc("$control.health")
                     $fresh = $stamp -gt $now.AddSeconds(-8) -and $stamp -le $now
+                    if ($trayHealth) {
+                        if ($trayHealth.WaitOne(0)) { $lastTrayPulse = $now }
+                        $fresh = $fresh -and $lastTrayPulse -and $lastTrayPulse -gt $now.AddSeconds(-8)
+                    }
                     if ($fresh) {
                         if ($null -eq $healthySince) { $healthySince = $now }
                         if ($now -ge $healthySince.AddSeconds(15)) {
@@ -260,7 +277,11 @@ try {
                             break
                         }
                     } else { $healthySince = $null }
-                    if ($pendingHealth -and $now -ge $healthDeadline) { break }
+                    if ($pendingHealth -and $now -ge $healthDeadline) {
+                        $reason = if ($trayHealth -and (!$lastTrayPulse -or $lastTrayPulse -le $now.AddSeconds(-8))) { 'chat dispatcher' } else { 'agent worker' }
+                        Add-Content -LiteralPath $LogPath -Value "Update rollback: no stable heartbeat from $reason." -ErrorAction SilentlyContinue
+                        break
+                    }
                     continue
                 }
                 # Sample local progress independently of network traffic and wall-clock changes.
@@ -499,6 +520,7 @@ try {
                 if (-not $download.HasExited) { $download.Kill() }
             }
             if ($restartEvent) { $restartEvent.Dispose() }
+            if ($trayHealth) { $trayHealth.Dispose() }
             if ($updateView) { $updateView.Dispose() }
             if ($updateMap) { $updateMap.Dispose() }
             if ($null -ne $child) {

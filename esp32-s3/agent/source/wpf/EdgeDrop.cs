@@ -71,8 +71,8 @@ namespace OfficeChat {
             if(!edgeEnabled || edgeReading || stopping || DateTime.UtcNow<edgeReadAfter ||
                !(System.Threading.SynchronizationContext.Current is DispatcherSynchronizationContext)) return;
             edgeReading=true;
-            edgeReadAfter=DateTime.UtcNow.AddSeconds(5);
             var prior=edgeRoster;
+            edgeReadAfter=DateTime.UtcNow.AddSeconds(prior==null || prior.Peers.Count==0 ? 1 : 5);
             try {
                 var snapshot=await Task.Run(delegate {return Call("edge-roster");});
                 if(!stopping && prior==edgeRoster && edgeEnabled) CacheEdgeRoster(snapshot);
@@ -82,9 +82,12 @@ namespace OfficeChat {
 
         void CacheEdgeRoster(Dictionary<string,object> data) {
             long until;
-            if(!Int64.TryParse(Detail(data,"activity_expires_ms"),out until)) return;
             string self=Detail(data,"self_id");
-            if(!IsPeerId(self)) return;
+            if(!IsPeerId(self) || !Int64.TryParse(Detail(data,"activity_expires_ms"),out until)) {
+                edgeRoster=null;
+                edgeReadAfter=DateTime.MinValue;
+                return;
+            }
             var rows=DetailRows(data,"map_seats").ToArray();
             var roster=new EdgeRoster {Until=until};
             foreach(var place in OfficeLayout) {
@@ -98,7 +101,10 @@ namespace OfficeChat {
                     Palette=Detail(row,"avatar_palette"),Seat=new ComposerSeat {Id=id,Pin=pin,Name=place.Name}});
             }
             edgeRoster=roster;
-            edgeReadAfter=DateTime.UtcNow.AddSeconds(until>DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()+10000 ? 8 : 2);
+            // The worker publishes an empty roster before discovery. Let the next
+            // tray poll pick up the first neighbors without waiting out the cache.
+            edgeReadAfter=roster.Peers.Count==0 ? DateTime.MinValue :
+                DateTime.UtcNow.AddSeconds(until>DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()+10000 ? 8 : 2);
         }
 
         [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
@@ -167,10 +173,15 @@ namespace OfficeChat {
             edgeSide.Place(screen,p,side,vertical,peer);
         }
 
+        // Freeze tile positions during a drag, never the recipient's eligibility.
+        bool CurrentEdgePeer(EdgePeer peer) {
+            return edgeRoster!=null && edgeRoster.Until>DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&
+                edgeRoster.Peers.Any(p=>p.Place==peer.Place && p.Seat.Id==peer.Seat.Id && p.Seat.Pin==peer.Seat.Pin);
+        }
+
         void ReceiveEdgeDrop(EdgePeer peer,string[] paths) {
             if(stopping || composerExit || deskDrop!=null || deskPublishing || !edgeEnabled) return;
-            if(edgeRoster==null || edgeRoster.Until<=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() ||
-               !edgeRoster.Peers.Any(p=>p.Place==peer.Place && p.Seat.Id==peer.Seat.Id && p.Seat.Pin==peer.Seat.Pin)) {
+            if(!CurrentEdgePeer(peer)) {
                 tray.ShowBalloonTip(3500,"AirDrop","Стіл недоступний. Перевірте отримувача в кабінеті.",Forms.ToolTipIcon.Warning);
                 return;
             }
@@ -294,8 +305,8 @@ namespace OfficeChat {
                 if(frozen==null || frozen.Until<=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() ||
                    (e.AllowedEffects&DragDropEffects.Copy)==0 || !e.Data.GetDataPresent(DataFormats.FileDrop)) return null;
                 Expand();
-                if(!shelf) return tiles[0];
-                return tiles.FirstOrDefault(t=>new Rect(t.RenderSize).Contains(e.GetPosition(t)));
+                var tile=shelf ? tiles.FirstOrDefault(t=>new Rect(t.RenderSize).Contains(e.GetPosition(t))) : tiles[0];
+                return tile!=null && app.CurrentEdgePeer((EdgePeer)tile.Tag) ? tile : null;
             }
             void Over(object sender,DragEventArgs e) {
                 e.Handled=true;
@@ -307,10 +318,12 @@ namespace OfficeChat {
                 e.Handled=true;e.Effects=DragDropEffects.None;
                 try {
                     var tile=Hit(e);
-                    if(tile==null || (shelf && tile!=selected)) return;
+                    if(tile==null || tile!=selected) return;
                     var peer=(EdgePeer)tile.Tag;
                     var paths=e.Data.GetData(DataFormats.FileDrop) as string[];
-                    if(paths==null || paths.Length==0) return;
+                    // OLE data retrieval can pump messages and change the active surface or roster.
+                    if(paths==null || paths.Length==0 || paths.Length>512 || paths.Any(String.IsNullOrWhiteSpace) ||
+                       tile!=selected || !app.CurrentEdgePeer(peer)) return;
                     // Copy the OLE data synchronously. Open the confirmation after Explorer returns.
                     e.Effects=DragDropEffects.Copy;
                     window.Dispatcher.BeginInvoke(new Action(delegate {

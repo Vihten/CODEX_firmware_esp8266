@@ -357,7 +357,23 @@ function Complete-WpfPublication($stage,$id) {
         $msg = Read-ChatObject $envelope 2MB
         $record = Read-ChatObject $ready 2MB
         if ($msg.id -cne $id -or $record.id -cne $id -or $record.digest -cne (Get-ChatDraftDigest $msg) -or
+            $msg.recipient_ids -isnot [array] -or !$msg.recipient_ids.Count -or $record.targets -isnot [array] -or
             ($record.targets.id -join ',') -cne ($msg.recipient_ids -join ',')) { throw 'Пошкоджено запис доставки.' }
+        foreach ($target in $record.targets) {
+            if ($target.state -cne 'pending' -or ($target.id -cne 'board' -and !(Test-PeerFingerprint $target.pin))) {
+                throw 'Пошкоджено запис доставки.'
+            }
+        }
+        # A crash can follow journal publication but precede the outbox rename.
+        # Never revive an old delivery or replace its pinned recipients.
+        if ([IO.File]::Exists($outbox) -or [IO.File]::Exists((Join-Path $MailboxRoot "failed/$id.json")) -or
+            [IO.File]::Exists((Join-Path $MailboxRoot "recovered/$id.json"))) { throw 'Повідомлення вже оброблено.' }
+        if ([IO.File]::Exists($journal)) {
+            $existing = Read-ChatObject $journal 2MB
+            if ((ConvertTo-Json $existing -Depth 5 -Compress) -cne (ConvertTo-Json $record -Depth 5 -Compress)) {
+                throw 'Запис доставки змінився.'
+            }
+        }
         if ($msg.attachment) {
             if ([IO.File]::Exists($bytes)) { [IO.File]::Move($bytes,$dest) }
             if (!(Get-ChatAttachmentPath $MailboxRoot $id $msg.attachment)) { throw 'Файл у черзі недоступний.' }
@@ -368,18 +384,35 @@ function Complete-WpfPublication($stage,$id) {
     [IO.File]::Delete($ready)
 }
 
-function Sync-WpfPublications($stage) {
+function Open-WpfWriterLock($stage) {
+    $lockPath = Join-Path $stage 'writer.lock'
+    Assert-AgentPlainPath $lockPath
+    [IO.File]::Open($lockPath,'OpenOrCreate','ReadWrite','None')
+}
+
+function Sync-WpfPublications($stage,[switch]$ReadyOnly) {
     # Caller holds the per-mailbox writer lock. A ready record is the commit
     # point. Leftovers before it are private copies and can be discarded.
+    $deferred = @{}
     foreach ($file in [IO.Directory]::EnumerateFiles($stage,'*.ready')) {
-        Complete-WpfPublication $stage ([IO.Path]::GetFileNameWithoutExtension($file))
+        $id = [IO.Path]::GetFileNameWithoutExtension($file)
+        if ($id -cnotmatch $chatUuid -or [IO.Path]::GetFileName($file) -cne "$id.ready") { continue }
+        try { Complete-WpfPublication $stage $id }
+        catch {
+            # A damaged or temporarily locked commit must neither prevent other
+            # conversations from opening nor lose its files in orphan cleanup.
+            $deferred[$id] = $true
+            Write-Verbose "Deferred committed publication $id : $_"
+        }
     }
+    if ($ReadyOnly) { return }
     foreach ($folder in 'outbox','outgoing-attachments') {
         $dir = Join-Path $stage $folder
         Assert-AgentPlainPath $dir
         if (![IO.Directory]::Exists($dir)) { continue }
         foreach ($file in [IO.Directory]::EnumerateFiles($dir)) {
-            if ([IO.Path]::GetFileNameWithoutExtension($file) -cmatch $chatUuid) {
+            $fileId = [IO.Path]::GetFileNameWithoutExtension($file)
+            if ($fileId -cmatch $chatUuid -and !$deferred[$fileId]) {
                 Assert-AgentPlainPath $file
                 [IO.File]::Delete($file)
             }
@@ -1096,9 +1129,7 @@ function Invoke-WpfChatAction {
         if ($Action -in 'composer-save','composer-clear','composer-send','desk-drop','composer-load','composer-recover','composer-recover-id','ConversationEnsure','Reply','MarkRead','approve','replace-peer') {
             Assert-AgentPlainPath $stage
             [void][IO.Directory]::CreateDirectory($stage)
-            $lockPath = Join-Path $stage 'writer.lock'
-            Assert-AgentPlainPath $lockPath
-            $lock = [IO.File]::Open($lockPath,'OpenOrCreate','ReadWrite','None')
+            $lock = Open-WpfWriterLock $stage
             if ($Action -ne 'MarkRead') { Sync-WpfPublications $stage }
         }
         switch ($Action) {
@@ -1289,3 +1320,19 @@ function Invoke-WpfChatAction {
         if ($lock) { $lock.Dispose() }
     }
 }
+
+# The tray loads this bridge before opening any windows. Finish committed
+# renames only, without loading the composer or cleaning uncommitted files.
+function Restore-WpfPublications {
+    if (!$MailboxRoot) { return }
+    $lock = $null
+    try {
+        $stage = Join-Path $MailboxRoot 'wpf-pending'
+        if (![IO.Directory]::Exists($stage)) { return }
+        Assert-AgentPlainPath $stage
+        $lock = Open-WpfWriterLock $stage
+        Sync-WpfPublications $stage -ReadyOnly
+    } catch { Write-Verbose "Deferred startup publication recovery: $_" }
+    finally { if ($lock) { $lock.Dispose() } }
+}
+Restore-WpfPublications

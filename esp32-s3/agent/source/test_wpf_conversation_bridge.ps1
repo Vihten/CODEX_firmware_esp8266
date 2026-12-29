@@ -11,6 +11,52 @@ function Action([string]$name,[string[]]$parameters=@()) {
 }
 function Check($condition,$message) { if (!$condition) { throw $message } }
 try {
+    & {
+        $MailboxRoot = Join-Path $fixture 'startup'
+        Initialize-ChatMailbox $MailboxRoot
+        $stage = Join-Path $MailboxRoot 'wpf-pending'
+        [void][IO.Directory]::CreateDirectory("$stage/outbox")
+        $ctx = @{Client='FFFFFFFF';Bindings=@{ABCD1234=@{name='Alex';fingerprint=('A'*64)}}}
+        $ids = @{}
+        foreach ($case in 'invalid','conflict','failed','draft','ready','journal') {
+            $id = $ids[$case] = [guid]::NewGuid().ToString()
+            $msg = @{id=$id;recipient_ids=@('ABCD1234');text=$case}
+            Write-ChatObject "$stage/outbox/$id.json" $msg
+            if ($case -eq 'draft') {
+                Write-ChatObject "$MailboxRoot/composer-draft.json" @{text='unsent';sending_id=$id}
+                continue
+            }
+            $record = New-ChatDelivery $ctx $msg $false
+            if ($case -eq 'invalid') { $record.digest='wrong' }
+            Write-ChatObject "$stage/$id.ready" $record
+            if ($case -eq 'failed') { Write-ChatObject "$MailboxRoot/failed/$id.json" $msg }
+            if ($case -eq 'conflict') { $record.targets[0].pin='B'*64 }
+            if ($case -in 'conflict','journal') { Write-ChatObject "$MailboxRoot/deliveries/$id.json" $record }
+        }
+        $draftHash = (Get-FileHash "$MailboxRoot/composer-draft.json").Hash
+        $busy = [IO.File]::Open("$stage/writer.lock",'OpenOrCreate','ReadWrite','None')
+        try { . (Join-Path $PSScriptRoot wpf/Bridge.ps1) } finally { $busy.Dispose() }
+        Check (!(Get-ChildItem "$MailboxRoot/outbox")) 'Startup ignored writer lock'
+        . (Join-Path $PSScriptRoot wpf/Bridge.ps1)
+        foreach ($case in 'ready','journal') {
+            $id = $ids[$case]
+            Check ((Read-ChatObject "$MailboxRoot/outbox/$id.json").text -ceq $case -and
+                (Read-ChatObject "$MailboxRoot/deliveries/$id.json").targets[0].pin -ceq ('A'*64) -and
+                ![IO.File]::Exists("$stage/$id.ready")) 'Committed publication was not finished at bridge load'
+        }
+        Check (@(Get-ChildItem "$MailboxRoot/outbox").Count -eq 2) 'Uncommitted or conflicting publication escaped staging'
+        [IO.File]::Delete("$MailboxRoot/outbox/$($ids.ready).json")
+        . (Join-Path $PSScriptRoot wpf/Bridge.ps1)
+        Check (@(Get-ChildItem "$MailboxRoot/outbox").Count -eq 1 -and
+            [IO.File]::Exists("$stage/outbox/$($ids.draft).json") -and
+            (Get-FileHash "$MailboxRoot/composer-draft.json").Hash -ceq $draftHash) 'Startup retried a delivery or touched the draft'
+        $lock = Open-WpfWriterLock $stage
+        try { Sync-WpfPublications $stage } finally { $lock.Dispose() }
+        foreach ($case in 'invalid','conflict','failed') {
+            Check ([IO.File]::Exists("$stage/outbox/$($ids[$case]).json") -and
+                ![IO.File]::Exists("$MailboxRoot/outbox/$($ids[$case]).json")) 'Unresolved message deleted or published'
+        }
+    }
     Initialize-ChatMailbox $MailboxRoot
     $acl = [IO.Directory]::GetAccessControl($MailboxRoot)
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User

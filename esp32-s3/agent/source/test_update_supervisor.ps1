@@ -1,9 +1,10 @@
-﻿param([ValidateSet('Failed', 'Healthy', 'Resume', 'LateEnrollment', 'NoIdentity', 'StopTimeout', 'ForcedHealthy')][string]$Scenario = 'Failed')
+﻿param([ValidateSet('Failed', 'Healthy', 'Resume', 'LateEnrollment', 'NoIdentity', 'StopTimeout', 'ForcedHealthy', 'ChatReady', 'ChatMissing')][string]$Scenario = 'Failed')
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'agent_update.ps1')
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('lfau-supervisor-' + [guid]::NewGuid().ToString('N'))
 $previousLocalAppData = $env:LOCALAPPDATA
-$expectCommit = $Scenario -in @('Healthy','Resume','ForcedHealthy')
+$expectCommit = $Scenario -in @('Healthy','Resume','ForcedHealthy','ChatReady')
+$chatTrial = $Scenario -in 'ChatReady','ChatMissing'
 $forcedStop = $Scenario -in @('ForcedHealthy','StopTimeout')
 $mockState = [pscustomobject]@{ Launches = 0; Sleeps = 0; Downloaded = $false; Reloaded = $false; Clock = [DateTime]::UtcNow; PollTimes = @(); Slices = 0; StopEvents = @(); TrialVersion = 0; HungWorker = $null }
 try {
@@ -32,7 +33,8 @@ try {
     if ($null -eq $pollHelper) { throw 'Missing background poll entry point' }
     $mockHelper = 'function Start-AgentUpdateDownloader([string]$Root) { Start-Process -FilePath "mock-only" -ArgumentList "agent_update_download.ps1" -WorkingDirectory $Root -WindowStyle Hidden -PassThru }'
     $supervisorSource = $supervisorSource.Replace($pollHelper.Extent.Text, $mockHelper)
-    if ($forcedStop -or $Scenario -eq 'Resume') { $supervisorSource = $supervisorSource.Replace('[DateTime]::UtcNow', '$mockState.Clock') }
+    if ($chatTrial) { $supervisorSource = $supervisorSource.Replace('if ($installedTray -and $loadedHelper) {','if ($true) {') }
+    if ($forcedStop -or $Scenario -eq 'Resume' -or $chatTrial) { $supervisorSource = $supervisorSource.Replace('[DateTime]::UtcNow', '$mockState.Clock') }
     [IO.File]::WriteAllText($supervisorPath, $supervisorSource)
     if ($Scenario -eq 'ForcedHealthy') {
         $hungScript = @'
@@ -74,7 +76,11 @@ Start-Sleep -Seconds 120
             if ($mockState.Launches -eq 2) {
                 $mockState.TrialVersion = Get-AgentInstalledVersion $testRoot
                 if (-not [IO.File]::Exists("$testRoot/.agent-update-journal.json")) { throw 'Trial launched without journal' }
-                if (-not $expectCommit) { $object.Kind = 'failed-worker'; $object.HasExited = $true }
+                if ($chatTrial) {
+                    if (!$env:LED_FORGE_TRAY_HEALTH -or !$env:LED_FORGE_AGENT_PARENT) { throw 'Missing per-worker launch tokens' }
+                    $mockState | Add-Member NoteProperty Health ([Threading.EventWaitHandle]::OpenExisting($env:LED_FORGE_TRAY_HEALTH))
+                }
+                if (!$expectCommit -and !$chatTrial) { $object.Kind = 'failed-worker'; $object.HasExited = $true }
                 else {
                     $object.Kind = 'healthy-worker'
                     if ($ArgumentList -notmatch '-UpdateControlPath "([^"]+)"') { throw 'Missing worker control path' }
@@ -100,7 +106,8 @@ Start-Sleep -Seconds 120
                 }
                 if (-not (Test-Path -LiteralPath (Join-Path $testRoot '.agent-update-journal.json'))) { $this.HasExited = $true; return $true }
                 [IO.File]::WriteAllText(($this.Control + '.health'), 'mock heartbeat')
-                if ($Scenario -in @('Resume','ForcedHealthy')) {
+                if ($Scenario -eq 'ChatReady') { [void]$mockState.Health.Set() }
+                if ($Scenario -in @('Resume','ForcedHealthy') -or $chatTrial) {
                     $mockState.Clock = $mockState.Clock.AddSeconds(1)
                     # First resume with a fresh beat, then resume with the old stale beat.
                     if ($Scenario -eq 'Resume' -and $this.Calls -in @(12,24)) { $mockState.Clock = $mockState.Clock.AddHours(1) }
@@ -166,6 +173,7 @@ Start-Sleep -Seconds 120
         throw "Unexpected update lifecycle: $($mockState | ConvertTo-Json -Compress); $detail"
     }
     $package = Test-AgentPackage $testRoot $stage 1
+    if ($Scenario -eq 'ChatMissing' -and !(Select-String -Quiet -LiteralPath "$testRoot/agent.log" -SimpleMatch 'no stable heartbeat from chat dispatcher')) {throw 'Missing chat rollback reason'}
     foreach ($name in Get-AgentCodeFiles) {
         $path = Join-Path $testRoot $name
         if ($expectCommit) {
@@ -195,6 +203,7 @@ Start-Sleep -Seconds 120
     }
     Write-Host "PASS: $Scenario supervisor lifecycle with signed package, probation and byte-verified commit/rollback. Network polling and supervisor handoff mocked."
 } finally {
+    if ($mockState.Health) { $mockState.Health.Dispose() }
     if ($mockState.HungWorker) {
         try {
             if (-not $mockState.HungWorker.HasExited) {

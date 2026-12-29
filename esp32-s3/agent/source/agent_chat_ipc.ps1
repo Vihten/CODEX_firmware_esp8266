@@ -468,15 +468,24 @@ function New-ChatTrustBinding($directory,$row) {
 
 function Get-ChatTrustState($directory,$Context) {
     $bindings = @{}
+    $readErrors = @{}
     $pins = @{}
     $files = 0
     foreach ($file in [IO.Directory]::EnumerateFiles($directory,'*.json')) {
         $files++
-        try { $row = Read-ChatObject $file } catch { continue }
+        $id = [IO.Path]::GetFileNameWithoutExtension($file)
+        try { $row = Read-ChatObject $file } catch {
+            # An unreadable file grants no trust. Only an I/O failure on an
+            # existing binding can pause a pinned delivery for another scan.
+            $cause = $_.Exception.GetBaseException()
+            if ($cause -is [IO.IOException] -and $cause -isnot [IO.FileNotFoundException] -and
+                $cause -isnot [IO.DirectoryNotFoundException] -and $id -cmatch '\A[0-9A-F]{8}\z' -and
+                [IO.File]::Exists($file)) { $readErrors[$id] = $true }
+            continue
+        }
         if ($row.fingerprint -is [string] -and $row.fingerprint -cmatch '\A[0-9A-F]{64}\z') {
             $pins[$row.fingerprint] = 1 + [int]$pins[$row.fingerprint]
         }
-        $id = [IO.Path]::GetFileNameWithoutExtension($file)
         if ($row.id -cne $id -or $id -ceq $Context.Client -or $row.fingerprint -ceq $Context.Peer.Pin -or
             -not (Test-ChatPeerFields $row.id $row.name $row.fingerprint)) { continue }
         if ($bindings.Count -lt 64) { $bindings[$id] = $row }
@@ -484,7 +493,7 @@ function Get-ChatTrustState($directory,$Context) {
     foreach ($id in @($bindings.Keys)) {
         if ($pins[$bindings[$id].fingerprint] -ne 1) { $bindings.Remove($id) }
     }
-    @{Bindings=$bindings;Pins=$pins;Count=$files}
+    @{Bindings=$bindings;Pins=$pins;Count=$files;ReadErrors=$readErrors}
 }
 
 function Sync-ChatTrust($Root,$Context) {
@@ -546,6 +555,7 @@ function Sync-ChatTrust($Root,$Context) {
         }
     }
     $Context.Bindings = $bindings
+    $Context.TrustReadErrors = $state.ReadErrors
 }
 
 function Update-ChatCertificateContinuity($Root,$Context) {
@@ -978,8 +988,7 @@ function Get-ChatPeerVerdict($Peer) {
         }
     }
     if ($Peer.board_online -eq $true) {
-        # A PC with blocked inbound traffic still announces itself, so its firewall is not the cause.
-        return 'Табло бачить цей ПК, але його оголошення сюди не доходять: інша підмережа, ізоляція клієнтів Wi-Fi або прямий чат на тому ПК не запущено.'
+        return 'Табло бачить цей ПК, але його оголошення сюди не доходять. Перевірте вхідний UDP 4214 на цьому ПК, підмережу, ізоляцію Wi-Fi і запуск чату в колеги.'
     }
     if ($Peer.board_online -eq $false) { return 'Табло теж не бачить цей ПК: ймовірно, він вимкнений або агент не працює.' }
     if ($o) { return "Останнє оголошення $([int]$o.age_s) с тому." }
@@ -1103,7 +1112,7 @@ function Publish-ChatDiagnostics($Root,$Context,[switch]$Force) {
         $blocked = @($network.firewall.rules | Where-Object { $_.action -eq 'Block' -and $_.applies -ne $false })
         if ($blocked.Count) { $warnings += "Брандмауер має правило, що блокує чат: $(@($blocked.name) -join ', ')." }
         if (-not @($allowed | Where-Object udp4214).Count -or -not @($allowed | Where-Object tcp4215).Count) {
-            $warnings += 'Немає правила брандмауера, що дозволяє вхідні UDP 4214 і TCP 4215. Інші ПК можуть бачити цей ПК, але цей ПК не отримає їхніх відповідей і повідомлень. Запустіть configure_peer_firewall.cmd від імені адміністратора.'
+            $warnings += 'Немає правила брандмауера, що дозволяє вхідні UDP 4214 і TCP 4215. Запустіть configure_peer_firewall.cmd із розпакованого архіву та підтвердьте запит Windows.'
         }
     }
     if ($network) {
@@ -1740,6 +1749,9 @@ function Invoke-ChatBoardCycle($Root,$EndpointPath,$Context) {
 }
 
 function Test-ChatRetryState($Target) {
+    # A retry reuses the exact manifest and UUID. Never rebuild a changed
+    # tree under that identity, or offer a retry that cannot succeed.
+    if ($Target.requires_reselection) { return $false }
     $Target.state -cin @('failed','uncertain','cancelled') -or ($Target.state -ceq 'pending' -and ($Target.file_error -or $Target.text_error))
 }
 
@@ -1952,13 +1964,26 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
         $task = $Context.TransferJobs[$key]
         $marker = Join-Path $Root "attempts/$key.$([long]$t.generation).cancel"
         $cancel = [IO.File]::Exists($marker)
-        $revoked = $Context.Bindings[$t.id].fingerprint -cne $t.pin
+        $binding = $Context.Bindings[$t.id]
+        $defer = !$binding -and $t.pin -and $Context.TrustReadErrors -and $Context.TrustReadErrors.ContainsKey($t.id)
+        $revoked = !$t.pin -or !$binding -or $binding.fingerprint -cne $t.pin
         $before = ConvertTo-Json $t -Compress
+        # Cancellation can finish after the next successful trust scan. Only
+        # associate that pause with this task, never a new one after restart.
+        $paused = $task -and $t.trust_paused
+        if (!$task) { $t.PSObject.Properties.Remove('trust_paused') }
         try {
             if ($task) {
-                if (($cancel -or $revoked) -and !$task.IsCompleted) { $Context.Peer.CancelFile2($id,$t.id) }
+                if (($cancel -or $revoked) -and !$task.IsCompleted) {
+                    if ($defer) {
+                        $paused = $true
+                        $t | Add-Member NoteProperty trust_paused $true -Force
+                    }
+                    $Context.Peer.CancelFile2($id,$t.id)
+                }
                 if ($task.IsCompleted) {
                     $Context.TransferJobs.Remove($key)
+                    $t.PSObject.Properties.Remove('trust_paused')
                     $receipt = $task.GetAwaiter().GetResult()
                     if ($receipt -cne $id) { throw 'Invalid receipt' }
                     $t.state = 'delivered'
@@ -1972,6 +1997,7 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
                     $t | Add-Member NoteProperty bytes_per_second ([double]$p.bytes_per_second) -Force
                 }
             } elseif ($cancel) { $t.state = 'cancelled'; $t.file_phase = 'cancelled' }
+            elseif ($defer) { $t.file_phase = 'waiting' }
             elseif ($revoked) { throw 'Recipient binding changed' }
             elseif ($prepError) { throw $prepError }
             elseif (![IO.File]::Exists($manifestPath)) {
@@ -1993,7 +2019,10 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
                 # Serialize batches for a single PC, keep different PCs parallel.
                 if ($Context.TransferJobs.Keys -like "*.$($t.id)") { continue }
                 if (!$manifest) { $manifest = Read-ChatObject $manifestPath 32MB }
-                if ($manifest.digest -cne $Record.digest) { throw 'Attachment manifest changed' }
+                if ($manifest.digest -isnot [string] -or $manifest.digest -cne $Record.digest) {
+                    $t | Add-Member NoteProperty requires_reselection $true -Force
+                    throw 'Attachment manifest changed'
+                }
                 if ($manifest.root_sizes -is [array] -and $manifest.root_sizes.Count -eq $Record.items.Count) {
                     for ($i=0; $i -lt $Record.items.Count; $i++) {
                         $Record.items[$i] | Add-Member NoteProperty size $manifest.root_sizes[$i] -Force
@@ -2018,6 +2047,10 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
             # never mark complete until it acknowledges the verified full file.
             $recoverPrefix = $why -eq 'remote-integrity' -and !$t.integrity_retried
             if ($cancel) { $t.state = 'cancelled'; $t.file_phase = 'cancelled' }
+            elseif ($defer -or ($paused -and !$revoked -and ($task.IsCanceled -or $task.IsFaulted))) {
+                $t.file_phase = 'waiting'
+                $why = 'interrupted'
+            }
             elseif (($transient -or $recoverPrefix) -and !$revoked -and !$prepError) {
                 if ($recoverPrefix) { $t | Add-Member NoteProperty integrity_retried $true -Force }
                 $attempt = [Math]::Min(5,1+[int]$t.file_retries)

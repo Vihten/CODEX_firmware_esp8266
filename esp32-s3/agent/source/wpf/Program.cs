@@ -121,6 +121,15 @@ namespace OfficeChat {
                 throw new InvalidDataException("Invalid bridge response for "+action);
             return (Dictionary<string,object>)payload;
         }
+        static EventWaitHandle OpenHealthEvent() {
+            var name=Environment.GetEnvironmentVariable("LED_FORGE_TRAY_HEALTH");
+            Guid token;
+            const string prefix=@"Local\LEDForgeTrayHealth-";
+            if (name==null || !name.StartsWith(prefix,StringComparison.Ordinal) ||
+                !Guid.TryParseExact(name.Substring(prefix.Length),"N",out token)) return null;
+            EventWaitHandle handle;
+            return EventWaitHandle.TryOpenExisting(name,EventWaitHandleRights.Modify,out handle) ? handle : null;
+        }
         void Run(EventWaitHandle open,EventWaitHandle stop,Process parent,bool show) {
             var application = new Application {ShutdownMode=ShutdownMode.OnExplicitShutdown};
             backend=RunspaceFactory.CreateRunspace();
@@ -144,12 +153,17 @@ namespace OfficeChat {
                     CheckDropEdges();
                 };
                 poll=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(1500)};
-                poll.Tick+=delegate {RefreshTray();};
-                application.SessionEnding+=delegate {ExitChat();};
-                signals.Start(); poll.Start();
-                if(show) Guard(OpenComposer);
-                RefreshTray();
-                application.Run();
+                using (var health=OpenHealthEvent()) {
+                    poll.Tick+=delegate {
+                        RefreshTray();
+                        if (health!=null && !stopping && tray!=null && tray.Visible) health.Set();
+                    };
+                    application.SessionEnding+=delegate {ExitChat();};
+                    signals.Start(); poll.Start();
+                    if(show) Guard(OpenComposer);
+                    RefreshTray();
+                    application.Run();
+                }
             } finally {
                 if(orderHook!=IntPtr.Zero) TaskShell.UnhookWinEvent(orderHook);
                 if(focusHook!=IntPtr.Zero) TaskShell.UnhookWinEvent(focusHook);

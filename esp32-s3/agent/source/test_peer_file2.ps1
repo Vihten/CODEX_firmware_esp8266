@@ -3,10 +3,16 @@ param([switch]$VerifyOver4GiB)
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'agent_chat_peer.ps1')
 function Check($ok,[string]$message) { if (!$ok) { throw $message } }
-function New-FixtureId {
-    do { $peerId=[guid]::NewGuid().ToString('N').Substring(0,8).ToUpperInvariant() }
-    while (Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -ceq "CN=Codex-LAN-Peer-v1-$peerId")
-    $peerId
+# Schannel uses transient PFX keys. Never install or remove a user certificate.
+function New-FixtureCertificate($name) {
+    $key=[Security.Cryptography.RSA]::Create(2048)
+    try {
+        $req=[Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=$name",$key,
+            [Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $tmp=$req.CreateSelfSigned([DateTimeOffset]::Now.AddDays(-1),[DateTimeOffset]::Now.AddDays(1))
+        try { [Security.Cryptography.X509Certificates.X509Certificate2]::new($tmp.Export('Pfx')) }
+        finally { $tmp.Dispose() }
+    } finally { $key.Dispose() }
 }
 function Entry($path,$name,[bool]$directory=$false) {
     $length=if ($directory) { 0L } else { [IO.FileInfo]::new($path).Length }
@@ -25,8 +31,9 @@ function Failure($task,$reason) {
     throw "Expected $reason failure"
 }
 $root=Join-Path ([IO.Path]::GetTempPath()) ('lf-file2-'+[guid]::NewGuid().ToString('N'))
-$aid=New-FixtureId
-$bid=New-FixtureId
+$aid='AAAAAAAA'
+$bid='BBBBBBBB'
+$senderCert=$receiverCert=$null
 $a=$null
 $b=$null
 try {
@@ -38,8 +45,11 @@ try {
     $reserve=[Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]'127.0.0.2',0))
     $port=$reserve.Client.LocalEndPoint.Port
     $reserve.Close()
-    $a=Start-ChatPeerRuntime "$root\a" $aid Sender '127.0.0.2' '127.0.0.3' $port 0 -DownloadsDirectory "$root\a-downloads"
-    $b=Start-ChatPeerRuntime "$root\b" $bid Receiver '127.0.0.3' '127.0.0.2' $port 0 -DownloadsDirectory $downloads
+    Initialize-ChatPeerWire
+    $senderCert=New-FixtureCertificate Sender
+    $receiverCert=New-FixtureCertificate Receiver
+    $a=[CodexLan.PeerWireV1]::new("$root\a",$aid,'Sender',$senderCert,[ipaddress]'127.0.0.2',[ipaddress]'127.0.0.3',$port,0,[string[]]@(),"$root\a-downloads")
+    $b=[CodexLan.PeerWireV1]::new("$root\b",$bid,'Receiver',$receiverCert,[ipaddress]'127.0.0.3',[ipaddress]'127.0.0.2',$port,0,[string[]]@(),$downloads)
     $a.Trust($bid,'Receiver',$b.Pin)
     $b.Trust($aid,'Sender',$a.Pin)
     $clock=[Diagnostics.Stopwatch]::StartNew()
@@ -131,12 +141,11 @@ try {
         Check ([IO.File]::ReadAllText("$root\outside\keep") -ceq 'sentinel') 'Cleanup traversed junction'
     } finally { if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) } }
 
-    function Raw-Offer([long]$length,[scriptblock]$verify) {
-        $rawId=[guid]::NewGuid().ToString()
+    function Raw-Offer([long]$length,[scriptblock]$verify,[string]$rawId=[guid]::NewGuid().ToString()) {
         $client=[Net.Sockets.TcpClient]::new([Net.IPEndPoint]::new([ipaddress]'127.0.0.2',0))
         try {
             $client.Connect('127.0.0.3',$b.TcpPort)
-            $cert=Get-ChatPeerCertificate $aid
+            $cert=$senderCert
             $tls=[Net.Security.SslStream]::new($client.GetStream(),$false,{
                 param($sender,$remote,$chain,$errors)
                 $h=[Security.Cryptography.SHA256]::Create()
@@ -162,6 +171,47 @@ try {
     Raw-Offer ([long]::MaxValue) {
         Check (($read.Invoke($null,@($tls)) -join '|') -ceq 'ERROR|remote-space') '64-bit free-space rejection'
     }
+    # Leave the real receiver's lease and directory in the pre-state.json layout.
+    $interrupted=[guid]::NewGuid().ToString()
+    $initial="$folder\.lf-$interrupted"
+    $initialLease="$root\b\file2-$interrupted.lease"
+    Raw-Offer 0 {
+        Check (($read.Invoke($null,@($tls)) -join '|') -ceq 'READY') 'Missing initial READY'
+        Check (($read.Invoke($null,@($tls)) -join '|') -ceq 'OFFSET|0') 'Missing initial offset'
+    } $interrupted
+    function Wait-Release {
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        while ($b.File2Progress().Count) {
+            Check ($timer.Elapsed.TotalSeconds -lt 5) 'Receiver did not release fixture'
+            Start-Sleep -Milliseconds 10
+        }
+    }
+    Wait-Release
+    [IO.File]::Delete("$initial\data\raw")
+    [IO.Directory]::Delete("$initial\data")
+    [IO.File]::Delete("$initial\state.json")
+    $conflict={
+        Check (($read.Invoke($null,@($tls)) -join '|') -ceq 'ERROR|remote-conflict') 'Unverified stage accepted'
+        Check (![IO.File]::Exists("$initial\state.json")) 'Rejected offer initialized a journal'
+    }
+    Raw-Offer 1 $conflict $interrupted
+    Wait-Release
+    [IO.File]::WriteAllText("$initial\keep",'foreign')
+    Raw-Offer 0 $conflict $interrupted
+    Wait-Release
+    Check ([IO.File]::ReadAllText("$initial\keep") -ceq 'foreign') 'Foreign data changed'
+    [IO.File]::Delete("$initial\keep")
+    [IO.Directory]::Move($initial,"$initial-saved")
+    [void][IO.Directory]::CreateDirectory($initial)
+    Raw-Offer 0 $conflict $interrupted
+    Wait-Release
+    [IO.Directory]::Delete($initial)
+    [IO.Directory]::Move("$initial-saved",$initial)
+    $savedLease=[IO.File]::ReadAllBytes($initialLease)
+    [IO.File]::WriteAllText($initialLease,(ConvertTo-Json @{folder=$folder;names=@('raw')} -Compress))
+    Raw-Offer 0 $conflict $interrupted
+    Wait-Release
+    [IO.File]::WriteAllBytes($initialLease,$savedLease)
     Raw-Offer (3GB+19) {
         Check (($read.Invoke($null,@($tls)) -join '|') -ceq 'READY') 'Large file not accepted'
         Check (($read.Invoke($null,@($tls)) -join '|') -ceq 'OFFSET|0') 'Large file offset'
@@ -187,16 +237,14 @@ try {
         Check (($read.Invoke($null,@($tls)) -join '|') -ceq 'STORED') 'No empty file storage'
         Check (($read.Invoke($null,@($tls)) -join '|') -ceq "ACK|$rawId") 'Cleanup hid successful publication'
         Check ([IO.File]::Exists("$root\b\inbox\$rawId.json") -and [IO.File]::Exists($extra)) 'Receipt or foreign file lost'
-    }
+    } $interrupted
+    'PASS FILE2 interrupted initialization, changed manifest, foreign content, replaced directory and unbound lease'
     'PASS FILE2 103 MiB, atomic trees, SHA, cancelled prefix integrity, concurrent text, receipts and collisions'
 } finally {
     Stop-ChatPeerRuntime $a
     Stop-ChatPeerRuntime $b
-    foreach ($peerId in $aid,$bid) {
-        Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -ceq "CN=Codex-LAN-Peer-v1-$peerId" | ForEach-Object {
-            Remove-Item -LiteralPath ("Cert:\CurrentUser\My\"+$_.Thumbprint) -DeleteKey -Force
-        }
-    }
+    if ($senderCert) { $senderCert.Dispose() }
+    if ($receiverCert) { $receiverCert.Dispose() }
     $full=[IO.Path]::GetFullPath($root)
     if ([IO.Path]::GetDirectoryName($full) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
         [IO.Path]::GetFileName($full) -match '^lf-file2-[a-f0-9]{32}$' -and [IO.Directory]::Exists($full)) {

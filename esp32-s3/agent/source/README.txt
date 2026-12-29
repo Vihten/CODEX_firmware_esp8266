@@ -2,10 +2,13 @@
 
 DIRECT PEER CHAT
 
-After a web update, extract the matching agent bootstrap. In an Administrator
-terminal in that folder, run .\configure_peer_firewall.cmd once on each PC
-that will receive peer messages. See DIRECT_PEER_INSTALL.md for manual setup
-and removal. OFFICE_CHAT.md explains peer fingerprint verification.
+Manual setup and repair check the Office Chat inbound rules and prompt for
+Windows administrator approval only if they need to be created or repaired.
+Only UDP 4214 and TCP 4215 for Windows PowerShell on Private/Domain local
+subnets are enabled. Public profiles and existing block rules are untouched.
+Background updates never prompt. For a previously installed PC, extract the
+current archive and run configure_peer_firewall.cmd to check or repair access.
+See DIRECT_PEER_INSTALL.md for opt-out, diagnostics and removal.
 
 PAIRED-ACCOUNT LIMITS (LFA3)
 

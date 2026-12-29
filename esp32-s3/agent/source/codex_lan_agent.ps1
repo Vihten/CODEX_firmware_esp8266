@@ -2287,7 +2287,18 @@ function Recover-DirectController {
 
 $mutex = [System.Threading.Mutex]::new($false, "Local\$InstanceName")
 $ownsMutex = $false
+$supervisorProcess = $null
 try {
+    # Only supervise workers launched by a cooperating supervisor. A PID
+    # alone can be reused between a crash and this worker starting.
+    if ($UpdateControlPath -and $env:LED_FORGE_AGENT_PARENT -cmatch '\A(\d+)/(\d+)\z') {
+        $env:LED_FORGE_AGENT_PARENT = $null
+        try {
+            $supervisorProcess = [Diagnostics.Process]::GetProcessById([int]$Matches[1])
+            if ($supervisorProcess.StartTime.ToUniversalTime().Ticks -ne [long]$Matches[2]) { return }
+            $null = $supervisorProcess.Handle
+        } catch { return }
+    }
     try {
         $ownsMutex = $mutex.WaitOne(0)
     }
@@ -2333,9 +2344,10 @@ try {
 
     while ($true) {
         if ($UpdateControlPath) {
-            if (Test-Path -LiteralPath "$UpdateControlPath.stop") {
+            if (($supervisorProcess -and $supervisorProcess.HasExited) -or (Test-Path -LiteralPath "$UpdateControlPath.stop")) {
                 $managedStop = $true
-                Write-AgentStatus 'Worker accepted the supervisor stop request.'
+                if ($supervisorProcess -and $supervisorProcess.HasExited) { Write-AgentStatus 'Supervisor exited; releasing worker and chat.' }
+                else { Write-AgentStatus 'Worker accepted the supervisor stop request.' }
                 break
             }
             [IO.File]::WriteAllText("$UpdateControlPath.health", [DateTime]::UtcNow.Ticks.ToString())
@@ -2509,6 +2521,7 @@ finally {
         if ($ownsMutex) { $mutex.ReleaseMutex() }
     }
     finally { $mutex.Dispose() }
+    if ($supervisorProcess) { $supervisorProcess.Dispose() }
     if ($dedicatedWorker -and $chatSession.UnfinishedRoles.Count) {
         # Normal host teardown would synchronously stop unfinished runspaces again.
         [Environment]::Exit(0)

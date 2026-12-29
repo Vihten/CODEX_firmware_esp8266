@@ -107,6 +107,9 @@ try {Start-ChatTrayRole $env:OFFICECHAT_FIXTURE_INSTALL $env:OFFICECHAT_FIXTURE_
     $info.EnvironmentVariables['OFFICECHAT_FIXTURE_INSTALL']=$install
     $info.EnvironmentVariables['OFFICECHAT_FIXTURE_ROOT']=$mailbox
     $info.EnvironmentVariables['OFFICECHAT_FIXTURE_STOP']=$signalName
+    $healthName='Local\LEDForgeTrayHealth-'+[guid]::NewGuid().ToString('N')
+    $uiHealth=[Threading.EventWaitHandle]::new($false,'AutoReset',$healthName)
+    $info.EnvironmentVariables['LED_FORGE_TRAY_HEALTH']=$healthName
     $since=[datetime]::UtcNow
     $driver=[Diagnostics.Process]::Start($info)
     $first=Await-Value 'initial standalone process' {Get-FixtureChild}
@@ -116,6 +119,7 @@ try {Start-ChatTrayRole $env:OFFICECHAT_FIXTURE_INSTALL $env:OFFICECHAT_FIXTURE_
     try {
         Confirm-AgentChatWindow $mailbox (Get-ChatOpenEventName $mailbox) $since 35000
         $editor=Wait-ChatWindow $first
+        if (!$uiHealth.WaitOne(6000) -or !$uiHealth.WaitOne(6000)) { throw 'No repeated dispatcher heartbeat' }
         if([OfficeChatFixtureMenu]::Visible($driver.Id) -ne 0){throw 'PowerShell host displayed a window'}
         $dupInfo=[Diagnostics.ProcessStartInfo]::new($first.Path,('--install "'+$install+'" --root "'+$mailbox+'" --show-composer'))
         $dupInfo.UseShellExecute=$false
@@ -156,6 +160,7 @@ try {Start-ChatTrayRole $env:OFFICECHAT_FIXTURE_INSTALL $env:OFFICECHAT_FIXTURE_
     'PASS signed ten-file clean install, PS 5.1 hidden host, visible conversation navigation, duplicate activation, tray Exit, reopen and worker stop'
 } finally {
     if($stop){[void]$stop.Set();$stop.Dispose()}
+    if($uiHealth){$uiHealth.Dispose()}
     if($driver){if(!$driver.WaitForExit(6000)){$driver.Kill();$driver.WaitForExit()};$driver.Dispose()}
     foreach($remaining in Get-FixtureChild){if(!$remaining.WaitForExit(3000)){$remaining.Kill();$remaining.WaitForExit()}}
     if([IO.Path]::GetDirectoryName($fixture) -ceq $base -and [IO.Path]::GetFileName($fixture) -cmatch '^wpf-life-[0-9a-f]{32}$' -and [IO.Directory]::Exists($fixture)) {

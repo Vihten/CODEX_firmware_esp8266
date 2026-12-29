@@ -927,23 +927,52 @@ public sealed class PeerWireV1 : IDisposable {
             return IPAddress.IsLoopback(address) && !address.Equals(bind);
         return lanLinks.Any(link => SameLanHost(address,link.Address,link.IPv4Mask));
     }
+    // A wildcard listener can also route through a VPN or virtual NIC. Ask Winsock
+    // which IPv4 source it would use before replacing an explicitly bound sender.
+    static bool RoutesVia(Socket socket,IPEndPoint target,IPAddress address) {
+        var endpoint=target.Serialize();
+        var request=new byte[endpoint.Size];
+        for (int i=0;i<request.Length;i++) request[i]=endpoint[i];
+        var route=new byte[endpoint.Size];
+        try {
+            if (socket.IOControl(IOControlCode.RoutingInterfaceQuery,request,route)<8) return false;
+            // sockaddr_in.sin_addr follows the two-byte family and port.
+            var ip=address.GetAddressBytes();
+            for (int i=0;i<4;i++) if (route[i+4]!=ip[i]) return false;
+            return true;
+        } catch (SocketException) { return false; }
+    }
+    void SendLan(IPAddress address,IPAddress destination,bool singleLink,bool broadcast,params byte[][] packets) {
+        var target=new IPEndPoint(destination,discoveryPort);
+        bool multicast=destination.Equals(discoveryGroup);
+        // Keep both ends on the discovery port for a single LAN. Multiple links
+        // still need a separate address-bound sender for each subnet.
+        bool shared=singleLink && (bind.Equals(address) || (bind.Equals(IPAddress.Any) &&
+            (multicast || RoutesVia(udp.Client,target,address))));
+        using (var temporary=shared ? null : new UdpClient(new IPEndPoint(address,0))) {
+            var outbound=temporary ?? udp;
+            if (multicast) {
+                outbound.Client.SetSocketOption(SocketOptionLevel.IP,SocketOptionName.MulticastTimeToLive,1);
+                outbound.Client.SetSocketOption(SocketOptionLevel.IP,SocketOptionName.MulticastInterface,address.GetAddressBytes());
+            } else if (!shared) outbound.EnableBroadcast=broadcast;
+            foreach (var packet in packets) outbound.Send(packet,packet.Length,target);
+        }
+    }
     void Announce(byte[] packet, IPAddress replyTo = null) {
         if (discoveryAddress != null && (replyTo == null ||
             (IPAddress.IsLoopback(bind) && LocalPeer(replyTo)))) {
             udp.Send(packet,packet.Length,new IPEndPoint(replyTo ?? discoveryAddress,discoveryPort));
             return;
         }
-        foreach (var item in lanLinks) {
+        var links=lanLinks;
+        foreach (var item in links) {
             if (replyTo != null && !SameLanHost(replyTo,item.Address,item.IPv4Mask)) continue;
             var ip = item.Address.GetAddressBytes();
             var mask = item.IPv4Mask.GetAddressBytes();
             for (int i=0;i<4;i++) ip[i] |= (byte)~mask[i];
             try {
-                using (var outbound = new UdpClient(new IPEndPoint(item.Address,0))) {
-                    outbound.EnableBroadcast = replyTo == null;
-                    outbound.Send(packet,packet.Length,new IPEndPoint(replyTo ?? new IPAddress(ip),discoveryPort));
-                    if (replyTo != null) return;
-                }
+                SendLan(item.Address,replyTo ?? new IPAddress(ip),links.Length==1,replyTo==null,packet);
+                if (replyTo != null) return;
             } catch (SocketException) { }
         }
     }
@@ -962,13 +991,7 @@ public sealed class PeerWireV1 : IDisposable {
                     udp.JoinMulticastGroup(discoveryGroup,address);
                     multicastLinks.Add(address);
                 }
-                using (var outbound = new UdpClient(new IPEndPoint(address,0))) {
-                    outbound.Ttl = 1;
-                    outbound.Client.SetSocketOption(SocketOptionLevel.IP,SocketOptionName.MulticastTimeToLive,1);
-                    outbound.Client.SetSocketOption(SocketOptionLevel.IP,SocketOptionName.MulticastInterface,address.GetAddressBytes());
-                    foreach (var packet in packets)
-                        outbound.Send(packet,packet.Length,new IPEndPoint(discoveryGroup,discoveryPort));
-                }
+                SendLan(address,discoveryGroup,addresses.Length==1,false,packets);
             } catch (SocketException) { }
         }
     }
@@ -2845,9 +2868,12 @@ public sealed class PeerWireV1 : IDisposable {
         lock (stageGate) {
             if (!Directory.Exists(stage)) {
                 if (Directory.EnumerateFiles(root,"file2-*.lease").Take(32).Count()>=32) throw new FileFailure("remote-busy");
-                var lease=new StageLease {folder=folder,names=x.Entries.Select(e=>e.name).ToArray()};
+                var lease=new StageLease {folder=folder,names=x.Entries.Select(e=>e.name).ToArray(),manifest=identity};
                 if (!CreateDirectory(stage,IntPtr.Zero)) throw new FileFailure("remote-conflict");
-                try { CreateRecord(LeasePath(x.Id),lease); }
+                try {
+                    lease.stageId=StageId(stage);
+                    CreateRecord(LeasePath(x.Id),lease);
+                }
                 catch { Directory.Delete(stage,false); throw; }
                 Ordinary(stage);
                 File.SetAttributes(stage,File.GetAttributes(stage)|FileAttributes.Hidden);
@@ -2859,7 +2885,26 @@ public sealed class PeerWireV1 : IDisposable {
                 Ordinary(stage);
                 Require(File.Exists(LeasePath(x.Id)),"Unowned transfer stage");
                 journal=ReadBatchRecord<BatchJournal>(journalPath);
-                if (journal==null || journal.manifest!=identity) throw new FileFailure("remote-conflict");
+                if (journal==null) {
+                    // The private lease committed before state.json. The manifest binds
+                    // the pinned sender, UUID, caption and entries. Never adopt a legacy
+                    // lease, a replacement directory, or even a single leftover file.
+                    WithDirectory(stage,()=>{
+                        var lease=ReadBatchRecord<StageLease>(LeasePath(x.Id));
+                        if (lease==null || lease.manifest!=identity || lease.folder!=folder ||
+                            String.IsNullOrEmpty(lease.stageId) || lease.stageId!=StageId(stage) ||
+                            lease.names==null || !lease.names.SequenceEqual(x.Entries.Select(e=>e.name)) ||
+                            Directory.EnumerateFileSystemEntries(stage).Any())
+                            throw new FileFailure("remote-conflict");
+                        journal=ReadBatchRecord<BatchJournal>(Path.Combine(root,"file2-"+x.Id+".published"))
+                            ?? new BatchJournal {manifest=identity};
+                        if (journal.manifest!=identity) throw new FileFailure("remote-conflict");
+                        lock (gate) Require(AssertBinding(x.Sender,pin)==senderName,"Sender binding changed");
+                        File.SetAttributes(stage,File.GetAttributes(stage)|FileAttributes.Hidden);
+                        CreateRecord(journalPath,journal);
+                    });
+                }
+                if (journal.manifest!=identity) throw new FileFailure("remote-conflict");
             }
         }
         File.SetLastWriteTimeUtc(LeasePath(x.Id),DateTime.UtcNow);
@@ -2960,11 +3005,18 @@ public sealed class PeerWireV1 : IDisposable {
     readonly HashSet<string> reclaiming=new HashSet<string>();
     Timer stageMaintenance;
     int sweeping;
-    public sealed class StageLease { public string folder; public string[] names; }
+    public sealed class StageLease { public string folder,manifest,stageId; public string[] names; }
+    static string StageId(string path) {
+        using (var handle=HoldDirectory(path)) {
+            FileIdentity info;
+            if (!GetFileInformationByHandle(handle,out info) || (info.IndexHigh==0 && info.IndexLow==0)) return null;
+            return String.Format(CultureInfo.InvariantCulture,"{0:X8}:{1:X8}{2:X8}",info.Volume,info.IndexHigh,info.IndexLow);
+        }
+    }
     string LeasePath(string uuid) { return Path.Combine(root,"file2-"+uuid+".lease"); }
     // Pin each ancestor without FILE_SHARE_DELETE before touching its children.
     // OPEN_REPARSE_POINT opens a junction itself, allowing rejection before descent.
-    static IDisposable HoldDirectory(string path) {
+    static Microsoft.Win32.SafeHandles.SafeFileHandle HoldDirectory(string path) {
         var handle=CreateFile(path,0,3,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
         if (handle.IsInvalid) { handle.Dispose(); throw new IOException("Cannot lock transfer directory"); }
         try {

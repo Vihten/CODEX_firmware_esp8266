@@ -26,6 +26,7 @@ $peer | Add-Member ScriptMethod StartFile2 {
 }
 $peer | Add-Member ScriptMethod CancelFile2 {
     param($uuid,$target)
+    if ($this.DelayCancel) { return }
     $null = $tasks[$target].TrySetCanceled()
 }
 try {
@@ -125,6 +126,82 @@ try {
         }
     }
 
+    # Use a real sharing violation, but no network or live trust directory.
+    $peer | Add-Member ScriptMethod Trust { param($who,$name,$pin) }
+    $peer | Add-Member ScriptMethod Remove { param($who) }
+    $trustPath=Join-Path $MailboxRoot "trusted/$dest.json"
+    $binding=@{id=$dest;name='Alex';fingerprint=('A'*64)}
+    Write-ChatObject $trustPath $binding
+    Sync-ChatTrust $MailboxRoot $context
+    $tasks.Clear()
+    $outbox=Join-Path $MailboxRoot "outbox/$id.json"
+    Write-ChatObject $outbox $message
+    Write-ChatObject $journal (New-ChatDelivery $context $message $false)
+    foreach ($active in $false,$true) {
+        $lock=[IO.File]::Open($trustPath,'Open','Read','None')
+        try {
+            Sync-ChatTrust $MailboxRoot $context
+            Check (!$context.Bindings.ContainsKey($dest) -and !$context.Applied.ContainsKey($dest)) 'Unreadable trust retained'
+            Send-ChatOutbox $MailboxRoot $context
+            $t=(Read-ChatObject $journal).targets[0]
+            Check ($t.state -ceq 'pending' -and $t.pin -ceq $binding.fingerprint) 'Trust I/O failure retired or repinned delivery'
+            if ($active) { Check $tasks[$dest].Task.IsCanceled 'Active transfer not stopped' }
+            else { Check (!$tasks.Count) 'Untrusted transfer started' }
+        } finally { $lock.Dispose() }
+        Sync-ChatTrust $MailboxRoot $context
+        Send-ChatOutbox $MailboxRoot $context
+        Check ($tasks[$dest] -and !$tasks[$dest].Task.IsCompleted) 'Did not resume after trusted read'
+    }
+    # A real transport can complete the cancellation after trust recovers.
+    $peer | Add-Member NoteProperty DelayCancel $true
+    $oldTask=$tasks[$dest]
+    $lock=[IO.File]::Open($trustPath,'Open','Read','None')
+    try {
+        Sync-ChatTrust $MailboxRoot $context
+        Send-ChatOutbox $MailboxRoot $context
+    } finally { $lock.Dispose() }
+    Sync-ChatTrust $MailboxRoot $context
+    $oldTask.SetCanceled()
+    Send-ChatOutbox $MailboxRoot $context
+    Send-ChatOutbox $MailboxRoot $context
+    Check ($tasks[$dest] -ne $oldTask -and !$tasks[$dest].Task.IsCompleted) 'Late trust cancellation retired the transfer'
+    $tasks[$dest].SetResult($id)
+    Send-ChatOutbox $MailboxRoot $context
+    Check ((Read-ChatObject $journal).targets[0].state -ceq 'delivered') 'Resumed delivery missing'
+    $tasks.Clear()
+    foreach ($case in 'missing','malformed','changed','duplicate','manifest') {
+        Write-ChatObject $trustPath $binding
+        Sync-ChatTrust $MailboxRoot $context
+        $id=[guid]::NewGuid().ToString()
+        $message.id=$id
+        $record=New-ChatDelivery $context $message $false
+        $journal=Join-Path $MailboxRoot "deliveries/$id.json"
+        Write-ChatObject $journal $record
+        Write-ChatObject "$MailboxRoot/outbox/$id.json" $message
+        $digest=$record.digest
+        switch ($case) {
+            'missing' { [IO.File]::Delete($trustPath) }
+            'malformed' { [IO.File]::WriteAllText($trustPath,'{') }
+            'changed' { Write-ChatObject $trustPath @{id=$dest;name='Alex';fingerprint=('B'*64)} }
+            'duplicate' { Write-ChatObject "$MailboxRoot/trusted/AAAAAAAA.json" @{id='AAAAAAAA';name='Other';fingerprint=$binding.fingerprint} }
+            'manifest' { $digest='wrong' }
+        }
+        Write-ChatSourceManifest $MailboxRoot $message $digest
+        Sync-ChatTrust $MailboxRoot $context
+        if ($case -eq 'duplicate') { [IO.File]::Delete("$MailboxRoot/trusted/AAAAAAAA.json") }
+        Send-ChatOutbox $MailboxRoot $context
+        $t=(Get-WpfDelivery $id).targets[0]
+        Check (!$tasks.Count -and $t.state -ceq 'failed') "Unexpected send or deferral: $case"
+        if ($case -eq 'manifest') {
+            Check ($t.file_error -ceq 'invalid-attachment' -and !$t.can_retry) 'Offered retry for mismatched manifest'
+            Reject { Request-ChatRecipientRetry $MailboxRoot $id $dest }
+            $marker="$MailboxRoot/attempts/$id.$dest.0.retry"
+            [IO.File]::WriteAllText($marker,'')
+            Send-ChatOutbox $MailboxRoot $context
+            Check (!$tasks.Count -and ![IO.File]::Exists($marker) -and [IO.File]::Exists("$MailboxRoot/failed/$id.json")) 'Stale retry replayed mismatched manifest'
+        } else { Check ($t.file_error -ceq 'binding-changed') "Wrong trust failure: $case" }
+    }
+
     $chat = Join-Path $downloads 'Офісний чат'
     $batch = Join-Path $chat "Transfer $id (2)"
     $null = [IO.Directory]::CreateDirectory("$batch\Folder.ext")
@@ -152,7 +229,7 @@ try {
         $single.attachments[0].path = $link
         Check (!(Get-ChatReceivedItemPath $single 0)) 'Reparse directory accepted'
     } finally { [IO.Directory]::Delete($link) }
-    'PASS durable references, bounded concurrent tasks, cancellation/retry, untouched originals and secure folder actions'
+    'PASS durable references, bounded tasks, cancellation/retry, trust I/O recovery, manifest rejection, untouched originals and secure folder actions'
 } finally {
     $full = [IO.Path]::GetFullPath($fixture)
     if ([IO.Path]::GetDirectoryName($full) -ieq [IO.Path]::GetTempPath().TrimEnd('\') -and

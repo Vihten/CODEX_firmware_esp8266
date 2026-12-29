@@ -36,6 +36,15 @@ Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Utility/Microsoft
                 expected = pkg.read(name)
             elif name == "agent-update-public.xml":
                 expected = (trust / name).read_bytes().strip()
+            elif name in {"install_codex_lan_agent.ps1", "start_codex_lan_agent.cmd", "README.txt"}:
+                # A setup change must already be committed in the trusted source
+                # tree. Compare the actual Git blob, never a local working copy.
+                committed = subprocess.check_output(
+                    ["git", "-C", str(tree), "show", f"HEAD:esp32-s3/agent/source/{name}"]
+                )
+                expected = committed.replace(b"\r\n", b"\n")
+                if boot.read(name) == expected.replace(b"\n", b"\r\n"):
+                    continue
             else:
                 expected = prior.read(name)
                 if name.endswith(".md") and boot.read(name) != expected:

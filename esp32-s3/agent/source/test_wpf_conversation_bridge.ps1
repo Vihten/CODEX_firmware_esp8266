@@ -12,6 +12,17 @@ function Action([string]$name,[string[]]$parameters=@()) {
 function Check($condition,$message) { if (!$condition) { throw $message } }
 try {
     Initialize-ChatMailbox $MailboxRoot
+    $acl = [IO.Directory]::GetAccessControl($MailboxRoot)
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    Check ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Equals($sid) -and $acl.AreAccessRulesProtected) 'Mailbox is not private to the installing user'
+    $marker = Join-Path $MailboxRoot 'reinstall-test.txt'
+    [IO.File]::WriteAllText($marker,'preserved')
+    Initialize-ChatMailbox $MailboxRoot
+    Check ([IO.File]::ReadAllText($marker) -ceq 'preserved') 'Mailbox initialization changed existing user data'
+    foreach ($actionName in 'composer-roster','edge-roster') {
+        $cold = Action $actionName
+        Check (!$cold.ready -and !@($cold.seats | Where-Object enabled).Count -and $cold.map_seats.Count -gt 0) 'First launch must tolerate a missing roster without enabling recipients'
+    }
     & {
         $endpointFile=Join-Path $fixture 'controller-endpoint.json'
         function Get-WpfControllerEndpoint { Get-ChatEndpoint $endpointFile }

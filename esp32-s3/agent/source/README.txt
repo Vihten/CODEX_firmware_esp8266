@@ -159,9 +159,14 @@ For a genuinely new installation, use install_codex_lan_agent.cmd below.
 Install on every Windows PC that runs Codex with the monitored account:
 
   1. Extract this entire ZIP archive.
-  2. Run install_codex_lan_agent.cmd.
+  2. Run install_codex_lan_agent.cmd from your normal Windows desktop.
   3. Enter an agent display name (Enter uses the computer name).
-  4. Set the agent color on the controller web page at its current IP /agents.
+  4. Wait for Office Chat to open. Manual setup checks the visible chat
+     window separately from background reports. Automatic updates stay silent.
+  5. Set the agent color on the controller web page at its current IP /agents.
+
+Open Office Chat from Start or run start_codex_lan_agent.cmd without arguments.
+Use update_codex_lan_agent.cmd to repair an existing installation in place.
 
 Names are trimmed and bounded to 48 UTF-8 bytes without splitting a Unicode
 character. Control characters (Unicode Cc, including tabs/newlines, NUL, DEL,

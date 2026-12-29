@@ -94,6 +94,9 @@ $startupDirectory = [Environment]::GetFolderPath('Startup')
 $shortcutPath = Join-Path $startupDirectory 'LED Forge Codex LAN Agent.lnk'
 
 if (-not $PSCmdlet.ShouldProcess($installDirectory, "Install/restart agent '$($metadata.Name)' (color $($metadata.ColorHex6)); controller ${DirectHost}:$DirectPort device '$ControllerDeviceId'")) { return }
+if (![Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
+    throw 'Run setup from the desktop of the Windows user who will use Office Chat.'
+}
 New-Item -ItemType Directory -Path $installDirectory -Force | Out-Null
 Assert-AgentPlainPath $installDirectory
 
@@ -161,6 +164,7 @@ $shortcut.WindowStyle = 7
 $shortcut.Description = 'Reports local Codex activity directly to the LED controller'
 $shortcut.Save()
 
+$chatSince = [datetime]::UtcNow
 # Register before removing the legacy logon shortcut: failure retains the old autostart.
 Register-AgentRecoveryTask $installDirectory $arguments
 Remove-AgentStartupShortcut $installDirectory
@@ -182,7 +186,15 @@ try {
 }
 finally { $startedProcess.Dispose() }
 
-Write-Host 'LED Forge Codex LAN Agent installed and started.'
+Write-Host 'Opening Office Chat and verifying its window...'
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+try {
+    Confirm-AgentChatWindow (Join-Path $env:LOCALAPPDATA 'CodexLanAgent\chat') "Local\LedForgeChatOpen-$sid" $chatSince
+} catch {
+    Write-Warning "Agent files installed, but chat startup could not be confirmed. Agent log: $logPath"
+    throw
+}
+Write-Host 'LED Forge Codex LAN Agent installed. Office Chat window verified.'
 Write-Host "Agent name: $($metadata.Name)"
 $displayHost = $DirectHost
 try {

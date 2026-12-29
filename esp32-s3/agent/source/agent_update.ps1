@@ -2105,6 +2105,45 @@ function Start-AgentInstalledChatRoute([string]$Root) {
     [Diagnostics.Process]::Start($info).Dispose()
 }
 
+# Only manual setup opens the window. A worker heartbeat or a live tray event
+# alone does not mean that WPF has rendered a usable chat.
+function Confirm-AgentChatWindow([string]$Mailbox,[string]$EventName,[datetime]$Since,[int]$TimeoutMs=60000) {
+    Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $prefix = [IO.Path]::GetFullPath((Join-Path $Mailbox 'wpf')).TrimEnd('\') + '\'
+    $button = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'NewBroadcast')
+    $activated = 0
+    $state = 'no OfficeChat process'
+    do {
+        foreach ($app in Get-Process OfficeChat -ErrorAction SilentlyContinue) {
+            try {
+                if ($app.SessionId -ne $session -or !$app.Path -or !$app.Path.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -or
+                    $app.StartTime.ToUniversalTime() -lt $Since.ToUniversalTime()) { continue }
+                if ($activated -ne $app.Id) {
+                    $state = 'tray not ready'
+                    $event = $null
+                    if (![Threading.EventWaitHandle]::TryOpenExisting($EventName,[Security.AccessControl.EventWaitHandleRights]::Modify,[ref]$event)) { continue }
+                    try { [void]$event.Set() } finally { $event.Dispose() }
+                    $activated = $app.Id
+                }
+                $state = 'chat window not visible'
+                $pidFilter = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$app.Id)
+                foreach ($win in [Windows.Automation.AutomationElement]::RootElement.FindAll('Children',$pidFilter)) {
+                    $item = $win.FindFirst('Subtree',$button)
+                    if ($item -and !$item.Current.IsOffscreen) { return }
+                }
+            } catch [Windows.Automation.ElementNotAvailableException] {
+                # The window can be recreated during a launch retry.
+            } catch [InvalidOperationException] {
+                if (!$app.HasExited) { throw }
+            } finally { $app.Dispose() }
+        }
+        Start-Sleep -Milliseconds 400
+    } while ($clock.ElapsedMilliseconds -lt $TimeoutMs)
+    throw "Office Chat could not be confirmed ($state). Check agent.log and $Mailbox\office-chat-error.log."
+}
+
 function Open-AgentOfficeChat([string]$Root) {
     Assert-AgentUninstallRoot $Root
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value

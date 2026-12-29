@@ -168,10 +168,28 @@ function Update-ChatSharedGiphy($Root,$Context,[switch]$SkipSearchValidation) {
 
 function Initialize-ChatMailbox($Root) {
     Assert-AgentPlainPath $Root
-    [void][IO.Directory]::CreateDirectory($Root)
-    $acl = [IO.Directory]::GetAccessControl($Root)
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    if (-not $acl.GetOwner([Security.Principal.SecurityIdentifier]).Equals($sid)) { throw 'Foreign mailbox' }
+    $private = [Security.AccessControl.DirectorySecurity]::new()
+    $private.SetOwner($sid)
+    $private.SetAccessRuleProtection($true,$false)
+    $private.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+    # Elevated Windows tokens can default to group ownership. Specify the user
+    # atomically on creation; never take ownership of an existing mailbox.
+    if ([IO.Directory]::Exists($Root)) {
+        $owner = [IO.Directory]::GetAccessControl($Root).GetOwner([Security.Principal.SecurityIdentifier])
+        if (!$owner.Equals($sid)) {
+            $local = [Environment]::GetFolderPath('LocalApplicationData','DoNotVerify')
+            if (!$local -or [IO.Path]::GetFullPath($Root).TrimEnd('\') -ine (Join-Path $local 'CodexLanAgent\chat') -or
+                !$owner.IsWellKnown([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid) -or
+                [IO.Directory]::GetFileSystemEntries($Root).Length -ne 0) { throw 'Foreign mailbox' }
+            # Preserve an empty directory left behind by a failed first run.
+            [IO.Directory]::Move($Root, (Join-Path $local ('CodexLanAgent\chat.empty-' + [guid]::NewGuid().ToString('N'))))
+        }
+    }
+    [void][IO.Directory]::CreateDirectory($Root,$private)
+    Assert-AgentPlainPath $Root
+    $acl = [IO.Directory]::GetAccessControl($Root)
+    if (!$acl.GetOwner([Security.Principal.SecurityIdentifier]).Equals($sid)) { throw 'Foreign mailbox' }
     $acl.SetAccessRuleProtection($true,$false)
     foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRuleAll($rule) }
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
@@ -2319,7 +2337,7 @@ function Get-ChatOpenEventName([string]$Root) {
     } finally { $hash.Dispose() }
 }
 
-function Start-ChatTrayRole($Directory,$Root,$Stop) {
+function Start-ChatTrayRole($Directory,$Root,$Stop,[string]$LogPath='') {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
     $security = [Security.AccessControl.EventWaitHandleSecurity]::new()
     $security.SetOwner($sid)
@@ -2340,8 +2358,29 @@ function Start-ChatTrayRole($Directory,$Root,$Stop) {
         }
         $handles = [Threading.WaitHandle[]]@($Stop,$open)
         $showComposer = $false
+        $retrySeconds = 3
+        $failures = 0
         while (-not $Stop.WaitOne(0)) {
-            & (Get-OfficeChatScript $Directory) -MailboxRoot $Root -ChatStopEvent $Stop -ChatOpenEvent $open -ShowComposer:$showComposer
+            try {
+                & (Get-OfficeChatScript $Directory) -MailboxRoot $Root -ChatStopEvent $Stop -ChatOpenEvent $open -ShowComposer:$showComposer
+            } catch {
+                # An exception here used to kill just the tray runspace permanently.
+                # Keep the open event alive so a shortcut can also request an immediate retry.
+                if ($Stop.WaitOne(0)) { break }
+                $failures++
+                if ($failures -le 3 -or $failures % 30 -eq 0) {
+                    $cause = $_.Exception.GetBaseException()
+                    $where = [IO.Path]::GetFileName($_.InvocationInfo.ScriptName)
+                    Write-ChatDiagnosticLog @{LogPath=$LogPath} "tray startup failed ($($cause.GetType().Name), HRESULT $($cause.HResult), ${where}:$($_.InvocationInfo.ScriptLineNumber)); retry in $retrySeconds s"
+                }
+                $wake = [Threading.WaitHandle]::WaitAny($handles,($retrySeconds * 1000))
+                if ($wake -eq 0) { break }
+                if ($wake -eq 1) { $showComposer = $true }
+                $retrySeconds = [Math]::Min(60,($retrySeconds * 2))
+                continue
+            }
+            $retrySeconds = 3
+            $failures = 0
             # Exit returned the message pump. Only this background tray role waits.
             if ([Threading.WaitHandle]::WaitAny($handles) -eq 0) { break }
             $showComposer = $true
@@ -2375,12 +2414,28 @@ function Start-AgentChatSession($Directory,$EndpointPath,$Client,$Root,$Name=$en
             [void]$ps.AddScript({
                 param($role,$directory,$endpoint,$client,$root,$stop,$name,$peerOptions,$logPath,$chimeQueue,$transport)
                 $ErrorActionPreference = 'Stop'
-                . (Join-Path $directory 'agent_update.ps1')
-                . (Join-Path $directory 'agent_chat_ipc.ps1')
                 if ($role -eq 'tray') {
-                    Start-ChatTrayRole $directory $root $stop
+                    # Loading the packed modules and opening the named event can
+                    # fail before the UI retry loop exists. Keep this STA alive.
+                    while (!$stop.WaitOne(0)) {
+                        try {
+                            . (Join-Path $directory 'agent_update.ps1')
+                            . (Join-Path $directory 'agent_chat_ipc.ps1')
+                            Start-ChatTrayRole $directory $root $stop $logPath
+                            return
+                        } catch {
+                            $cause = $_.Exception.GetBaseException()
+                            if ($logPath) {
+                                $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') Chat: tray initialization failed ($($cause.GetType().Name), HRESULT $($cause.HResult), line $($_.InvocationInfo.ScriptLineNumber)); retry in 30 s"
+                                try { Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8 } catch {}
+                            }
+                            if ($stop.WaitOne(30000)) { break }
+                        }
+                    }
                     return
                 }
+                . (Join-Path $directory 'agent_update.ps1')
+                . (Join-Path $directory 'agent_chat_ipc.ps1')
                 $version = $null
                 try { $version = ([IO.File]::ReadAllText((Join-Path $directory 'agent-version.txt'))).Trim() } catch { }
                 $ctx = @{Client=$client; Name=$name; Seq=0L; Stop=$stop; Root=$root; SeparateBoard=$true; LogPath=$logPath; AgentVersion=$version}

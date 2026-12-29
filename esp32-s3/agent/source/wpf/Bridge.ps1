@@ -111,7 +111,7 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
     })
     $mapSeats += $result | Where-Object id -ceq 'board'
     $data = @{ready=[bool]($ready -or $boardReady);seats=$result;map_seats=$mapSeats;self_id=$roster.self_id;activity_expires_ms=$expires}
-    if ($roster.PSObject.Properties['self_ai_working']) {
+    if ($null -ne $roster -and $roster.PSObject.Properties['self_ai_working']) {
         $data.self_ai_working = [bool]($expires -and $roster.self_ai_working -is [bool] -and $roster.self_ai_working)
     }
     $data

@@ -107,13 +107,14 @@ try {Start-ChatTrayRole $env:OFFICECHAT_FIXTURE_INSTALL $env:OFFICECHAT_FIXTURE_
     $info.EnvironmentVariables['OFFICECHAT_FIXTURE_INSTALL']=$install
     $info.EnvironmentVariables['OFFICECHAT_FIXTURE_ROOT']=$mailbox
     $info.EnvironmentVariables['OFFICECHAT_FIXTURE_STOP']=$signalName
+    $since=[datetime]::UtcNow
     $driver=[Diagnostics.Process]::Start($info)
     $first=Await-Value 'initial standalone process' {Get-FixtureChild}
     $null=$first.Handle # Keep a query handle across exit for Get-Process on Windows PowerShell 5.1.
     . (Join-Path $install 'agent_chat_ipc.ps1')
     $open=[Threading.EventWaitHandle]::OpenExisting((Get-ChatOpenEventName $mailbox))
     try {
-        [void]$open.Set()
+        Confirm-AgentChatWindow $mailbox (Get-ChatOpenEventName $mailbox) $since 35000
         $editor=Wait-ChatWindow $first
         if([OfficeChatFixtureMenu]::Visible($driver.Id) -ne 0){throw 'PowerShell host displayed a window'}
         $dupInfo=[Diagnostics.ProcessStartInfo]::new($first.Path,('--install "'+$install+'" --root "'+$mailbox+'" --show-composer'))
@@ -141,6 +142,10 @@ try {Start-ChatTrayRole $env:OFFICECHAT_FIXTURE_INSTALL $env:OFFICECHAT_FIXTURE_
             $reason=if([IO.File]::Exists($log)){[IO.File]::ReadAllText($log)}
             throw "Tray Exit failed (exited=$exited, code=$($first.ExitCode)): $reason"
         }
+        try {
+            Confirm-AgentChatWindow $mailbox (Get-ChatOpenEventName $mailbox) $since 500
+            throw 'Accepted an idle tray event without a running window'
+        } catch { if ($_.Exception.Message -notlike '*no OfficeChat process*') {throw} }
         [void]$open.Set()
         $second=Await-Value 'reopened standalone process' {Get-FixtureChild | Where-Object Id -ne $first.Id}
         $null=Wait-ChatWindow $second

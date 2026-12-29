@@ -2348,7 +2348,9 @@ try {
                 $chatSession = Start-AgentChatSession $PSScriptRoot $ControllerStatePath $clientHash (Join-Path $env:LOCALAPPDATA 'CodexLanAgent/chat') $metadata.Name -LogPath $LogPath
             } catch {
                 $chatRetry = [Diagnostics.Stopwatch]::StartNew()
-                Write-AgentStatus 'Chat startup failed; retrying in 30 seconds.'
+                $cause = $_.Exception.GetBaseException()
+                $where = [IO.Path]::GetFileName($_.InvocationInfo.ScriptName)
+                Write-AgentStatus "Chat startup failed; retrying in 30 seconds. $($cause.GetType().Name), HRESULT $($cause.HResult), ${where}:$($_.InvocationInfo.ScriptLineNumber)"
             }
         }
         Update-ClaudeHttpSender $claudeHttpSender

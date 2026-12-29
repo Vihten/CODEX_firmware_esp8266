@@ -164,8 +164,16 @@ try {
         RunUI CacheEdgeRoster @($office)
         Check ($null -ne (Field edgeRoster) -and $null -eq (Field edgeRoster).Self) 'Ambiguous self resolved to a desk'
 
-        # Moving toward the second display must not arm either side of the seam.
         RunUI CacheEdgeRoster @($app.Call('edge-roster'))
+        # Approaching an exposed edge without touching it must not create a target.
+        foreach($inset in 1,40) {
+            Arm $inset ($bounds.Height/2)
+            Check (!(Field edgeSide) -and !(Field edgeShelf)) "Armed $inset pixels inside the left edge"
+        }
+        Arm ($bounds.Width/2) 1
+        Check (!(Field edgeSide) -and !(Field edgeShelf)) 'Armed one pixel below the top edge'
+
+        # Moving toward the second display must not arm either side of the seam.
         $second=[Drawing.Rectangle]::new($bounds.Right,$bounds.Y,$bounds.Width,$bounds.Height)
         $type.GetField('edgeScreens',$flags).SetValue($app,[Drawing.Rectangle[]]@($bounds,$second))
         Arm ($bounds.Width-1) ($bounds.Height/2)
@@ -177,21 +185,27 @@ try {
         Arm ($bounds.Width-1) ($bounds.Height/2)
         Check (!(Inner (Field edgeSide) 'window').IsVisible) 'Drop surface stayed on a seam'
         $type.GetField('edgeScreens',$flags).SetValue($app,[Drawing.Rectangle[]]@($bounds))
-        Arm 1 ($bounds.Height/2)
+        Arm 0 ($bounds.Height/2)
         $side=Field edgeSide
         $window=Inner $side 'window'
+        Check ($window.IsVisible -and !$side.Expanded) 'Leftmost pixel did not arm the side target'
+        Arm 1 ($bounds.Height/2)
+        Check (!$window.IsVisible -and !$side.Expanded) 'Unexpanded side target stayed armed off the edge'
+        Arm 0 ($bounds.Height/2)
         Pump
         Check (!$window.IsActive -and $window.IsVisible) 'Drop surface took focus'
         $text=[Windows.DataObject]::new([Windows.DataFormats]::Text,'x')
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $text) -eq 'None' -and !$side.Expanded) 'Accepted text'
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $data) -eq 'Copy' -and $side.Expanded) 'Side expansion'
+        Arm 40 ($bounds.Height/2)
+        Check ($window.IsVisible -and $side.Expanded -and (Inner $side 'selected')) 'Expanded side lost the file inside the target'
         Capture 'neighbor.png'
         $moved=$app.Call('edge-roster')
         $moved['self_id']='A0000002'
         RunUI CacheEdgeRoster @($moved)
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDropEvent) $data) -eq 'None') 'Drop accepted after local desk changed'
         RunUI CacheEdgeRoster @($app.Call('edge-roster'))
-        Arm 1 ($bounds.Height/2)
+        Arm 0 ($bounds.Height/2)
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $data) -eq 'Copy') 'No recovery after seat change'
         # The surface keeps its layout during a drag, but the binding can change underneath it.
         $changed=$app.Call('edge-roster')
@@ -200,29 +214,35 @@ try {
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDropEvent) $data) -eq 'None') 'Changed peer acknowledged to Explorer'
         Check (!$window.IsVisible -and !$side.Expanded -and !(Inner $side 'selected') -and !(Field dragRoster)) 'Stale drop retained hover'
         RunUI CacheEdgeRoster @($app.Call('edge-roster'))
-        Arm 1 ($bounds.Height/2)
+        Arm 0 ($bounds.Height/2)
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $data) -eq 'Copy') 'Side failed to rearm'
         $null=Gesture $window.Content ([Windows.DragDrop]::PreviewDragLeaveEvent) $data
         Check (!(Inner $side 'selected')) 'Drag leave retained recipient'
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDropEvent) $data) -eq 'None') 'Side accepted drop after leave'
-        Arm 1 ($bounds.Height/2)
+        Arm 0 ($bounds.Height/2)
         $invalid=[Windows.DataObject]::new()
         $invalid.SetData([Windows.DataFormats]::FileDrop,[string[]]@($file,'  '))
         $null=Gesture $window.Content ([Windows.DragDrop]::PreviewDragEnterEvent) $invalid
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDropEvent) $invalid) -eq 'None') 'Accepted blank file path'
         Pump 100
         Check (!(Field composerWindow) -and !(Field deskDrop) -and !(Field dragRoster) -and !$window.IsVisible) 'Rejected drop retained UI'
-        Arm ($bounds.Width/2) 1
+        Arm ($bounds.Width/2) 0
         $shelf=Field edgeShelf
         $window=Inner $shelf 'window'
+        Check ($window.IsVisible -and !$shelf.Expanded) 'Topmost pixel did not arm the shelf'
+        Arm ($bounds.Width/2) 1
+        Check (!$window.IsVisible -and !$shelf.Expanded) 'Unexpanded shelf stayed armed off the edge'
+        Arm ($bounds.Width/2) 0
         Capture 'handle.png'
         $null=Gesture $window.Content ([Windows.DragDrop]::PreviewDragEnterEvent) $data
         Check $shelf.Expanded 'Did not expand on file enter'
-        Arm ($bounds.Width/2) 170
+        Arm ($bounds.Width/2) ($shelf.Area.Height+1)
         Check (!$shelf.Expanded) 'Panel stayed expanded after exiting'
-        Arm ($bounds.Width/2) 1
+        Arm ($bounds.Width/2) 0
         $null=Gesture $window.Content ([Windows.DragDrop]::PreviewDragEnterEvent) $data
         Pump
+        Arm ($bounds.Width/2) 40
+        Check ($window.IsVisible -and $shelf.Expanded) 'Expanded shelf closed while dragging onto the tiles'
         $tiles=Inner $shelf 'tiles'
         $tile=($tiles|Where-Object {$_.Tag.Seat.Name -ceq 'Олег'})
         Check ($shelf.Expanded -and $tiles.Count -eq 5 -and $tile) 'Top picker missing colleague'

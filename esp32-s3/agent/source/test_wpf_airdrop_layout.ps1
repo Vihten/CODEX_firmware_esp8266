@@ -24,8 +24,18 @@ $above=[Drawing.Rectangle]::new(0,-1080,1920,1080)
 $monitors=@($main)
 Check ((Zone 0 600).X -eq -1 -and (Zone 1919 600).X -eq 1) 'Single screen sides'
 Check ((Zone 1919 0).Y -eq -1 -and (Zone 960 0).Shelf) 'Corner or top picker'
-Check (!(Zone 960 540) -and !(Zone 140 540) -and (Zone 140 540 1.5).X -eq -1) 'DPI or center'
 foreach($scale in 1,1.25,1.5,2) {
+    $monitors=@($main)
+    foreach($d in 1,2,45,71,95,140,250,540) {
+        Check (!(Zone $d 540 $scale) -and !(Zone (1919-$d) 540 $scale)) "Interior side $d armed ($scale)"
+        Check (!(Zone 960 $d $scale) -and !(Zone 960 (1079-$d) $scale)) "Interior top/bottom $d armed ($scale)"
+        Check (!(Zone $d $d $scale) -and !(Zone (1919-$d) (1079-$d) $scale)) "Interior corner $d armed ($scale)"
+    }
+    Check ((Zone 0 540 $scale).X -eq -1 -and (Zone 1919 540 $scale).X -eq 1) 'Outermost side pixels'
+    Check ((Zone 400 0 $scale).Y -eq -1 -and (Zone 960 1079 $scale).Y -eq 1) 'Outermost end pixels'
+    Check ((Zone 960 0 $scale).Shelf -and (Zone 1919 0 $scale).X -eq 1) 'Top picker or diagonal'
+    $monitors=@($left)
+    Check (!(Zone -1919 540 $scale) -and !(Zone -2 540 $scale) -and !(Zone -960 1 $scale)) 'Negative-origin interior activated'
     $monitors=@($right,$left,$main)
     foreach($x in -1,0,1919,1920) {
         foreach($y in 0,140,540,1079) {
@@ -68,4 +78,4 @@ Check (!$same.Invoke($app,@())) 'Stale monitor DPI accepted'
 $scales[0]-=0.25
 $type.GetField('edgeScreens',$flags).SetValue($app,[Drawing.Rectangle[]]@())
 Check (!$same.Invoke($app,@())) 'Disconnected monitor accepted'
-"PASS AirDrop layout, staggered edges, vertical stacks, mixed DPI, live display count $($monitors.Count), hot-plug"
+"PASS AirDrop perimeter only, staggered edges, vertical stacks, mixed DPI, live display count $($monitors.Count), hot-plug"

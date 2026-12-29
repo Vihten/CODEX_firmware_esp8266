@@ -39,20 +39,22 @@ namespace OfficeChat {
         public static AirDropZone Find(Rectangle[] screens,Rectangle screen,Point p,double scale,int peers) {
             if(!screen.Contains(p) || peers<=0) return null;
             int x=p.X-screen.Left,y=p.Y-screen.Top;
-            int sideBand=Math.Min((int)(96*scale),screen.Width/4);
-            int endBand=Math.Min((int)(72*scale),screen.Height/4);
-            int side=x<sideBand ? -1 : x>=screen.Width-sideBand ? 1 : 0;
+            // Only the outermost pixel may arm a target. Do not scale this
+            // distance with DPI: even a transparent OLE window intercepts files.
+            int end=y==0 ? -1 : y==screen.Height-1 ? 1 : 0;
+            if(end==0 && x!=0 && x!=screen.Width-1) return null;
+            // Along the perimeter keep the existing diagonal corner shortcuts.
+            int corner=Math.Min((int)(96*scale),screen.Width/4);
+            int side=x<corner ? -1 : x>=screen.Width-corner ? 1 : 0;
             Rectangle span=screen;
             if(side!=0 && !Exposed(screens,screen,p,side,0,ref span)) return null;
-            if(side==0 && y<Math.Min((int)(260*scale),screen.Height/3)) {
+            if(side==0 && end<0) {
                 if(!Exposed(screens,screen,p,0,-1,ref span)) return null;
                 int band=Math.Min((int)((7+Math.Max(2,peers)*50)*scale),span.Width/2);
                 if(Math.Abs(p.X-(span.Left+span.Width/2))<band && span.Width>=(14+peers*80)*scale && span.Height>=100*scale)
                     return new AirDropZone {Bounds=span,Y=-1,Shelf=true};
             }
-            int vertical=side==0 ? (y<endBand ? -1 : y>=screen.Height-endBand ? 1 : 0) :
-                (y<screen.Height/4 ? -1 : y>=screen.Height*3/4 ? 1 : 0);
-            if(side==0 && vertical==0) return null;
+            int vertical=side==0 ? end : (y<screen.Height/4 ? -1 : y>=screen.Height*3/4 ? 1 : 0);
             if(vertical!=0 && !Exposed(screens,screen,p,0,vertical,ref span)) return null;
             // Do not squeeze a neighbor tile into a tiny notch between monitors.
             if(span.Width<116*scale || span.Height<94*scale) return null;

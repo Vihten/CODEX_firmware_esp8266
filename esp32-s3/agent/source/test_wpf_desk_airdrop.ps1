@@ -97,7 +97,7 @@ try {
     $r=Field edgeRoster
     Check ($r.Neighbor(-1,0).Seat.Id -eq 'ABCD1234' -and !$r.Neighbor(-1,-1)) 'Bad physical neighbor'
     $type.GetField('dragRoster',$flags).SetValue($app,$r)
-    RunUI PlaceDropEdges @([Drawing.Rectangle]::new(-30000,-30000,1200,900),[Drawing.Point]::new(-29999,-29990))
+    RunUI PlaceDropEdges @([Drawing.Rectangle]::new(-30000,-30000,1200,900),[Drawing.Point]::new(-30000,-29990))
     Check (!(Field edgeSide)) 'Missing diagonal switched to the horizontal peer'
     # Simulate the outermost pixel on a single-peer edge. No real shell or cursor.
     RunUI PlaceDropEdges @([Drawing.Rectangle]::new(-30000,-30000,1200,900),[Drawing.Point]::new(-30000,-29550))

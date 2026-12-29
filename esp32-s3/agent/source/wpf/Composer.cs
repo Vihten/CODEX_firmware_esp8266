@@ -1596,6 +1596,7 @@ namespace OfficeChat {
             composerRosterReceived=true;
             composerRosterReady=ComposerFlag(data,"ready");
             Int64.TryParse(Detail(data,"activity_expires_ms"),out activityExpiresMs);
+            CacheEdgeRoster(data);
             if (data.ContainsKey("self_ai_working")) selfTelemetry=ComposerFlag(data,"self_ai_working");
             else selfTelemetry=IsPeerId(Detail(data,"self_id")) ? (bool?)null : false;
             UpdateLegacyAiWatch();

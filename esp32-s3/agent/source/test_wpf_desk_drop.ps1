@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-param([Parameter(Mandatory)][string]$TestExe,[string]$ScreenshotDirectory)
+param([Parameter(Mandatory)][string]$TestExe,[string]$ScreenshotDirectory,[switch]$Edges)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName PresentationFramework,System.Web.Extensions
 $type=[Reflection.Assembly]::LoadFrom($TestExe).GetType('OfficeChat.ChatApp',$true)
@@ -67,6 +67,78 @@ try {
     [void]$ps.AddScript('. "$project/agent_chat_ui.ps1" -MailboxRoot $MailboxRoot; . "$project/wpf/Bridge.ps1"',$false).Invoke()
     if($ps.HadErrors){throw $ps.Streams.Error[0]}
     $type.GetField('backend',$flags).SetValue($app,$backend)
+    if($Edges) {
+        function Inner($object,$key) {$object.GetType().GetField($key,$flags).GetValue($object)}
+        function Arm([int]$x,[int]$y) {
+            $type.GetField('dragRoster',$flags).SetValue($app,(Field edgeRoster))
+            RunUI PlaceDropEdges @($bounds,[Drawing.Point]::new($bounds.X+$x,$bounds.Y+$y))
+        }
+        function Gesture($node,$eventId,$payload) {
+            $point=[Windows.Point]::new($node.ActualWidth/2,$node.ActualHeight/2)
+            $args1=[Windows.DragEventArgs].GetConstructors($flags)[0].Invoke(@($payload,[Windows.DragDropKeyStates]::LeftMouseButton,[Windows.DragDropEffects]::Copy,$node.PSObject.BaseObject,$point))
+            $args1.RoutedEvent=$eventId
+            $node.RaiseEvent($args1)
+            $args1.Effects
+        }
+        Add-Type -AssemblyName System.Windows.Forms
+        $bounds=[Windows.Forms.Screen]::PrimaryScreen.Bounds
+        [Threading.SynchronizationContext]::SetSynchronizationContext([Windows.Threading.DispatcherSynchronizationContext]::new())
+        $type.GetField('edgeEnabled',$flags).SetValue($app,$true)
+        $roster.agents+=@(
+            @{id='A0000001';name='Sasha';fingerprint=('F'*64);online=$true;trusted=$true}
+            @{id='A0000002';name='Nestor';fingerprint=('1'*64);online=$true;trusted=$true}
+            @{id='A0000003';name='Oleg';fingerprint=('2'*64);online=$true;trusted=$true})
+        Write-ChatObject "$MailboxRoot\roster.json" $roster
+        foreach ($peer in $roster.agents) { Write-ChatObject "$MailboxRoot\trusted\$($peer.id).json" $peer }
+        $window=[Windows.Window]::new()
+        RunUI RefreshEdgeRoster
+        for($i=0;$i -lt 50 -and !(Field edgeRoster);$i++){Pump 100}
+        $window.Close()
+        $r=Field edgeRoster
+        Check ($r.Peers.Count -eq 5 -and $r.Self.Name -ceq 'Олексій') 'Bad cold roster'
+        Check ($r.Neighbor(-1,0).Seat.Name -ceq 'Влад') 'Left neighbor'
+        Check ($r.Neighbor(1,0).Seat.Name -ceq 'Саша') 'Right neighbor'
+        Check ($r.Neighbor(1,-1).Seat.Name -ceq 'Нестор') 'Diagonal'
+        $r.Self=($r.Peers|Where-Object {$_.Place.Name -ceq 'Саша'}).Place
+        Check ($r.Neighbor(0,-1).Seat.Name -ceq 'Нестор' -and $r.Neighbor(1,-1).Seat.Name -ceq 'Дімасік') 'Sasha neighbors'
+        RunUI CacheEdgeRoster @($app.Call('edge-roster'))
+        Arm 1 ($bounds.Height/2)
+        $side=Field edgeSide
+        $window=Inner $side 'window'
+        Pump
+        Check (!$window.IsActive -and $window.IsVisible) 'Drop surface took focus'
+        $text=[Windows.DataObject]::new([Windows.DataFormats]::Text,'x')
+        Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $text) -eq 'None' -and !$side.Expanded) 'Accepted text'
+        Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $data) -eq 'Copy' -and $side.Expanded) 'Side expansion'
+        Capture 'neighbor.png'
+        Arm ($bounds.Width/2) 1
+        $shelf=Field edgeShelf
+        $window=Inner $shelf 'window'
+        Capture 'handle.png'
+        $null=Gesture $window.Content ([Windows.DragDrop]::PreviewDragEnterEvent) $data
+        Check $shelf.Expanded 'Did not expand on file enter'
+        Arm ($bounds.Width/2) 170
+        Check (!$shelf.Expanded) 'Panel stayed expanded after exiting'
+        Arm ($bounds.Width/2) 1
+        $null=Gesture $window.Content ([Windows.DragDrop]::PreviewDragEnterEvent) $data
+        Pump
+        $tiles=Inner $shelf 'tiles'
+        $tile=($tiles|Where-Object {$_.Tag.Seat.Name -ceq 'Олег'})
+        Check ($shelf.Expanded -and $tiles.Count -eq 5 -and $tile) 'Top picker missing colleague'
+        Check ((Gesture $tile ([Windows.DragDrop]::PreviewDragOverEvent) $data) -eq 'Copy') 'Top tile not hittable'
+        Capture 'expanded.png'
+        Check ((Gesture $tile ([Windows.DragDrop]::PreviewDropEvent) $data) -eq 'Copy') 'Drop rejected'
+        Pump 1500
+        $window=Field composerWindow
+        Pump
+        Check ($window.IsVisible -and (Field showingMap) -and (Field deskDrop).To.Name -ceq 'Олег') 'Cold drop did not reach confirmation'
+        Check ((Field deskConfirm).IsEnabled -and (Field deskDrop).Files.Count -eq 2) 'No files on edge drop'
+        Check (!(Get-ChildItem "$MailboxRoot/outbox")) 'Edge transfer skipped confirmation'
+        Click (Field deskCancel)
+        Check (!(Field deskDrop)) 'Cancel failed'
+        'PASS cold edge roster, seat directions, top panel, drop preview, cancel, no automatic sending'
+        return
+    }
     RunUI BuildComposer
     $type.GetField('threadLoading',$flags).SetValue($app,$true)
     $type.GetField('composerLoaded',$flags).SetValue($app,$true)

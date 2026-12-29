@@ -208,13 +208,8 @@ namespace OfficeChat {
             AddMapDesk(grid,"Табло",0,0,7,1);
             AddEmptyDesk(grid,0,1);
             AddGreyCatDesk(grid,1,1);
-            AddMapDesk(grid,"Влад",0,2,1,1);
-            AddMapDesk(grid,"Олексій",1,2,1,1);
-            AddMapDesk(grid,"Нестор",3,1,1,1);
-            AddMapDesk(grid,"Дімасік",4,1,1,1);
-            AddMapDesk(grid,"Саша",3,2,1,1);
-            AddMapDesk(grid,"Микола",4,2,1,1);
-            AddMapDesk(grid,"Олег",6,1,1,2);
+            foreach(var seat in OfficeLayout)
+                AddMapDesk(grid,seat.Name,seat.Column,seat.Row,1,seat.Height);
             // Floor: pale glass with a faint tile grid, so the plan reads as a room seen from above.
             var tile=new DrawingBrush(new GeometryDrawing(null,new Pen(new SolidColorBrush(Color.FromArgb(28,0x2A,0x7F,0xB8)),1),
                 new RectangleGeometry(new Rect(0,0,28,28)))) {TileMode=TileMode.Tile,Viewport=new Rect(0,0,28,28),ViewportUnits=BrushMappingMode.Absolute};

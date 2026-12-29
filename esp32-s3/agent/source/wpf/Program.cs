@@ -141,6 +141,7 @@ namespace OfficeChat {
                 signals.Tick+=delegate {
                     if((stop!=null && stop.WaitOne(0)) || (parent!=null && parent.HasExited)) { ExitChat(); return; }
                     if(open.WaitOne(0)) Guard(OpenComposer);
+                    CheckDropEdges();
                 };
                 poll=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(1500)};
                 poll.Tick+=delegate {RefreshTray();};
@@ -170,6 +171,7 @@ namespace OfficeChat {
         void ExitChat() {
             if(stopping) return;
             stopping=true;
+            HideDropEdges();
             try {SaveOnExit();} catch(Exception ex) {WriteFailure(Root,ex);}
             Application.Current.Shutdown();
         }
@@ -272,6 +274,7 @@ namespace OfficeChat {
             var extra=more.DropDown;
             extra.Padding=menu.Padding;
             limitMenu=AddAction(extra.Items,"LimitPanel","Ліміти ШІ",MaterialIcons.Office,ToggleLimitPanel);
+            BuildEdgeMenu(extra.Items);
             AddAction(extra.Items,"Connection","Мережа і діагностика",MaterialIcons.Network,ShowPeers);
             if(!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("LED_FORGE_TRAY_UPDATE")))
                 updateItem=AddAction(extra.Items,"UpdateCheck","Перевірити оновлення",MaterialIcons.Update,delegate {CheckUpdate(true);});
@@ -343,6 +346,7 @@ namespace OfficeChat {
             polling=true;
             try {
                 PollComposer();
+                RefreshEdgeRoster();
                 // Composer attachment work shares this runspace. Skip a poll while it is busy.
                 if(!Monitor.TryEnter(backendLock)) return;
                 try {

@@ -30,10 +30,16 @@
 до ручного встановлення без цього параметра.
 
 Для повторної спроби запустіть configure_peer_firewall.cmd з розпакованого архіву.
-Перевірте «Мережа і діагностика» → «Стан зв’язку». Правила не відкривають
-загальнодоступні мережі, не прибирають заборон і не змінюють профіль мережі.
-Якщо діє корпоративна заборона або мережа визначена як Public, зверніться до
-адміністратора. Вимикати захист Windows не потрібно.
+Перевірте «Мережа і діагностика» → «Стан зв’язку». Для Public окрема пара
+правил дозволяє Windows PowerShell приймати UDP 4214 і TCP 4215 лише від
+адрес офісної підмережі 10.0.0.0/24. Для TCP локальна адреса також має бути
+в цій підмережі. Збіг адрес в іншій мережі можливий, тому чат окремо
+перевіряє ключі колег. Профіль Windows і заборонні правила не змінюються.
+Якщо адміністратор заборонив локальні правила, зверніться до нього.
+
+Під час автооновлення вже налаштовані ПК лише з Private/Domain не потребують
+додаткового підтвердження. Якщо згодом мережу переведено в Public, перевірка
+спрацює з наступним оновленням або під час запуску configure_peer_firewall.cmd.
 
 ## For PCs updated from the controller web page
 
@@ -47,15 +53,17 @@ The helper can run directly from the extracted folder. Running the manual
 installer again is unnecessary. Administrative privileges apply to firewall
 changes. Normal agent operation and peer chat run as the signed-in user.
 
-The helper configures two inbound Windows PowerShell rules. Discovery uses
-UDP 4214 and chat uses TCP 4215. Both rules apply only to Domain and Private
-profiles, limit remote addresses to LocalSubnet, and block edge traversal.
+The helper manages four inbound Windows PowerShell rules. Discovery uses
+UDP 4214 and chat uses TCP 4215. Domain and Private use LocalSubnet. Public
+uses separate rules with remote addresses restricted to 10.0.0.0/24 and
+the same local scope on TCP. UDP also receives multicast and broadcast.
+All four rules block edge traversal.
 The peer protocol authenticates the connection separately. Preview the
 operation in an ordinary terminal with:
 
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\configure_peer_firewall.ps1 -Action Enable -WhatIf
 
-To remove the two rules, use an Administrator terminal:
+To remove all four rules, use an Administrator terminal:
 
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\configure_peer_firewall.ps1 -Action Remove
 

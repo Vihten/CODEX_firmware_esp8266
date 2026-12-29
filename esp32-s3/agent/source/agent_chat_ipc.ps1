@@ -857,6 +857,28 @@ function Read-ChatDiagnosticFile([string]$Path) {
     } catch { $null }
 }
 
+# Select the interface used by office peers. A private VPN running alongside
+# a Public office adapter must not make the Private rules appear applicable.
+function Get-ChatOfficeProfile($Network,[int]$Current) {
+    $office = 0
+    $attached = $false
+    foreach ($adapter in $Network.adapters) {
+        if (!$adapter.physical -or !(@($adapter.ipv4) -match '^10\.0\.0\.\d+/')) { continue }
+        $attached = $true
+        foreach ($p in $Network.profiles) {
+            if ($p.adapter -ne $adapter.name) { continue }
+            switch ($p.category) {
+                'DomainAuthenticated' { $office = $office -bor 1 }
+                'Domain' { $office = $office -bor 1 }
+                'Private' { $office = $office -bor 2 }
+                'Public' { $office = $office -bor 4 }
+            }
+        }
+    }
+    if ($office -band $Current) { $Current = $office -band $Current }
+    @{mask=$Current; attached=$attached}
+}
+
 function Get-ChatNetworkCheck([switch]$Firewall) {
     $result = [ordered]@{checked_utc=[DateTimeOffset]::UtcNow.ToString('o');adapters=@();profiles=@();firewall=$null;errors=@()}
     try {
@@ -882,7 +904,8 @@ function Get-ChatNetworkCheck([switch]$Firewall) {
             # The COM policy is readable by standard users; NetSecurity port filters are not.
             $policy = New-Object -ComObject HNetCfg.FwPolicy2
             $shell = [IO.Path]::GetFullPath((Join-Path $PSHOME 'powershell.exe'))
-            $current = [int]$policy.CurrentProfileTypes
+            $office = Get-ChatOfficeProfile $result ([int]$policy.CurrentProfileTypes)
+            $current = $office.mask
             $names = @{1='Domain';2='Private';4='Public'}
             $profileText = { param($mask) if ($mask -eq 0x7fffffff) { 'Any' } else { @(foreach ($k in 1,2,4) { if ($mask -band $k) { $names[$k] } }) -join ',' } }
             $portMatch = { param($list,[int]$port)
@@ -911,8 +934,16 @@ function Get-ChatNetworkCheck([switch]$Firewall) {
                 if (-not ($udp -or $tcp)) { continue }
                 $action = 'Block'; if ($r.Action -eq 1) { $action = 'Allow' }
                 if ($anyProgram) { $program = 'Any' }
-                [ordered]@{name=[string]$r.Name;action=$action
-                    profile=(& $profileText ([int]$r.Profiles));applies=[bool]([int]$r.Profiles -band $current)
+                $applies = [bool]([int]$r.Profiles -band $current)
+                $scope = ''
+                if ($r.Grouping -ceq 'LED Forge Direct Peer Chat' -and $action -eq 'Allow' -and $r.Profiles -eq 4) {
+                    $scope = '10.0.0.0/24'
+                    $cidr = @($scope,'10.0.0.0/255.255.255.0','10.0.0.0-10.0.0.255')
+                    $applies = $applies -and $office.attached -and $r.RemoteAddresses -in $cidr -and
+                        (!$tcp -or $r.LocalAddresses -in $cidr)
+                }
+                [ordered]@{name=[string]$r.Name;action=$action;scope=$scope
+                    profile=(& $profileText ([int]$r.Profiles));applies=$applies
                     udp4214=$udp;tcp4215=$tcp;program=$program}
             })
             $result.firewall = [ordered]@{current_profiles=(& $profileText $current);rules=$matches}
@@ -1172,9 +1203,10 @@ function Publish-ChatDiagnostics($Root,$Context,[switch]$Force) {
             $warnings += 'Немає правила брандмауера, що дозволяє вхідні UDP 4214 і TCP 4215. Запустіть configure_peer_firewall.cmd із розпакованого архіву та підтвердьте запит Windows.'
         }
     }
-    if ($network) {
+    if ($network.firewall -and (!$network.firewall.current_profiles -or $network.firewall.current_profiles -match 'Public') -and
+        (!@($allowed | Where-Object udp4214).Count -or !@($allowed | Where-Object tcp4215).Count)) {
         foreach ($p in @($network.profiles)) {
-            if ($p.category -eq 'Public') { $warnings += "Мережа «$($p.adapter)» має профіль «Загальнодоступна» (Public): правила чату для неї не діють." }
+            if ($p.category -eq 'Public') { $warnings += "Мережа «$($p.adapter)» (Public). Дозволи чату для Public обмежено офісною підмережею 10.0.0.0/24." }
         }
     }
     if ($board -and $board.status -cne 'ok' -and $board.status -cne 'not-paired') { $warnings += "Список табло недоступний ($($board.status))." }

@@ -48,7 +48,7 @@ function Invoke-AgentPostUpdateNetwork([string]$Root, [string]$Instance) {
         if ([IO.File]::Exists($stamp) -and [IO.File]::ReadAllText($stamp) -ceq [string]$version) { return }
         Write-AgentDurable $stamp ([Text.Encoding]::ASCII.GetBytes([string]$version))
         $result = Invoke-OfficeUpdateFirewall -Action Setup -AfterUpdate
-        $status = if ($result -eq 'CheckNetwork') { 'rules verified; check Public profiles or blocking policy' } else { 'rules verified' }
+        $status = if ($result -eq 'CheckNetwork') { 'rules verified; check blocking policy' } else { 'rules verified' }
     } catch {
         $cause = $_.Exception.GetBaseException()
         $status = if ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 1223) {

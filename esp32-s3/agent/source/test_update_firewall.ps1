@@ -54,7 +54,7 @@ try {
         [IO.File]::Delete("$root\$file")
     }
     Test-Handoff 2 1 1
-    if ($rules.Count -ne 2) {throw 'Rules not installed'}
+    if ($rules.Count -ne 4) {throw 'Rules not installed'}
     Test-Handoff 3 2 1
     if ($fixture.notices -ne 1) {throw 'Unexpected notice when ready'}
     $rules.Clear()
@@ -68,7 +68,13 @@ try {
     if (!(Select-String -LiteralPath "$root\agent.log" -Pattern 'check failed' -Quiet)) {throw 'Missing failure record'}
     $fixture.failed=$false
     Test-Handoff 6 5 4
-    if ($rules.Count -ne 2) {throw 'Repair retry failed'}
+    if ($rules.Count -ne 4) {throw 'Repair retry failed'}
+    $rules.Remove('LEDForge.DirectPeerChat.TCP.4215.Office')
+    $rules.Remove('LEDForge.DirectPeerChat.UDP.4214.Office')
+    $fixture.profiles=4
+    Test-Handoff 7 6 5
+    if ($rules.Count -ne 4) {throw 'Public migration failed'}
+    Test-Handoff 8 7 5
     'PASS signed handoff, relaunch first, no standalone helper, scoped repair, no duplicate, opt-out, rollback, UAC refusal and recovery'
 } finally {
     $env:LOCALAPPDATA=$oldLocal

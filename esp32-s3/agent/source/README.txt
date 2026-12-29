@@ -4,8 +4,10 @@ DIRECT PEER CHAT
 
 Manual setup and repair check the Office Chat inbound rules and prompt for
 Windows administrator approval only if they need to be created or repaired.
-Only UDP 4214 and TCP 4215 for Windows PowerShell on Private/Domain local
-subnets are enabled. Public profiles and existing block rules are untouched.
+Only UDP 4214 and TCP 4215 for Windows PowerShell are enabled. Private/Domain
+rules use LocalSubnet. Public rules accept sources on 10.0.0.0/24 only,
+with TCP also restricted to local addresses on that subnet. Existing block
+rules and Windows network categories are left unchanged.
 A committed automatic update checks the rules after relaunch. If needed,
 Windows asks for permission once per version. Declining does not roll back
 the update. To retry manually, run configure_peer_firewall.cmd from the archive.

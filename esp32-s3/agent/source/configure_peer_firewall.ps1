@@ -8,6 +8,8 @@ function Get-OfficeFirewallState {
     $program = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $profiles = [int]$policy.CurrentProfileTypes
     $found = @{}
+    # The policy COM API may serialize the CIDR as a dotted netmask.
+    $office = @('10.0.0.0/24','10.0.0.0/255.255.255.0','10.0.0.0-10.0.0.255')
     $blocked = $false
     foreach ($rule in $policy.Rules) {
         if (!$rule.Enabled -or $rule.Direction -ne 1) { continue }
@@ -21,11 +23,17 @@ function Get-OfficeFirewallState {
             if (($app -and (!$ports -or $ports -eq '*')) -or ($ports -split ',') -contains $port) { $blocked = $true }
             continue
         }
-        if ($app -and $rule.Grouping -ceq 'LED Forge Direct Peer Chat' -and $rule.Action -eq 1 -and
-            $rule.Profiles -eq 3 -and !$rule.EdgeTraversal -and $rule.RemoteAddresses -eq 'LocalSubnet' -and
-            $protocol -ne 256 -and $ports -eq $port) { $found[$port] = $true }
+        if (!$app -or $rule.Grouping -cne 'LED Forge Direct Peer Chat' -or $rule.Action -ne 1 -or
+            $rule.EdgeTraversal -or $protocol -eq 256 -or $ports -ne $port) { continue }
+        if ($rule.Profiles -eq 3 -and $rule.RemoteAddresses -eq 'LocalSubnet') { $found[$port]=$true }
+        if ($rule.Profiles -eq 4 -and $rule.RemoteAddresses -in $office -and
+            ($protocol -eq 17 -or $rule.LocalAddresses -in $office)) { $found['office'+$port]=$true }
     }
-    @{ Ready=($found.Count -eq 2); Public=[bool]($profiles -band 4); Blocked=$blocked }
+    $base = $found['4214'] -and $found['4215']
+    $public = $found['office4214'] -and $found['office4215']
+    # A working Private/Domain PC needs no extra UAC prompt on a routine update.
+    $needPublic = !$AfterUpdate -or [bool]($profiles -band 4)
+    @{ Ready=($base -and (!$needPublic -or $public)); Office=$public; Blocked=$blocked }
 }
 
 # One fixed operation for both the manual helper and the UAC child. The
@@ -39,9 +47,20 @@ $program = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell
 $ports = [ordered]@{ UDP = 4214; TCP = 4215 }
 
 $owned = @{}
-foreach ($protocol in $ports.Keys) {
+# Preserve the original two names for upgrades/uninstall. Public is a
+# separate pair: LocalSubnet alone would follow the user to every hotspot.
+$plan = foreach ($protocol in $ports.Keys) {
     $port = $ports[$protocol]
     $name = 'LEDForge.DirectPeerChat.' + $protocol + '.' + $port
+    @{Name=$name; Protocol=$protocol; LocalPort=$port; Profile=@('Domain','Private'); RemoteAddress='LocalSubnet'}
+    $office = @{Name=($name + '.Office'); Protocol=$protocol; LocalPort=$port; Profile=@('Public'); RemoteAddress='10.0.0.0/24'}
+    # UDP discovery also receives directed broadcast and multicast destinations.
+    if ($protocol -eq 'TCP') { $office.LocalAddress='10.0.0.0/24' }
+    $office
+}
+# Validate every name before changing anything, including during removal.
+foreach ($spec in $plan) {
+    $name = $spec.Name
     $existing = Get-NetFirewallRule -Name $name -PolicyStore PersistentStore -ErrorAction SilentlyContinue
     if ($existing -and $existing.Group -cne $group) { throw ('Rule name belongs to another group: ' + $name) }
     if ($existing -and ([string]$existing.Action -ne 'Allow' -or [string]$existing.Direction -ne 'Inbound')) {
@@ -49,22 +68,24 @@ foreach ($protocol in $ports.Keys) {
     }
     $owned[$name] = $existing
 }
-foreach ($protocol in $ports.Keys) {
-    $port = $ports[$protocol]
-    $name = 'LEDForge.DirectPeerChat.' + $protocol + '.' + $port
+foreach ($spec in $plan) {
+    $name = $spec.Name
     if (!$PSCmdlet.ShouldProcess($name,$Mode)) { continue }
     $existing = $owned[$name]
     if ($Mode -eq 'Remove') {
         if ($existing) { Remove-NetFirewallRule -Name $name -PolicyStore PersistentStore }
         continue
     }
-    $settings = @{
-        Name = $name; PolicyStore = 'PersistentStore'; Direction = 'Inbound'; Action = 'Allow'
-        Profile = @('Domain','Private'); RemoteAddress = 'LocalSubnet'; Protocol = $protocol
-        LocalPort = $port; Program = $program; EdgeTraversalPolicy = 'Block'; Enabled = 'True'
+    $settings = $spec + @{
+        PolicyStore = 'PersistentStore'; Direction = 'Inbound'; Action = 'Allow'
+        Program = $program; EdgeTraversalPolicy = 'Block'; Enabled = 'True'
     }
     if ($existing) { Set-NetFirewallRule @settings }
-    else { New-NetFirewallRule @settings -DisplayName ($group + ' (' + $protocol + ' ' + $port + ')') -Group $group | Out-Null }
+    else {
+        $label = $group + ' (' + $spec.Protocol + ' ' + $spec.LocalPort + ')'
+        if ($spec.Profile -contains 'Public') { $label += ' - Office LAN' }
+        New-NetFirewallRule @settings -DisplayName $label -Group $group | Out-Null
+    }
 }
 }
 
@@ -72,10 +93,10 @@ if ($Action -ne 'Setup') {
     & $applyRules -Mode $Action
     return
 }
-if (!$PSCmdlet.ShouldProcess('Office Chat (local subnet, Private/Domain, UDP 4214, TCP 4215)','Verify and enable inbound rules')) { return }
+if (!$PSCmdlet.ShouldProcess('Office Chat (Private/Domain LocalSubnet, Public 10.0.0.0/24, UDP 4214, TCP 4215)','Verify and enable inbound rules')) { return }
 $state = Get-OfficeFirewallState
 if (!$state.Ready) {
-    Write-Host 'Windows will ask to allow Office Chat inbound UDP 4214 and TCP 4215 (Windows PowerShell, local subnet, Private/Domain only).'
+    Write-Host 'Windows will ask to allow Office Chat inbound UDP 4214 and TCP 4215 (Windows PowerShell, Private/Domain LocalSubnet, Public 10.0.0.0/24).'
     if ($AfterUpdate) {
         # The update handoff runs without a console. Explain why a Windows
         # PowerShell consent prompt is about to appear without blocking chat.
@@ -87,7 +108,7 @@ if (!$state.Ready) {
             $notice.Text = 'Офісний чат'
             $notice.Visible = $true
             $notice.ShowBalloonTip(4500,'Офісний чат · Брандмауер',
-                'Для чату й AirDrop Windows попросить дозволити PowerShell налаштувати UDP 4214 і TCP 4215 у локальній мережі.',
+                'Чат і AirDrop: дозвольте PowerShell налаштувати UDP 4214 і TCP 4215. Для Public — лише 10.0.0.0/24.',
                 [Windows.Forms.ToolTipIcon]::Info)
             Start-Sleep -Seconds 5
         } catch { } finally { if ($notice) { $notice.Dispose() } }
@@ -109,11 +130,11 @@ if (!$state.Ready) {
     try { if ($child.ExitCode -ne 0) { throw "Firewall setup failed (exit $($child.ExitCode))" } }
     finally { $child.Dispose() }
     $state = Get-OfficeFirewallState
-    if (!$state.Ready) { throw 'Windows did not confirm both Office Chat rules. Check local or domain policy.' }
+    if (!$state.Ready) { throw 'Windows did not confirm the required Office Chat rules. Check local or domain policy.' }
 }
-Write-Host 'Office Chat rules verified: UDP 4214, TCP 4215, Private/Domain, LocalSubnet.'
-if ($state.Public) { Write-Warning 'A Public network is active. Office Chat rules do not apply to Public networks.' }
+Write-Host 'Office Chat rules verified: UDP 4214, TCP 4215, Private/Domain LocalSubnet.'
+if ($state.Office) { Write-Host 'Public: office LAN only (10.0.0.0/24).' }
 if ($state.Blocked) { Write-Warning 'An active block rule may override the Office Chat rules. Ask your network administrator to review it.' }
-if ($state.Public -or $state.Blocked) {
+if ($state.Blocked) {
     return 'CheckNetwork'
 }

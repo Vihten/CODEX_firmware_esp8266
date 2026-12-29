@@ -86,6 +86,18 @@ try {
     Check ($h.tcp -ceq 'block' -and $h.udp -ceq 'missing' -and $h.visible_ids[0] -ceq $aid -and $h.profiles[0] -eq 'Public') 'Report did not reach local diagnostics'
     $text=Format-SeatDiagnostics @{id=$bid;name='Receiver';pin=$b.Pin} $report $null
     Check ($text -like '*Бачить: ви*' -and $text -like '*TCP 4215 — є заборона*') 'Seat diagnostics text'
+    $h.udp='allow'
+    $h.tcp='allow'
+    $text=Format-SeatDiagnostics @{id=$bid;name='Receiver';pin=$b.Pin} $report $null
+    Check ($text -notlike '*правила чату не діють*' -and $text -notlike '*Перевірте дозвіл Windows*') 'False Public alarm'
+    $h.tcp='missing'
+    Check ((Format-RemoteChatHealth $report.peers[0] $report) -like '*10.0.0.0/24*') 'Missing Public repair hint'
+    $net=@{adapters=@(@{name='vpn';physical=$false;ipv4=@('10.1.1.2/24')},@{name='eth';physical=$true;ipv4=@('10.0.0.12/24')})
+        profiles=@(@{adapter='vpn';category='Private'},@{adapter='eth';category='Public'})}
+    $scope=Get-ChatOfficeProfile $net 6
+    Check ($scope.mask -eq 4 -and $scope.attached) 'Private VPN concealed Public office profile'
+    $net.adapters[1].ipv4=@('192.168.0.12/24')
+    Check (!(Get-ChatOfficeProfile $net 4).attached) 'Offsite network treated as office'
     $h.received_utc=[DateTimeOffset]::UtcNow.AddMinutes(-2).ToString('o')
     $text=Format-SeatDiagnostics @{id=$bid;name='Receiver';pin=$b.Pin} $report $null
     Check ($text -like '*застарів*' -and $text -notlike '*Бачить: ви*') 'Stale report visible'

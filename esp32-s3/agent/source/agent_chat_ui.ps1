@@ -3206,7 +3206,7 @@ function Format-RemoteChatHealth($peer,$report,[switch]$Compact) {
         "Бачить: $($names -join ', ')"
     } elseif ($h.online -gt 0) { "Список колег очікує захищеного з’єднання." }
     if ($h.udp -eq 'block' -or $h.tcp -eq 'block') { 'Адміністратору варто перевірити заборонні правила Windows.' }
-    elseif ($h.profiles.Count -eq 1 -and $h.profiles -contains 'Public') { 'Правила чату не діють у загальнодоступній мережі.' }
+    elseif ($h.profiles -contains 'Public' -and ($h.udp -eq 'missing' -or $h.tcp -eq 'missing')) { 'Перевірте дозвіл Windows на віддаленому ПК. Для Public потрібна офісна підмережа 10.0.0.0/24.' }
     elseif ($h.udp -eq 'missing' -or $h.tcp -eq 'missing') { 'Перевірте дозволи брандмауера на віддаленому ПК.' }
     elseif ($h.heard -eq 0) { 'Агент не отримує оголошень. Перевірте мережу й вхідний UDP.' }
     elseif ($h.online -eq 0) { "Оголошення надходять. Перевірте прив’язку колег." }
@@ -3292,6 +3292,7 @@ function Format-ConnectionDiagnostics($report) {
                 foreach ($r in $rules) {
                     $ports = @(); if ($r.udp4214) { $ports += 'UDP 4214' }; if ($r.tcp4215) { $ports += 'TCP 4215' }
                     $scope = if ($r.applies -eq $false) { ', не діє для поточної мережі' } else { '' }
+                    if ($r.scope) { $scope = ", $($r.scope)$scope" }
                     $lines.Add("  Брандмауер: «$($r.name)» $($r.action) $($ports -join '+') ($($r.profile)$scope)")
                 }
             } else { $lines.Add('  Брандмауер: дозвільних правил для чату не знайдено.') }

@@ -604,6 +604,7 @@ namespace OfficeChat {
             DockPanel.SetDock(shelf,Dock.Bottom);
             composerShelf=shelf;
             right.Children.Add(shelf);
+            right.Children.Add(BuildDeskActions());
             conversationSurface.Children.Add(BuildConversationPane());
             // The window supplies one continuous wallpaper behind the header, thread and composer.
             threadPane.Background=Brushes.Transparent;
@@ -670,6 +671,7 @@ namespace OfficeChat {
             composerWindow.AllowDrop=true;
             DragEventHandler drag=delegate(object sender,DragEventArgs e) {
                 if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+                if (RouteDeskDrop(e,false)) return;
                 e.Effects=CanEditConversation() && ConversationId!="board" && !composerSelection.ContainsKey("board")
                     ? e.AllowedEffects & DragDropEffects.Copy : DragDropEffects.None;
                 var paths=e.Data.GetData(DataFormats.FileDrop) as string[];
@@ -700,6 +702,7 @@ namespace OfficeChat {
             };
             composerWindow.PreviewDrop+=delegate(object sender,DragEventArgs e) {
                 if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+                if (RouteDeskDrop(e,true)) return;
                 drag(sender,e);
                 if (e.Effects==DragDropEffects.Copy) {
                     var paths=e.Data.GetData(DataFormats.FileDrop) as string[];
@@ -1019,7 +1022,7 @@ namespace OfficeChat {
         }
 
         bool CanEditConversation() {
-            return composerLoaded && !composerBusy && (showingMap || (!mapSubset && ConversationId==draftConversation));
+            return deskDrop==null && composerLoaded && !composerBusy && (showingMap || (!mapSubset && ConversationId==draftConversation));
         }
 
         void BindComposerTargets(string id) {
@@ -1540,6 +1543,7 @@ namespace OfficeChat {
                 var roster=await ComposerWork(delegate { return Call("composer-roster"); });
                 if (composerExit || composerBusy || epoch!=composerEpoch) return;
                 ApplyComposerRoster(roster);
+                if (showingMap && deskDelivery!=null) await PollDeskDelivery();
                 string id=composerDelivery;
                 if (!String.IsNullOrEmpty(composerOrigin) && id==composerOrigin) {
                     var result=await ComposerWork(delegate { return Call("composer-delivery",id); });

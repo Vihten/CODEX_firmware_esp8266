@@ -387,7 +387,7 @@ function Sync-WpfPublications($stage) {
     }
 }
 
-function Send-WpfEnvelope($draft,$stage,$replyTo) {
+function Send-WpfEnvelope($draft,$stage,$replyTo,[switch]$AirDrop) {
     $id = [guid]::NewGuid().ToString()
     $ids = [string[]]@($draft.recipients | ForEach-Object { $_.id })
     if ($draft.conversation_id -ceq 'all') { $id = $id.Remove(14,4).Insert(14,'8a11') }
@@ -419,7 +419,7 @@ function Send-WpfEnvelope($draft,$stage,$replyTo) {
     Assert-AgentPlainPath $prep
     [void][IO.Directory]::CreateDirectory($prep)
     $snapshot = Join-Path $MailboxRoot 'composer-draft.json'
-    if (!$replyTo) {
+    if (!$replyTo -and !$AirDrop) {
         $draft.sending_id = $id
         Write-ChatObject $snapshot $draft
     }
@@ -461,6 +461,10 @@ function Send-WpfEnvelope($draft,$stage,$replyTo) {
             $eligible = if ($r.seat) { $map.map_seats | Where-Object name -ceq $r.seat } else { $map.seats }
             $match = @($eligible | Where-Object { $_.enabled -and $_.id -ceq $r.id -and $_.fingerprint -ceq $r.fingerprint })
             if ($match.Count -ne 1) { throw 'Перевірте вибір отримувачів.' }
+            if ($AirDrop -and ($r.id -ceq $client -or $match[0].status -cne 'У мережі' -or
+                $map.activity_expires_ms -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())) {
+                throw 'Отримувач зараз недоступний. Перевірте підключення.'
+            }
             $bindings[$r.id] = $match[0]
         }
     }
@@ -489,7 +493,7 @@ function Send-WpfEnvelope($draft,$stage,$replyTo) {
     Complete-WpfPublication $stage $id
     # Once committed, cleanup failures must not invite a second send. Load
     # recognizes sending_id and finishes legacy recovery after a restart.
-    if (!$replyTo) {
+    if (!$replyTo -and !$AirDrop) {
         try {
             if ($draft.recovered_id) { Complete-LegacyDraftRecovery $draft.recovered_id }
             [IO.File]::Delete($snapshot)
@@ -1075,7 +1079,7 @@ function Invoke-WpfChatAction {
     $ErrorActionPreference = 'Stop'
     $lock = $null
     try {
-        $arity = @{'composer-roster'=0;'composer-load'=0;'composer-clear'=0;'composer-save'=1;'composer-send'=1
+        $arity = @{'composer-roster'=0;'composer-load'=0;'composer-clear'=0;'composer-save'=1;'composer-send'=1;'desk-drop'=1
             ConversationSnapshot=0;ConversationChanges=1;ConversationEnsure=1;'composer-recover-id'=1;'composer-delivery'=1;'composer-recover'=0;'composer-retry'=2;'composer-cancel'=2;ItemPath=2;ImagePreviewPath=2;IncomingProgress=0;Journal=0;InboxNext=0;InboxShown=1
             MarkRead=1;UnreadCount=0;Reply=2;FilePath=1;peers=0;approve=5;'replace-peer'=6;diagnostic=2;probe=1;TypingStart=2;TypingSnapshot=2
             'update-status'=0;'update-check'=0;restart=0;'board-pair'=0;'board-url'=0
@@ -1089,7 +1093,7 @@ function Invoke-WpfChatAction {
         }
         $data = @{}
         $stage = Join-Path $MailboxRoot 'wpf-pending'
-        if ($Action -in 'composer-save','composer-clear','composer-send','composer-load','composer-recover','composer-recover-id','ConversationEnsure','Reply','MarkRead','approve','replace-peer') {
+        if ($Action -in 'composer-save','composer-clear','composer-send','desk-drop','composer-load','composer-recover','composer-recover-id','ConversationEnsure','Reply','MarkRead','approve','replace-peer') {
             Assert-AgentPlainPath $stage
             [void][IO.Directory]::CreateDirectory($stage)
             $lockPath = Join-Path $stage 'writer.lock'
@@ -1110,6 +1114,16 @@ function Invoke-WpfChatAction {
                 $path = Join-Path $MailboxRoot 'composer-draft.json'
                 Assert-AgentPlainPath $path
                 [IO.File]::Delete($path)
+            }
+            'desk-drop' {
+                if ($first.Length -gt 1MB) { throw 'Забагато вкладень.' }
+                $drop = ConvertTo-WpfDraft (ConvertFrom-Json -InputObject $first)
+                if ($drop.recipients.Count -ne 1 -or !$drop.recipients[0].seat -or
+                    $drop.conversation_id -cne $drop.recipients[0].id -or !$drop.attachments.Count -or
+                    $drop.attachment -or $drop.text -or $drop.recovered_id -or $drop.delivery_id) {
+                    throw 'Оберіть файли й один стіл отримувача.'
+                }
+                $data = Send-WpfEnvelope $drop $stage $null -AirDrop
             }
             { $_ -in 'composer-save','composer-send' } {
                 if ($first.Length -gt 1MB) { throw 'Чернетка завелика.' }

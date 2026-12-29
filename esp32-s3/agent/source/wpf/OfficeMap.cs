@@ -91,7 +91,15 @@ namespace OfficeChat {
             Grid.SetColumnSpan(button,width); Grid.SetRowSpan(button,height);
             grid.Children.Add(button);
             RoutedEventHandler changed=delegate {
-                if (composerSyncingSelection || !showingMap || !MapAvailable(desk)) return;
+                if (composerSyncingSelection || !showingMap) return;
+                if (deskDrop!=null) {
+                    if (!deskDrop.Sending && CanDropOn(desk)) {
+                        deskDrop.To=button.IsChecked==true ? desk.Binding : null;
+                        UpdateComposerControls();
+                    }
+                    return;
+                }
+                if (!MapAvailable(desk)) return;
                 if (button.IsChecked==true) PinDesk(desk);
                 else {composerSelection.Remove(desk.Binding.Id); pinnedDesks.Remove(desk.Binding.Id);}
                 MapSelectionChanged(false);
@@ -188,10 +196,7 @@ namespace OfficeChat {
             mapPage.Children.Add(new Border {Child=header,Background=AeroTheme.Ice,BorderBrush=opticalEdge,
                 BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(14),Padding=new Thickness(10,0,8,0),
                 Margin=new Thickness(0,0,0,7)});
-            var heading=ComposerLabel("Оберіть отримувачів",Ink);
-            heading.FontSize=22;
-            heading.FontWeight=FontWeights.SemiBold;
-            header.Children.Add(heading);
+            BuildDeskHeader(header);
             var grid=new Grid();
             // A real floor plan: fixed desk cells with walkways between the desk islands.
             for (int i=0;i<7;i++) grid.ColumnDefinitions.Add(new ColumnDefinition {
@@ -283,11 +288,11 @@ namespace OfficeChat {
             };
             DragEventHandler over=delegate(object sender,DragEventArgs e) {
                 catchLeave.Stop(); catchLastOver=DateTime.Now;
-                if (!showingMap || !e.Data.GetDataPresent(DataFormats.FileDrop)) { ReleaseCatch(); return; }
+                if (!showingMap || e.Effects!=DragDropEffects.Copy || !e.Data.GetDataPresent(DataFormats.FileDrop)) { ReleaseCatch(); return; }
                 Point at=e.GetPosition(officeMap);
                 MapDesk hit=null;
                 foreach (var desk in mapDesks) {
-                    if (desk.Avatar==null || !desk.Button.IsVisible || !MapAvailable(desk)) continue;
+                    if (!CanDropOn(desk) || deskDrop!=null) continue;
                     var root=desk.Avatar.Root;
                     Point center=root.TranslatePoint(new Point(root.ActualWidth/2,root.ActualHeight*0.35),officeMap);
                     double dx=at.X-center.X, dy=at.Y-center.Y;
@@ -313,23 +318,6 @@ namespace OfficeChat {
             officeMap.AddHandler(UIElement.PreviewDragEnterEvent,over,true);
             officeMap.AddHandler(UIElement.PreviewDragOverEvent,over,true);
             officeMap.AddHandler(UIElement.PreviewDragLeaveEvent,new DragEventHandler(delegate { catchLeave.Stop(); catchLeave.Start(); }),true);
-            officeMap.AddHandler(UIElement.PreviewDropEvent,new DragEventHandler(delegate(object sender,DragEventArgs e) {
-                var target=glowDesk;
-                var paths=e.Data.GetData(DataFormats.FileDrop) as string[];
-                if (target!=null && paths!=null && paths.Length>0) {
-                    // Caught: a happy hop with the file, then the desk is addressed and the file attached.
-                    var figure=FigureOf(target.Avatar);
-                    if (figure!=null && Motion.Enabled) {
-                        var hop=new TranslateTransform(); target.Avatar.Root.RenderTransform=hop;
-                        hop.BeginAnimation(TranslateTransform.YProperty,new DoubleAnimation(0,-9,TimeSpan.FromMilliseconds(170)) {AutoReverse=true,EasingFunction=new QuadraticEase {EasingMode=EasingMode.EaseOut}});
-                    }
-                    if (target.Button.IsChecked!=true) target.Button.IsChecked=true;
-                    ChooseComposerSources(paths);
-                    var settle=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(700)};
-                    settle.Tick+=delegate { settle.Stop(); ReleaseCatch(); };
-                    settle.Start();
-                } else ReleaseCatch();
-            }),true);
         }
 
         void GlowDesk(MapDesk desk) {
@@ -427,6 +415,7 @@ namespace OfficeChat {
 
         // Ctrl+A picks every colleague on the layout (text selection still wins inside a non-empty field).
         internal void HandleSelectAllKey(KeyEventArgs e) {
+            if (deskDrop!=null) return;
             if (e.Key!=Key.A || (Keyboard.Modifiers&ModifierKeys.Control)==0 || composerBusy || !composerLoaded) return;
             var box=Keyboard.FocusedElement as TextBox;
             if (box!=null && box.Text.Length>0) return;
@@ -451,6 +440,16 @@ namespace OfficeChat {
 
         void UpdateMapControls() {
             if (officeMap==null) return;
+            UpdateDeskHeader();
+            if (showingMap && deskDrop!=null) {
+                composerSend.IsEnabled=false;
+                composerShelf.Visibility=mapGroups.Visibility=Visibility.Collapsed;
+                foreach (var desk in mapDesks) {
+                    desk.Button.IsEnabled=!deskDrop.Sending && CanDropOn(desk);
+                    SetComposerChecked(desk.Button,MatchesDrop(desk));
+                }
+                return;
+            }
             int selected=0, mappedPins=0;
             bool anyPeer=false,anyDesk=false;
             foreach (var desk in mapDesks) {
@@ -525,6 +524,7 @@ namespace OfficeChat {
 
         void SetOfficeView(bool map) {
             if (map==showingMap) return;
+            if (!map) { ReleaseCatch(); deskDrop=null; }
             showingMap=map;
             UpdateBroadcastNavigation();
             officeMap.Visibility=map ? Visibility.Visible : Visibility.Collapsed;

@@ -27,6 +27,7 @@ function Start-FixturePeer([int]$Index) {
 }
 
 function Connect-FixturePeers {
+    $peers[0].EnableFile3=$false
     $context.Bindings = @{}
     $context.Online = @{}
     foreach ($index in 1,2) {

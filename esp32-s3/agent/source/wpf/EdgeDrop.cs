@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -35,16 +35,20 @@ namespace OfficeChat {
         sealed class EdgePeer {
             public OfficePlace Place;
             public ComposerSeat Seat;
-            public string Color,Style,Palette;
+            public string Color,Style,Palette,TransferStatus;
         }
         sealed class EdgeRoster {
             public long Until;
             public OfficePlace Self;
+            public readonly List<EdgePeer> Trusted=new List<EdgePeer>();
             public readonly List<EdgePeer> Peers=new List<EdgePeer>();
             public EdgePeer Neighbor(int x,int y) {
                 if(Self==null) return null;
-                return Peers.FirstOrDefault(p=>Math.Abs(p.Place.Column-Self.Column)<=2 &&
-                    Math.Sign(p.Place.Column-Self.Column)==x && Math.Sign(p.Place.Centre-Self.Centre)==y);
+                // Pick the physical seat before filtering availability. Never skip a missing neighbor.
+                var seat=OfficeLayout.Where(p=>p!=Self && Math.Abs(p.Column-Self.Column)<=2 &&
+                    Math.Sign(p.Column-Self.Column)==x && Math.Sign(p.Centre-Self.Centre)==y)
+                    .OrderBy(p=>Math.Abs(p.Column-Self.Column)+Math.Abs(p.Centre-Self.Centre)).FirstOrDefault();
+                return Peers.FirstOrDefault(p=>p.Place==seat);
             }
         }
         EdgeRoster edgeRoster,dragRoster;
@@ -95,10 +99,14 @@ namespace OfficeChat {
                 if(row==null) continue;
                 string id=Detail(row,"id"),pin=Detail(row,"fingerprint");
                 if(id==self) {roster.Self=place;continue;}
-                if(!IsPeerId(id) || !ValidComposerIdentity(id,pin) || !ComposerFlag(row,"enabled") ||
-                   Detail(row,"status")!="У мережі") continue;
-                roster.Peers.Add(new EdgePeer {Place=place,Color=Detail(row,"color"),Style=Detail(row,"avatar_style"),
-                    Palette=Detail(row,"avatar_palette"),Seat=new ComposerSeat {Id=id,Pin=pin,Name=place.Name}});
+                if(!IsPeerId(id) || !ValidComposerIdentity(id,pin) || !ComposerFlag(row,"enabled")) continue;
+                string status=Detail(row,"transfer_status");
+                if(status!="ready" && status!="unknown" && status!="offline" && status!="blocked") continue;
+                var peer=new EdgePeer {Place=place,Color=Detail(row,"color"),Style=Detail(row,"avatar_style"),
+                    Palette=Detail(row,"avatar_palette"),TransferStatus=status,
+                    Seat=new ComposerSeat {Id=id,Pin=pin,Name=place.Name}};
+                roster.Trusted.Add(peer);
+                if(status=="ready" || status=="unknown") roster.Peers.Add(peer);
             }
             edgeRoster=roster;
             // The worker publishes an empty roster before discovery. Let the next
@@ -164,7 +172,6 @@ namespace OfficeChat {
             int vertical=side==0 ? (y<72 ? -1 : y>=screen.Height-72 ? 1 : 0) :
                 (y<screen.Height/4 ? -1 : y>=screen.Height*3/4 ? 1 : 0);
             EdgePeer peer=side==0 && vertical==0 ? null : dragRoster.Neighbor(side,vertical);
-            if(peer==null && side!=0) peer=dragRoster.Neighbor(side,0);
             if(peer==null) {
                 if(edgeSide!=null) edgeSide.Hide();
                 return;
@@ -200,6 +207,7 @@ namespace OfficeChat {
             readonly UniformGrid slots;
             readonly TranslateTransform slide=new TranslateTransform();
             readonly List<Border> tiles=new List<Border>();
+            readonly Dictionary<Border,AvatarView> avatars=new Dictionary<Border,AvatarView>();
             readonly IntPtr handle;
             EdgePeer target;
             EdgeRoster frozen;
@@ -238,7 +246,7 @@ namespace OfficeChat {
 
             void Fill(IEnumerable<EdgePeer> peers) {
                 selected=null;
-                tiles.Clear();slots.Children.Clear();
+                avatars.Clear();tiles.Clear();slots.Children.Clear();
                 foreach(var peer in peers) {
                     var view=app.MakeBareFigure(43);
                     app.PaintAvatar(view,peer.Seat.Name,peer.Color,peer.Style,peer.Palette);
@@ -250,6 +258,7 @@ namespace OfficeChat {
                     var tile=new Border {Tag=peer,Background=AeroTheme.Pearl,BorderBrush=app.opticalEdge,
                         BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(12),Margin=new Thickness(3,1,3,1),Child=row};
                     AutomationProperties.SetName(tile,peer.Seat.Name);
+                    avatars.Add(tile,view);
                     tiles.Add(tile);slots.Children.Add(tile);
                 }
             }
@@ -297,6 +306,7 @@ namespace OfficeChat {
             void Highlight(Border tile) {
                 if(tile==selected) return;
                 if(selected!=null) {selected.Background=AeroTheme.Pearl;selected.BorderBrush=app.opticalEdge;}
+                app.ShowDeskCue(tile==null ? null : avatars[tile]);
                 selected=tile;
                 if(tile!=null) {tile.Background=PickBrush;tile.BorderBrush=PickEdge;}
             }
@@ -305,7 +315,10 @@ namespace OfficeChat {
                 if(frozen==null || frozen.Until<=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() ||
                    (e.AllowedEffects&DragDropEffects.Copy)==0 || !e.Data.GetDataPresent(DataFormats.FileDrop)) return null;
                 Expand();
-                var tile=shelf ? tiles.FirstOrDefault(t=>new Rect(t.RenderSize).Contains(e.GetPosition(t))) : tiles[0];
+                // The physical screen edge lies in the single target's padding.
+                // The multi-peer shelf still requires a hit on one specific tile.
+                var tile=shelf ? tiles.FirstOrDefault(t=>new Rect(t.RenderSize).Contains(e.GetPosition(t))) :
+                    tiles.Count==1 && new Rect(root.RenderSize).Contains(e.GetPosition(root)) ? tiles[0] : null;
                 return tile!=null && app.CurrentEdgePeer((EdgePeer)tile.Tag) ? tile : null;
             }
             void Over(object sender,DragEventArgs e) {

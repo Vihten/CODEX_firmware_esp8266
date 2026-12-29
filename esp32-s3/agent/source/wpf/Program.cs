@@ -38,6 +38,8 @@ namespace OfficeChat {
 
         [STAThread]
         static int Main(string[] args) {
+            int shellExit;
+            if(TryRunAirDropShell(args,out shellExit)) return shellExit;
             // No hover tooltips and no dotted focus rectangles anywhere; names stay available to screen readers.
             System.Windows.Controls.ToolTipService.IsEnabledProperty.OverrideMetadata(typeof(System.Windows.FrameworkElement),
                 new System.Windows.FrameworkPropertyMetadata(false));
@@ -146,6 +148,7 @@ namespace OfficeChat {
 . $BridgePath",false));
                 BuildTray();
                 Guard(StartLimitPanel);
+                Guard(InitAirDropShell);
                 signals=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(80)};
                 signals.Tick+=delegate {
                     if((stop!=null && stop.WaitOne(0)) || (parent!=null && parent.HasExited)) { ExitChat(); return; }
@@ -171,6 +174,7 @@ namespace OfficeChat {
                 if(limitTimer!=null) limitTimer.Stop();
                 if(signals!=null) signals.Stop();
                 if(poll!=null) poll.Stop();
+                Guard(CloseAirDropShell);
                 if(tray!=null) {
                     tray.Visible=false;
                     var menu=tray.ContextMenuStrip;
@@ -288,7 +292,11 @@ namespace OfficeChat {
             var extra=more.DropDown;
             extra.Padding=menu.Padding;
             limitMenu=AddAction(extra.Items,"LimitPanel","Ліміти ШІ",MaterialIcons.Office,ToggleLimitPanel);
-            BuildEdgeMenu(extra.Items);
+            AddAirDropSettings(extra.Items);
+            var dropSettings=((Forms.ToolStripMenuItem)extra.Items["AirDropSettings"]).DropDownItems;
+            dropSettings.Add(new Forms.ToolStripSeparator());
+            BuildEdgeMenu(dropSettings);
+            AddAirDropShellMenu(dropSettings);
             AddAction(extra.Items,"Connection","Мережа і діагностика",MaterialIcons.Network,ShowPeers);
             if(!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("LED_FORGE_TRAY_UPDATE")))
                 updateItem=AddAction(extra.Items,"UpdateCheck","Перевірити оновлення",MaterialIcons.Update,delegate {CheckUpdate(true);});

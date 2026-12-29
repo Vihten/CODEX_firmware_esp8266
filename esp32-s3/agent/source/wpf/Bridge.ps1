@@ -59,6 +59,12 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
             $status = if (!$bound) { 'Не перевірено' } elseif ($peer.online) { 'У мережі' } else { 'Не на роботі' }
         }
         $seat = [ordered]@{name=$peer.name;id=$peer.id;fingerprint=[string]$peer.fingerprint;enabled=[bool]$bound;status=$status}
+        # Presence and the peer's transfer policy are separate from chat trust.
+        # Older peers do not advertise a policy. Keep them usable when online.
+        $seat.transfer_status = if ($peer.online -isnot [bool] -or !$peer.online) { 'offline' }
+            elseif (!$bound) { 'blocked' }
+            elseif ($peer.transfer_status -is [string] -and $peer.transfer_status -cin 'ready','blocked','offline') { $peer.transfer_status }
+            else { 'unknown' }
         $seat.typing_expires_ms = if ($bound -and $peer.online) {
             Read-WpfBoundTypingExpiry $peer.id $peer.fingerprint
         } else { 0L }
@@ -80,7 +86,7 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
     $boardRows = @($rows | Where-Object id -ceq 'board')
     $boardReady = [bool]($roster.self_id -cmatch '\A[0-9A-F]{8}\z' -and $boardRows.Count -eq 1 -and
         $boardRows[0].online -is [bool] -and $boardRows[0].online)
-    $result += [pscustomobject]@{id='board';name='Табло';fingerprint='';typing_expires_ms=0L;enabled=$boardReady;status=$(if ($boardReady) {'У мережі'} else {'Не підключено'})}
+    $result += [pscustomobject]@{id='board';name='Табло';fingerprint='';transfer_status='blocked';typing_expires_ms=0L;enabled=$boardReady;status=$(if ($boardReady) {'У мережі'} else {'Не підключено'})}
     $counts = @{}
     if ($WithUnread) {
         foreach ($id in (Get-UnreadJournalIds).Keys) {
@@ -105,6 +111,7 @@ function Get-WpfSeatRoster([switch]$WithUnread) {
             $status = if ($row) { $row.status } else { 'Не перевірено' }
         } elseif (@($roster.candidates | Where-Object { $names -contains $_.name }).Count) { $status = 'Не перевірено' }
         [pscustomobject]@{name=$desk.Name;id=[string]$row.id;fingerprint=[string]$row.fingerprint
+            transfer_status=$(if ($row) { $row.transfer_status } else { 'offline' })
             typing_expires_ms=[long]$row.typing_expires_ms
             avatar_style=$row.avatar_style;avatar_palette=$row.avatar_palette;ai_working=[bool]$row.ai_working
             enabled=[bool]$row.enabled;status=$status;color=$row.color;unread=[int]$row.unread}
@@ -223,17 +230,62 @@ function Test-WpfPeerRead($messageId,$target) {
     } catch { return $false }
 }
 
+# Only reference-based file deliveries have a cancellable worker per peer.
+function Test-WpfCancelableTransfer($record,$target) {
+    $record.id -is [string] -and $record.id -cmatch $chatUuid -and
+        $record.items -is [array] -and $record.items.Count -gt 0 -and
+        $target.id -is [string] -and $target.id -cmatch '\A[0-9A-F]{8}\z' -and
+        $target.state -is [string] -and $target.state -ceq 'pending' -and
+        $target.file_phase -cnotin 'cancelled','canceled','failed'
+}
+
+function Set-WpfAirDropPause($id,$peer,[bool]$pause) {
+    Assert-WpfUuid $id
+    if ($peer -isnot [string] -or $peer -cnotmatch '\A[0-9A-F]{8}\z') { throw 'Некоректний отримувач.' }
+    try { $record = Read-ChatObject (Join-Path $MailboxRoot "deliveries/$id.json") 2MB }
+    catch { throw 'Не вдалося прочитати дані передачі.' }
+    $targets = @($record.targets | Where-Object { $_.id -is [string] -and $_.id -ceq $peer })
+    if ($record.id -cne $id -or $targets.Count -ne 1 -or !(Test-WpfCancelableTransfer $record $targets[0]) -or
+        ($pause -and $targets[0].file_phase -cin 'saving','receipt')) {
+        throw 'Передачу завершено або вона недоступна.'
+    }
+
+    # The worker owns the journal. Never race its progress/receipt writes.
+    $marker = [IO.Path]::Combine($MailboxRoot,"airdrop-pause-$id-$peer")
+    Assert-AgentPlainPath $marker
+    if ($pause) {
+        try { [IO.File]::Open($marker,'CreateNew','Write','Read').Dispose() }
+        catch [IO.IOException] { if (![IO.File]::Exists($marker)) { throw } }
+    } else {
+        [IO.File]::Delete($marker)
+    }
+    if ($script:wpfHistory -and $script:wpfHistory.root -ceq $MailboxRoot) {
+        $script:wpfHistory.versions.Remove($id)
+    }
+}
+
+function Get-WpfTransferPhase($id,$peer,$phase) {
+    if ($id -is [string] -and $id -cmatch $chatUuid -and $peer -is [string] -and $peer -cmatch '\A[0-9A-F]{8}\z') {
+        if ([IO.File]::Exists([IO.Path]::Combine($MailboxRoot,"airdrop-pause-$id-$peer"))) { return 'paused' }
+        if ($phase -ceq 'paused') { return 'waiting' }
+    }
+    $phase
+}
+
 function Get-WpfTargetRows($record) {
     $retrySource = $null
     foreach ($t in $record.targets) {
-        $retryable = $record.digest -and $record.id -cmatch $chatUuid -and (Test-ChatRetryState $t)
+        $canCancel = $record.items -and (Test-WpfCancelableTransfer $record $t)
+        $phase = if ($canCancel) { Get-WpfTransferPhase $record.id $t.id $t.file_phase } else { $t.file_phase }
+        $retryable = $phase -cne 'paused' -and $record.digest -and $record.id -cmatch $chatUuid -and (Test-ChatRetryState $t)
         if ($retryable -and $null -eq $retrySource) {
             $retrySource = [IO.File]::Exists([IO.Path]::Combine($MailboxRoot,"outbox/$($record.id).json")) -or
                 [IO.File]::Exists([IO.Path]::Combine($MailboxRoot,"failed/$($record.id).json"))
         }
         @{id=$t.id;name=$(if ($t.name) {$t.name} else {$t.id});state=$t.state;read=(Test-WpfPeerRead $record.id $t);file_bytes=[long]$t.file_bytes
-          file_total=$t.file_total;bytes_per_second=[double]$t.bytes_per_second;can_cancel=[bool]($record.items -and $t.state -ceq 'pending')
-          text_error=$t.text_error;file_error=$t.file_error;file_phase=$t.file_phase;can_retry=[bool]($retryable -and $retrySource)}
+          file_total=$t.file_total;bytes_per_second=$(if ($phase -ceq 'paused') { 0.0 } else { [double]$t.bytes_per_second })
+          can_cancel=$canCancel;can_pause=($canCancel -and $phase -cnotin 'saving','receipt','paused');text_error=$t.text_error
+          file_error=$t.file_error;file_phase=$phase;can_retry=[bool]($retryable -and $retrySource)}
     }
 }
 
@@ -494,9 +546,18 @@ function Send-WpfEnvelope($draft,$stage,$replyTo,[switch]$AirDrop) {
             $eligible = if ($r.seat) { $map.map_seats | Where-Object name -ceq $r.seat } else { $map.seats }
             $match = @($eligible | Where-Object { $_.enabled -and $_.id -ceq $r.id -and $_.fingerprint -ceq $r.fingerprint })
             if ($match.Count -ne 1) { throw 'Перевірте вибір отримувачів.' }
-            if ($AirDrop -and ($r.id -ceq $client -or $match[0].status -cne 'У мережі' -or
-                $map.activity_expires_ms -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())) {
-                throw 'Отримувач зараз недоступний. Перевірте підключення.'
+            if ($AirDrop) {
+                if ($r.id -ceq $client -or !$r.seat -or $map.activity_expires_ms -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) {
+                    throw 'Оновіть список отримувачів і перевірте вибрані столи.'
+                }
+                if ($match[0].transfer_status -ceq 'blocked') { throw 'Отримувач тимчасово не приймає файли.' }
+                $offline = $match[0].transfer_status -ceq 'offline'
+                if ($offline -and !$draft.queue_offline) {
+                    throw 'Отримувач поза мережею. Дозвольте додати файли до черги.'
+                }
+                if ($draft.ContainsKey('offline_ids') -and $offline -ne $draft.offline_ids.ContainsKey($r.id)) {
+                    throw 'Список отримувачів поза мережею змінився. Підтвердьте передачу ще раз.'
+                }
             }
             $bindings[$r.id] = $match[0]
         }
@@ -1107,12 +1168,41 @@ function Read-WpfBoundTypingExpiry([string]$id,[string]$fingerprint) {
     return 0L
 }
 
+function Get-WpfIncomingProgress {
+    $path = Join-Path $MailboxRoot 'incoming-progress.json'
+    $data = @{transfers=@()}
+    if ([IO.File]::Exists($path) -and [IO.File]::GetLastWriteTimeUtc($path) -ge [DateTime]::UtcNow.AddSeconds(-12)) {
+        try { $snapshot = Read-ChatObject $path 2MB } catch [IO.FileNotFoundException] { return $data }
+        $enabled = @((Get-WpfSeatRoster).seats | Where-Object enabled)
+        $data.transfers = @(foreach ($transfer in $snapshot.transfers) {
+            if ($transfer.id -isnot [string] -or $transfer.id -cnotmatch $chatUuid -or
+                $transfer.sender_id -isnot [string] -or $transfer.sender_id -cnotmatch '\A[0-9A-F]{8}\z' -or $enabled.id -cnotcontains $transfer.sender_id) { continue }
+            if ($transfer.anonymous -is [bool] -and $transfer.anonymous) {
+                $transfer | Add-Member NoteProperty sender_name 'Анонім' -Force
+                $transfer | Add-Member NoteProperty conversation_id 'anon' -Force
+            } else {
+                $transfer | Add-Member NoteProperty conversation_id (Get-WpfConversationId $transfer.id @($transfer.sender_id)) -Force
+            }
+            # Support both IPC spellings used by chat clients.
+            # Only forward a display name, never a path supplied by a peer.
+            $filename = if (Test-ChatAttachmentName $transfer.filename) { $transfer.filename }
+                elseif (Test-ChatAttachmentName $transfer.file_name) { $transfer.file_name }
+                else { '' }
+            $transfer | Add-Member NoteProperty filename $filename -Force
+            $transfer | Add-Member NoteProperty file_name $filename -Force
+            $transfer
+        })
+    }
+    $data
+}
+
 function Invoke-WpfChatAction {
     param([string]$Action,[object[]]$Arguments=@())
     $ErrorActionPreference = 'Stop'
     $lock = $null
     try {
         $arity = @{'composer-roster'=0;'composer-load'=0;'composer-clear'=0;'composer-save'=1;'composer-send'=1;'desk-drop'=1
+            'airdrop-pause'=2;'airdrop-resume'=2
             ConversationSnapshot=0;ConversationChanges=1;ConversationEnsure=1;'composer-recover-id'=1;'composer-delivery'=1;'composer-recover'=0;'composer-retry'=2;'composer-cancel'=2;ItemPath=2;ImagePreviewPath=2;IncomingProgress=0;Journal=0;InboxNext=0;InboxShown=1
             MarkRead=1;UnreadCount=0;Reply=2;FilePath=1;peers=0;approve=5;'replace-peer'=6;diagnostic=2;probe=1;TypingStart=2;TypingSnapshot=2
             'update-status'=0;'update-check'=0;restart=0;'board-pair'=0;'board-url'=0;'edge-roster'=0
@@ -1149,12 +1239,38 @@ function Invoke-WpfChatAction {
             }
             'desk-drop' {
                 if ($first.Length -gt 1MB) { throw 'Забагато вкладень.' }
-                $drop = ConvertTo-WpfDraft (ConvertFrom-Json -InputObject $first)
-                if ($drop.recipients.Count -ne 1 -or !$drop.recipients[0].seat -or
-                    $drop.conversation_id -cne $drop.recipients[0].id -or !$drop.attachments.Count -or
-                    $drop.attachment -or $drop.text -or $drop.recovered_id -or $drop.delivery_id) {
-                    throw 'Оберіть файли й один стіл отримувача.'
+                $request = ConvertFrom-Json -InputObject $first
+                $drop = ConvertTo-WpfDraft $request
+                if (!$drop.recipients.Count -or $drop.conversation_id -cne $drop.recipients[0].id -or
+                    !$drop.attachments.Count -or $drop.attachment -or $drop.text -or $drop.recovered_id -or $drop.delivery_id -or
+                    ($request.PSObject.Properties['queue_offline'] -and $request.queue_offline -isnot [bool])) {
+                    throw 'Оберіть файли й столи отримувачів.'
                 }
+                foreach ($recipient in $drop.recipients) {
+                    if (!$recipient.seat -or $recipient.id -ceq 'board') { throw 'Перевірте вибрані столи.' }
+                }
+                $drop.queue_offline = [bool]$request.queue_offline
+                # Legacy single-desk requests identify the only possible offline peer.
+                # For a group the confirmation must name exactly those peers.
+                if ($request.PSObject.Properties['offline_ids'] -or $drop.recipients.Count -gt 1) {
+                    $confirmed = @{}
+                    if ($request.PSObject.Properties['offline_ids']) {
+                        if ($request.offline_ids -isnot [array] -or $request.offline_ids.Count -gt $drop.recipients.Count) {
+                            throw 'Перевірте список отримувачів поза мережею.'
+                        }
+                        foreach ($peerId in $request.offline_ids) {
+                            if ($peerId -isnot [string] -or $drop.recipients.id -cnotcontains $peerId -or $confirmed.ContainsKey($peerId)) {
+                                throw 'Перевірте список отримувачів поза мережею.'
+                            }
+                            $confirmed[$peerId] = $true
+                        }
+                    }
+                    if ($drop.queue_offline -ne ($confirmed.Count -gt 0)) { throw 'Підтвердьте додавання файлів до черги.' }
+                    $drop.offline_ids = $confirmed
+                }
+                # The first ID identifies the drop target. A subset uses the
+                # normal group envelope without the explicit broadcast UUID.
+                if ($drop.recipients.Count -gt 1) { $drop.conversation_id = '' }
                 $data = Send-WpfEnvelope $drop $stage $null -AirDrop
             }
             { $_ -in 'composer-save','composer-send' } {
@@ -1163,28 +1279,12 @@ function Invoke-WpfChatAction {
                 if ($Action -eq 'composer-save') { Write-ChatObject (Join-Path $MailboxRoot 'composer-draft.json') $draft }
                 else { $data = Send-WpfEnvelope $draft $stage $null }
             }
+            'airdrop-pause' { Set-WpfAirDropPause $first $second $true }
+            'airdrop-resume' { Set-WpfAirDropPause $first $second $false }
             'composer-delivery' { $data = Get-WpfDelivery $first }
             'composer-retry' { Request-ChatRecipientRetry $MailboxRoot $first $second }
             'composer-cancel' { Request-ChatRecipientCancel $MailboxRoot $first $second }
-            'IncomingProgress' {
-                $path = Join-Path $MailboxRoot 'incoming-progress.json'
-                Assert-AgentPlainPath $path
-                $data = @{transfers=@()}
-                if ([IO.File]::Exists($path) -and [IO.File]::GetLastWriteTimeUtc($path) -ge [DateTime]::UtcNow.AddSeconds(-12)) {
-                    $snapshot = Read-ChatObject $path 2MB
-                    $seats = @((Get-WpfSeatRoster).seats | Where-Object enabled)
-                    $data.transfers = @(foreach ($transfer in $snapshot.transfers) {
-                        if ($transfer.sender_id -cnotmatch '\A[0-9A-F]{8}\z' -or $seats.id -cnotcontains $transfer.sender_id) { continue }
-                        if ($transfer.anonymous -is [bool] -and $transfer.anonymous) {
-                            $transfer | Add-Member NoteProperty sender_name 'Анонім' -Force
-                            $transfer | Add-Member NoteProperty conversation_id 'anon' -Force
-                        } else {
-                            $transfer | Add-Member NoteProperty conversation_id (Get-WpfConversationId $transfer.id @($transfer.sender_id)) -Force
-                        }
-                        $transfer
-                    })
-                }
-            }
+            'IncomingProgress' { $data = Get-WpfIncomingProgress }
             'ImagePreviewPath' {
                 try { $path = Get-WpfPreviewPath $first $second } catch { $path = $null }
                 if (!$path) { throw 'Зображення недоступне.' }

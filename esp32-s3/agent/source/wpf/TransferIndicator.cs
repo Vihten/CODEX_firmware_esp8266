@@ -224,12 +224,13 @@ namespace OfficeChat {
             if(stage==Stage.Idle || drag) {
                 d.DrawLine(new Pen(hc?ink:new SolidColorBrush(Color.FromArgb(140,255,255,255)),1.2),new Point(54,cy-r+5),new Point(54,cy+r-5));
             }
-            CloudGlyph(d,left,cy,ink,outgoing,false);
+            if(stage!=Stage.Transfer || x-left>30) CloudGlyph(d,left,cy,ink,outgoing,false);
             if(stage!=Stage.Idle) {
-                Sheet(d,x,cy-29*lift,name,stage==Stage.Transfer && pos>.10 && pos<.94?.54:1,-7*lift,hc);
+                Sheet(d,x,cy-29*lift,name,1,-7*lift,hc);
             }
             string caption=stage==Stage.Idle?"Перетягніть файл":drag?"Відпустіть файл":name;
-            Label(d,caption,13,ink,(w+47)/2,cy,Math.Max(1,w-87));
+            // During transfers the attachment row owns the name. Keep the moving icon unobscured.
+            if(stage!=Stage.Transfer && !done) Label(d,caption,13,ink,(w+47)/2,cy,Math.Max(1,w-87));
             if(stage==Stage.Transfer && known) {
                 { var tag=new Rect(x-21,cy-r-24,42,17); if(!hc) d.DrawRoundedRectangle(Glass(Color.FromArgb(240,255,255,255),Color.FromArgb(230,220,242,255),Color.FromArgb(235,190,226,252)),new Pen(Rim,1),tag,8.5,8.5);
                 Label(d,percentage.ToString(CultureInfo.InvariantCulture)+"%",11,hc?ink:ColorBrush(9,74,150),x,cy-r-15.5,40); }

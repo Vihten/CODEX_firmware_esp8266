@@ -1708,6 +1708,7 @@ namespace OfficeChat {
                 switch (phase) {
                     case "waiting": label="очікує"; break;
                     case "preparing": label="підготовка"; break;
+                    case "paused": label="на паузі"; break;
                     case "verifying": label="перевірка"; break;
                     case "sending": label="надсилання"; break;
                     case "saving": label="очікуємо збереження на ПК"; break;
@@ -1731,7 +1732,7 @@ namespace OfficeChat {
                     case "legacy-unsupported": error="оновіть агент отримувача для передачі папок і кількох файлів"; break;
                     case "invalid-name": error="перевірте назви у папці, до 120 символів кожна"; break;
                     case "unsafe-path": error="оберіть оригінал файлу або папки без перенаправлення"; break;
-                    case "too-many-files": error="розділіть вкладення на частини до 4096 файлів і папок"; break;
+                    case "too-many-files": error="розділіть вкладення на частини до 32 768 файлів і папок"; break;
                     case "manifest-too-large": error="список файлів завеликий, надішліть папку частинами"; break;
                     case "invalid-attachment": error="не вдалося перевірити вкладення, додайте його знову"; break;
                     case "invalid-receipt": error="агент отримувача надіслав некоректне підтвердження"; break;
@@ -1750,6 +1751,8 @@ namespace OfficeChat {
                     case "peer-untrusted": error="перевірте прив’язку ПК"; break;
                     case "remote-save-io": error="на ПК не вдалося зберегти файл"; break;
                     case "remote-inbox-full": error="чергу отримувача заповнено"; break;
+                    case "remote-dnd": error="отримувач тимчасово вимкнув приймання файлів"; break;
+                    case "legacy-manifest": error="для цієї папки потрібно оновити агент отримувача"; break;
                     case "remote-busy": error="ПК отримувача зайнятий"; break;
                     case "connection-lost": error="з’єднання перервано"; break;
                     case "connect-failed": error="немає з’єднання з ПК"; break;

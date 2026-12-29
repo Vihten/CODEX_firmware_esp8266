@@ -114,6 +114,7 @@ try {
                 }
                 IncomingProgress {$data=@{transfers=@($progress)}}
                 MarkRead {$read[$Arguments[0]]=1;$data=@{}}
+                'airdrop-pause' {$calls['pause/'+($Arguments -join '/')]=1;$data=@{}}
                 'composer-cancel' {$calls['cancel/'+($Arguments -join '/')]=1;$data=@{}}
                 'composer-retry' {$calls[($Arguments -join '/')]=1;$data=@{}}
                 default {throw "Unexpected action $Action"}
@@ -265,6 +266,11 @@ try {
     Check (@($labels -like 'Олег*КБ*').Count -eq 0 -and (ById $groupCard 'AttachmentSize').Text -match '2 КБ') 'Completed size must appear only in attachment metadata'
     Check (ById $groupCard 'TransferProgress') 'Sending bubble missing progress'
     Check (!(ById $groupCard ("CancelTransfer"+$other))) 'Completed target can be cancelled'
+    Check (!(ById $groupCard ("PauseTransfer"+$other))) 'Completed peer has pause control'
+    Click (ById $groupCard ("PauseTransfer"+$peer))
+    Until {$calls.ContainsKey(('pause/'+$groupTransfer.Substring(5)+'/'+$peer))} 'Pause not routed to the active peer'
+    Until {!(Field 'threadLoading') -and !(Field 'threadMarking')} 'Pause refresh pending'
+    $groupCard=$cards[$groupTransfer]
     Click (ById $groupCard ("CancelTransfer"+$peer))
     Until {$calls.ContainsKey(('cancel/'+$groupTransfer.Substring(5)+'/'+$peer))} 'Cancel missed selected transfer or recipient'
     Check (!$calls.ContainsKey(('cancel/'+$secondTransfer.Substring(5)+'/'+$peer)) -and $calls['composer-cancel'] -eq 1) 'Cancellation leaked to another transfer'

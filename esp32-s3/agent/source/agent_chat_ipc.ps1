@@ -501,7 +501,9 @@ function Sync-ChatTrust($Root,$Context) {
     $state = Get-ChatTrustState $directory $Context
     # The worker lock serializes automatic writers. Only the live runtime can attest
     # that its signed discovery candidates are restricted to the physical LAN.
-    if ($Context.Peer.PhysicalLanCandidatesOnly -is [bool] -and $Context.Peer.PhysicalLanCandidatesOnly -and
+    $knownOnly = [IO.Path]::Combine($Root,'airdrop-known-only')
+    if (![IO.File]::Exists($knownOnly) -and
+        $Context.Peer.PhysicalLanCandidatesOnly -is [bool] -and $Context.Peer.PhysicalLanCandidatesOnly -and
         $Context.Peer.Pin -cmatch '\A[0-9A-F]{64}\z' -and $state.Count -lt 64) {
         $candidates = @(Get-ChatPeerCandidates $Context.Peer)
         $ids = @{}
@@ -517,6 +519,7 @@ function Sync-ChatTrust($Root,$Context) {
                 $ids[$peer.id] -ne 1 -or $pins[$peer.pin] -ne 1 -or
                 $state.Pins.ContainsKey($peer.pin) -or $state.Bindings.ContainsKey($peer.id)) { continue }
             if (Test-Path -LiteralPath (Join-Path $directory ($peer.id + '.json.revoked')) -ErrorAction Stop) { continue }
+            if ([IO.File]::Exists($knownOnly)) { break }
             $attempted = $true
             New-ChatTrustBinding $directory ([ordered]@{id=$peer.id;name=$peer.name;fingerprint=$peer.pin})
             $state.Count++
@@ -789,7 +792,13 @@ function Publish-ChatRoster($Root,$Context,$EndpointPath) {
                     }
                 }
                 $sameIdentity = $peer.pin -ceq $binding.fingerprint -and $peer.name -ceq $binding.name
+                # Presence alone does not prove a working file route. Reuse the
+                # wire's authenticated observations without probing on each poll.
+                $row.transfer_status = if ($peer.online) { 'unknown' } else { 'offline' }
                 if ($sameIdentity -and !$row.key_changed) {
+                    if ($peer.transfer_status -is [string] -and $peer.transfer_status -cin 'ready','blocked','offline','unknown') {
+                        $row.transfer_status = $peer.transfer_status
+                    }
                     $lastStats=Merge-ChatStats $Context.StatsCache $peer.id $peer.pin $peer.ai_stats
                     if ($lastStats) { $row.ai_stats=$lastStats.data; $row.ai_token_at=$lastStats.times }
                 } else { $Context.StatsCache.Remove($peer.id) }
@@ -1840,7 +1849,7 @@ function Invoke-ChatBoardCycle($Root,$EndpointPath,$Context) {
 function Test-ChatRetryState($Target) {
     # A retry reuses the exact manifest and UUID. Never rebuild a changed
     # tree under that identity, or offer a retry that cannot succeed.
-    if ($Target.requires_reselection) { return $false }
+    if ($Target.requires_reselection -or $Target.file_phase -ceq 'paused') { return $false }
     $Target.state -cin @('failed','uncertain','cancelled') -or ($Target.state -ceq 'pending' -and ($Target.file_error -or $Target.text_error))
 }
 
@@ -1881,6 +1890,14 @@ function Receive-ChatRetryRequests($Root,$Context,$Now) {
                 try { $msg = Read-ChatObject $source 2MB } catch { continue }
                 if ($record.digest -ceq (Get-ChatDraftDigest $msg) -and $msg.id -ceq $id -and
                     ($record.targets.id -join ',') -ceq ($msg.recipient_ids -join ',')) {
+                    # Do not let a queued retry supersede a later pause/cancel
+                    # by advancing the generation of a pending transfer.
+                    if ($msg.sources -and $target.state -ceq 'pending' -and
+                        ([IO.File]::Exists((Join-Path $Root "airdrop-pause-$id-$recipient")) -or
+                         [IO.File]::Exists((Join-Path $Root "attempts/$id.$recipient.$generation.cancel")))) {
+                        [IO.File]::Delete($request)
+                        continue
+                    }
                     # Move first. The request survives a restart until the journal commits.
                     if ($source -eq $failed) { [IO.File]::Move($failed,$outbox) }
                     if (-not $target.pin -and -not $target.started -and $recipient -cne 'board') {
@@ -1960,6 +1977,9 @@ function Write-ChatSourceManifest($Root,$Message,$Digest) {
     $entries = [Collections.Generic.List[object]]::new()
     $names = @{}
     $rootBytes = @{}
+    # One manifest serves every recipient. The wire negotiates legacy limits.
+    $maxEntries = 32768
+    if ($Message.sources.Count -gt $maxEntries) { throw 'Attachment contains too many entries' }
     foreach ($s in $Message.sources) {
         $stack.Push(@{path=$s.Path;name=$s.Name;root=$s})
     }
@@ -1983,12 +2003,12 @@ function Write-ChatSourceManifest($Root,$Message,$Digest) {
         if ($dir) {
             foreach ($child in $info.EnumerateFileSystemInfos()) {
                 $stack.Push(@{path=$child.FullName;name=($entry.name+'/'+$child.Name)})
-                if ($entries.Count + $stack.Count -gt 4096) { throw 'Attachment contains too many entries' }
+                if ($entries.Count + $stack.Count -gt $maxEntries) { throw 'Attachment contains too many entries' }
             }
         }
     }
     $json = ConvertTo-Json -InputObject $entries.ToArray() -Depth 4 -Compress
-    if ($chatUtf8.GetByteCount($json) -gt 2MB) { throw 'Attachment manifest too large' }
+    if ($chatUtf8.GetByteCount($json) -gt 16MB) { throw 'Attachment manifest too large' }
     $result = [ordered]@{digest=$Digest;total=$total;root_sizes=@(foreach ($s in $Message.sources) { $rootBytes[$s.Name] });manifest=$json}
     $path = Join-Path $Root "attempts/$($Message.id).manifest"
     $bytes = $chatUtf8.GetBytes((ConvertTo-Json $result -Compress))
@@ -2014,7 +2034,7 @@ function Update-ChatFileProgress($Root,$Context) {
             if ($p.direction -in 'incoming','receiving','receive','in') {
                 @{id=$p.id;sender_id=$p.sender_id;sender_name=$(if ($Context.Bindings[$p.sender_id].name) {$Context.Bindings[$p.sender_id].name} else {$p.sender_id})
                     phase=$p.phase;file_bytes=[long]$p.completed;file_total=[long]$p.total;bytes_per_second=[double]$p.bytes_per_second
-                    anonymous=[bool]$p.anonymous}
+                    anonymous=[bool]$p.anonymous;file_name=[string]$p.filename}
             } else { $Context.TransferProgress["$($p.id).$($p.recipient_id)"] = $p }
         }
     })
@@ -2053,19 +2073,29 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
         $task = $Context.TransferJobs[$key]
         $marker = Join-Path $Root "attempts/$key.$([long]$t.generation).cancel"
         $cancel = [IO.File]::Exists($marker)
+        $pause = [IO.File]::Exists([IO.Path]::Combine($Root,"airdrop-pause-$id-$($t.id)"))
+        # A resume may arrive before cancellation completes. Keep the slot
+        # until the original task settles and always honor a valid late ACK.
+        $draining = $task -and $t.file_phase -ceq 'paused'
         $binding = $Context.Bindings[$t.id]
         $defer = !$binding -and $t.pin -and $Context.TrustReadErrors -and $Context.TrustReadErrors.ContainsKey($t.id)
         $revoked = !$t.pin -or !$binding -or $binding.fingerprint -cne $t.pin
         $before = ConvertTo-Json $t -Compress
         # Cancellation can finish after the next successful trust scan. Only
         # associate that pause with this task, never a new one after restart.
-        $paused = $task -and $t.trust_paused
+        $trustPaused = $task -and $t.trust_paused
         if (!$task) { $t.PSObject.Properties.Remove('trust_paused') }
         try {
             if ($task) {
-                if (($cancel -or $revoked) -and !$task.IsCompleted) {
+                if ($p = $Context.TransferProgress[$key]) {
+                    $t.file_phase = $p.phase
+                    $t.file_total = [Math]::Max([long]$t.file_total,[long]$p.total)
+                    $t | Add-Member NoteProperty file_bytes ([long]$p.completed) -Force
+                    $t | Add-Member NoteProperty bytes_per_second ([double]$p.bytes_per_second) -Force
+                }
+                if (($cancel -or $revoked -or ($pause -and !$draining)) -and !$task.IsCompleted) {
                     if ($defer) {
-                        $paused = $true
+                        $trustPaused = $true
                         $t | Add-Member NoteProperty trust_paused $true -Force
                     }
                     $Context.Peer.CancelFile2($id,$t.id)
@@ -2079,15 +2109,14 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
                     $t.file_phase = 'receipt'
                     $t | Add-Member NoteProperty file_bytes ([long]$t.file_total) -Force
                     $t | Add-Member NoteProperty bytes_per_second 0.0 -Force
-                } elseif ($p = $Context.TransferProgress[$key]) {
-                    $t.file_phase = $p.phase
-                    $t.file_total = [Math]::Max([long]$t.file_total,[long]$p.total)
-                    $t | Add-Member NoteProperty file_bytes ([long]$p.completed) -Force
-                    $t | Add-Member NoteProperty bytes_per_second ([double]$p.bytes_per_second) -Force
-                }
-            } elseif ($cancel) { $t.state = 'cancelled'; $t.file_phase = 'cancelled' }
+                } elseif ($pause -or $draining) { $t.file_phase = 'paused' }
+            } elseif ($cancel) {
+                if ($t.file_error -ceq 'receipt-lost') { $t.state = 'uncertain'; $t.file_phase = 'failed' }
+                else { $t.state = 'cancelled'; $t.file_phase = 'cancelled' }
+            }
+            elseif ($revoked -and !$defer) { throw 'Recipient binding changed' }
+            elseif ($pause) { $t.file_phase = 'paused' }
             elseif ($defer) { $t.file_phase = 'waiting' }
-            elseif ($revoked) { throw 'Recipient binding changed' }
             elseif ($prepError) { throw $prepError }
             elseif (![IO.File]::Exists($manifestPath)) {
                 $t.file_phase = 'preparing'
@@ -2104,9 +2133,12 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
                         $Context.ManifestJobs[$id] = @{Shell=$ps;Task=$ps.BeginInvoke()}
                     } catch { $ps.Dispose(); throw }
                 }
-            } elseif ($Context.Peer -and $Context.Online.ContainsKey($t.id) -and $Now -ge $t.retry -and $Context.TransferJobs.Count -lt $sendLimit) {
+            } elseif (!$Context.Peer -or !$Context.Online -or !$Context.Online[$t.id]) {
+                $t.file_phase = 'waiting'
+                if (!$t.file_error) { $t | Add-Member NoteProperty file_error 'peer-offline' -Force }
+            } elseif ($Now -ge $t.retry -and $Context.TransferJobs.Count -lt $sendLimit -and
+                      !($Context.TransferJobs.Keys -like "*.$($t.id)")) {
                 # Serialize batches for a single PC, keep different PCs parallel.
-                if ($Context.TransferJobs.Keys -like "*.$($t.id)") { continue }
                 if (!$manifest) { $manifest = Read-ChatObject $manifestPath 32MB }
                 if ($manifest.digest -isnot [string] -or $manifest.digest -cne $Record.digest) {
                     $t | Add-Member NoteProperty requires_reselection $true -Force
@@ -2131,13 +2163,21 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
             for ($ex = $_.Exception; $ex; $ex = $ex.InnerException) {
                 if ($ex.Data['ChatFileReason']) { $why = [string]$ex.Data['ChatFileReason']; break }
             }
-            $transient = $why -in 'connect-failed','no-receipt','interrupted','local-busy','remote-busy','connection-lost','receipt-lost'
+            if ($revoked -and !$defer -and $why -ceq 'cancelled') { $why = 'binding-changed' }
+            # legacy-manifest is permanent for this peer version. Keep the
+            # selection in failed/ for manual retry after the peer upgrades.
+            $transient = $why -in 'connect-failed','peer-offline','no-receipt','interrupted','local-busy','remote-busy','remote-dnd','connection-lost','receipt-lost'
             # The receiver truncates a bad partial prefix. Retry the same UUID once,
             # never mark complete until it acknowledges the verified full file.
             $recoverPrefix = $why -eq 'remote-integrity' -and !$t.integrity_retried
             if ($cancel -and $why -eq 'receipt-lost') { $t.state = 'uncertain'; $t.file_phase = 'failed' }
             elseif ($cancel) { $t.state = 'cancelled'; $t.file_phase = 'cancelled' }
-            elseif ($defer -or ($paused -and !$revoked -and ($task.IsCanceled -or $task.IsFaulted))) {
+            elseif (($pause -or $draining) -and $task -and (!$revoked -or $defer) -and
+                    ($task.IsCanceled -or $why -ceq 'cancelled' -or $transient)) {
+                $t.file_phase = if ($pause) { 'paused' } else { 'waiting' }
+                if ($why -cne 'receipt-lost') { $why = $null }
+            }
+            elseif ($defer -or ($trustPaused -and !$revoked -and ($task.IsCanceled -or $task.IsFaulted))) {
                 $t.file_phase = 'waiting'
                 $why = 'interrupted'
             }
@@ -2145,13 +2185,22 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
                 if ($recoverPrefix) { $t | Add-Member NoteProperty integrity_retried $true -Force }
                 $attempt = [Math]::Min(5,1+[int]$t.file_retries)
                 $t | Add-Member NoteProperty file_retries $attempt -Force
-                $t.retry = $Now + (1 -shl $attempt) + (Get-Random -Maximum 3)
+                $delay = 1 -shl $attempt
+                # Give a recipient with incoming transfers disabled 1-5 minutes between attempts.
+                if ($why -ceq 'remote-dnd') { $delay = [Math]::Min(300,30 * $delay) }
+                $t.retry = $Now + $delay + (Get-Random -Maximum 3)
                 $t.file_phase = 'waiting'
             } else { $t.state = 'failed'; $t.file_phase = 'failed' }
-            if (!$cancel -and ($t.state -eq 'failed' -or $t.file_retries -le 2)) {
+            if ($why -and !$cancel -and ($t.state -eq 'failed' -or $t.file_retries -le 2)) {
                 Write-ChatDiagnosticLog $Context "FILE2 id=$id peer=$($t.id) phase=$phase reason=$why state=$($t.state)"
             }
-            $t | Add-Member NoteProperty file_error $why -Force
+            if ($why) { $t | Add-Member NoteProperty file_error $why -Force }
+            $t | Add-Member NoteProperty bytes_per_second 0.0 -Force
+        }
+        if ($t.file_phase -ceq 'paused' -or $t.state -ceq 'cancelled') {
+            # Keep the manifest, pin, generation and byte offset for FILE2 resume.
+            $t.retry = 0L
+            if ($t.file_error -cne 'receipt-lost') { $t.PSObject.Properties.Remove('file_error') }
             $t | Add-Member NoteProperty bytes_per_second 0.0 -Force
         }
         if ((ConvertTo-Json $t -Compress) -cne $before) { $changed = $true }
@@ -2161,6 +2210,8 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
         if ($t.state -ceq 'pending') { continue }
         $marker = Join-Path $Root "attempts/$id.$($t.id).$([long]$t.generation).cancel"
         if ([IO.File]::Exists($marker)) { Assert-AgentPlainPath $marker; [IO.File]::Delete($marker) }
+        $pausePath = [IO.Path]::Combine($Root,"airdrop-pause-$id-$($t.id)")
+        if ([IO.File]::Exists($pausePath)) { Assert-AgentPlainPath $pausePath; [IO.File]::Delete($pausePath) }
     }
     if ($Record.targets.state -cnotcontains 'pending' -and $Context.ManifestJobs.ContainsKey($id)) {
         $prep = $Context.ManifestJobs[$id]
@@ -2200,7 +2251,7 @@ function Send-ChatOutbox($Root,$Context) {
             if ($id -cnotmatch $chatUuid -or $msg.id -cne $id -or
                 $msg.recipient_ids -isnot [array] -or $msg.recipient_ids.Count -lt 1 -or $msg.recipient_ids.Count -gt 13) { throw 'Invalid draft' }
             if ($msg.PSObject.Properties['sources']) {
-                if ($msg.sources -isnot [array] -or !$msg.sources.Count -or $msg.attachment -or $msg.recipient_ids -ccontains 'board' -or
+                if ($msg.sources -isnot [array] -or !$msg.sources.Count -or $msg.attachment -or ($msg.recipient_ids -cnotmatch '\A[0-9A-F]{8}\z') -or
                     $msg.text -isnot [string] -or ($msg.text.Length -and !(Test-ChatText $msg.text))) { throw 'Invalid source draft' }
             } elseif ($msg.PSObject.Properties['attachment']) {
                 $staged = Get-ChatAttachmentPath $Root $id $msg.attachment
@@ -2211,7 +2262,8 @@ function Send-ChatOutbox($Root,$Context) {
             if ([IO.File]::Exists($journal)) {
                 $record = Read-ChatObject $journal 2MB
                 if ($record.id -cne $id -or $record.digest -cne (Get-ChatDraftDigest $msg) -or
-                    $record.targets -isnot [array] -or ($record.targets.id -join ',') -cne ($msg.recipient_ids -join ',')) { throw 'Draft or journal changed' }
+                    $record.targets -isnot [array] -or ($record.targets.id -join ',') -cne ($msg.recipient_ids -join ',') -or
+                    ($msg.sources -and (@($record.targets.id) -cnotmatch '\A[0-9A-F]{8}\z'))) { throw 'Draft or journal changed' }
                 if (!$record.PSObject.Properties['text']) {
                     # Preserve the body of pre-journal queued drafts before successful delivery removes them.
                     $record | Add-Member NoteProperty text $msg.text

@@ -183,10 +183,15 @@ try {
     $null=$app.Call('composer-save',$draft)
     $hash=(Get-FileHash "$MailboxRoot/composer-draft.json").Hash
     Capture 'map.png'
-    foreach($name in 'Олексій','Микола','Табло','Нестор'){
+    foreach($name in 'Олексій','Табло','Нестор'){
         Check ((Drop-On $name) -eq 'None') "Invalid target accepted $name"
     }
     Check (!(Field deskDrop)) 'Unexpected preview'
+    Check ((Drop-On 'Микола') -eq 'Copy') 'Trusted offline peer should offer queue consent'
+    Pump
+    Check (!(Get-ChildItem "$MailboxRoot/outbox")) 'Offline peer auto-queued'
+    Click (Field deskCancel)
+    Pump
     Check ((Drop-On 'Влад') -eq 'Copy') 'Drop not accepted'
     Capture 'preview.png'
     Check ((Field deskDrop).Files.Count -eq 2 -and (Field deskConfirm).IsEnabled) ("Missing file confirmation: "+(Field deskSubtitle).Text+" - "+(Field composerStatus).Text)
@@ -207,6 +212,9 @@ try {
     Pump 650
     Check (!(Get-ChildItem "$MailboxRoot/outbox")) 'Offline desk sent'
     Check ($hash -eq (Get-FileHash "$MailboxRoot/composer-draft.json").Hash) 'Rejected drop changed draft'
+    Check (Field deskDrop) 'Failed preview was discarded'
+    Click (Field deskCancel)
+    Pump
     $peers[0].online=$true
     Write-ChatObject "$MailboxRoot\roster.json" $roster
     RunUI ApplyComposerRoster @($app.Call('composer-roster'))

@@ -648,7 +648,7 @@ namespace OfficeChat {
             // A one-to-one message carries its state as quiet ticks beside the time, like any messenger;
             // words appear only for states that need attention (failed, cancelled, sending phases).
             string phaseNow=Detail(target,"file_phase");
-            bool quiet=!showRecipient && (state=="delivered" || (state=="pending" && (phaseNow.Length==0 || phaseNow=="waiting")));
+            bool quiet=!showRecipient && (state=="delivered" || (state=="pending" && !hasFile && (phaseNow.Length==0 || phaseNow=="waiting")));
             if(quiet) {
                 card.Stamp.Text+="  "+(read ? label : state=="delivered" ? "✓✓" : "✓");
                 card.Stamp.ToolTip=label; AutomationProperties.SetHelpText(card.Stamp,label);
@@ -664,13 +664,21 @@ namespace OfficeChat {
                 if(active) AddThreadBar(stack,target,status.Text,outgoing);
             }
             if(!id.StartsWith("sent-",StringComparison.Ordinal) || peer.Length==0) return;
-            if(active && ComposerFlag(target,"can_cancel"))
-                AddThreadAction(stack,"Скасувати","composer-cancel",id.Substring(5),peer,name,"CancelTransfer"+peer,outgoing);
+            if(active && ComposerFlag(target,"can_cancel")) {
+                var actions=new WrapPanel {Margin=new Thickness(0,4,0,0)};
+                if(phaseNow!="saving" && phaseNow!="receipt") {
+                    bool paused=phaseNow=="paused";
+                    AddThreadAction(actions,paused ? "Продовжити" : "Пауза",paused ? "airdrop-resume" : "airdrop-pause",
+                        id.Substring(5),peer,name,(paused ? "ResumeTransfer" : "PauseTransfer")+peer,outgoing);
+                }
+                AddThreadAction(actions,"Скасувати","composer-cancel",id.Substring(5),peer,name,"CancelTransfer"+peer,outgoing);
+                stack.Children.Add(actions);
+            }
             if(ComposerFlag(target,"can_retry"))
                 AddThreadAction(stack,"Повторити","composer-retry",id.Substring(5),peer,name,"Retry"+peer,outgoing);
         }
 
-        void AddThreadAction(StackPanel stack,string caption,string action,string uuid,string peer,string name,string automationId,bool outgoing) {
+        void AddThreadAction(Panel stack,string caption,string action,string uuid,string peer,string name,string automationId,bool outgoing) {
             Button button=null;
             button=JournalId(ActionButton(caption,async delegate {
                 button.IsEnabled=false;
@@ -683,6 +691,10 @@ namespace OfficeChat {
             JournalActionFace(button);
             if(outgoing && !SystemParameters.HighContrast) button.Background=JournalOpal;
             AutomationProperties.SetName(button,caption+" · "+name);
+            if(stack is WrapPanel) {
+                button.Margin=new Thickness(0,0,5,2);
+                button.Padding=new Thickness(12,3,12,3);
+            }
             button.HorizontalAlignment=HorizontalAlignment.Left; stack.Children.Add(button);
         }
 

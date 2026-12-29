@@ -60,7 +60,8 @@ try {
             Check ($menu.Items[0].Text -ceq 'Відкрити чат' -and $menu.Items[1].Text -ceq 'Додатково') 'Tray labels changed'
             $extra=$menu.Items['More'].DropDownItems
             $actions=@($extra | Where-Object {$_ -is [Windows.Forms.ToolStripMenuItem]})
-            $expected=if($gated){'Connection/UpdateCheck/Restart/Exit'}else{'Connection/Exit'}
+            $expected=if($gated){'LimitPanel/AirDropSettings/Connection/UpdateCheck/Restart/Exit'}else{'LimitPanel/AirDropSettings/Connection/Exit'}
+            Check ($extra['AirDropSettings'].DropDownItems['EdgeDrop'] -and $extra['AirDropSettings'].DropDownItems['AirDropSpeed']) 'Missing nested settings'
             Check (($actions.Name -join '/') -ceq $expected) 'Unexpected advanced actions'
             $base=Pixels $tray.Icon
             Invoke-Tray 'SetTrayUnread' @(1)

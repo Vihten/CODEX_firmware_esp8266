@@ -50,6 +50,8 @@ try {
     $receiverCert=New-FixtureCertificate Receiver
     $a=[CodexLan.PeerWireV1]::new("$root\a",$aid,'Sender',$senderCert,[ipaddress]'127.0.0.2',[ipaddress]'127.0.0.3',$port,0,[string[]]@(),"$root\a-downloads")
     $b=[CodexLan.PeerWireV1]::new("$root\b",$bid,'Receiver',$receiverCert,[ipaddress]'127.0.0.3',[ipaddress]'127.0.0.2',$port,0,[string[]]@(),$downloads)
+    # Exercise the original protocol even against a modern receiver.
+    $a.EnableFile3=$false
     $a.Trust($bid,'Receiver',$b.Pin)
     $b.Trust($aid,'Sender',$a.Pin)
     $clock=[Diagnostics.Stopwatch]::StartNew()

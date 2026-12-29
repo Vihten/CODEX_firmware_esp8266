@@ -533,7 +533,7 @@ namespace OfficeChat {
         }
 
         sealed class IncomingTransfer {
-            public string Id, Sender, Peer, Description;
+            public string Id, Sender, Peer, Description, Conversation;
             public double Percentage;
             public bool Indeterminate;
             public long Completed, Total;
@@ -542,6 +542,8 @@ namespace OfficeChat {
 
             public IncomingTransfer(Dictionary<string,object> row) {
                 Id=Detail(row,"id"); Peer=Detail(row,"sender_id"); Sender=Detail(row,"sender_name");
+                Conversation=Detail(row,"conversation_id");
+                if(String.IsNullOrEmpty(Conversation)) Conversation=Peer;
                 if(String.IsNullOrWhiteSpace(Sender)) Sender=Peer;
                 long completed,total;
                 double speed;
@@ -549,6 +551,7 @@ namespace OfficeChat {
                 long.TryParse(Detail(row,"file_total"),out total);
                 Completed=Math.Max(0,completed); Total=Math.Max(0,total);
                 Filename=Detail(row,"file_name");
+                if(Filename.Length==0) Filename=Detail(row,"filename");
                 object rate;
                 double.TryParse(row.TryGetValue("bytes_per_second",out rate) ? Convert.ToString(rate,CultureInfo.InvariantCulture) : "",
                     NumberStyles.Float,CultureInfo.InvariantCulture,out speed);
@@ -563,7 +566,7 @@ namespace OfficeChat {
                     case "receipt": phase="Підтвердження"; break;
                     default: phase="Отримання"; break;
                 }
-                Description=phase+" · "+FormatTransferProgress(completed,total,speed);
+                Description=(String.IsNullOrEmpty(Filename) ? "" : Filename+" · ")+phase+" · "+FormatTransferProgress(completed,total,speed);
             }
         }
 
@@ -628,7 +631,8 @@ namespace OfficeChat {
                 }
                 if(inboxToast==null) {
                     var active=transfers.FirstOrDefault(t=>!dismissedTransfers.Contains(t.Id));
-                    if(active!=null) ShowTransferToast(active);
+                    if(active!=null && !(composerWindow!=null && composerWindow.IsVisible && composerWindow.IsActive &&
+                        !showingMap && threadPeer==active.Conversation)) ShowTransferToast(active);
                 }
             } catch(Exception ex) {
                 Trace.TraceWarning("Office Chat inbox: {0}",ex.Message);

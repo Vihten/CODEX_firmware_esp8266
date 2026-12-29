@@ -2335,8 +2335,18 @@ public sealed class PeerWireV1 : IDisposable {
         public double Rate;
         public readonly Stopwatch Sample=Stopwatch.StartNew();
         public volatile bool Cancelled;
+        public bool Committing;
+        public string CancelMarker;
+        long nextCancelCheck;
         public TcpClient Client;
-        public void Check() { if (Cancelled) throw new FileFailure("cancelled"); }
+        public void Check(bool final=false) {
+            if (!Committing && CancelMarker!=null && (final || Stopwatch.GetTimestamp()>=nextCancelCheck)) {
+                nextCancelCheck=Stopwatch.GetTimestamp()+Stopwatch.Frequency/16;
+                if (File.Exists(CancelMarker)) Cancelled=true;
+            }
+            if (Cancelled) throw new FileFailure("cancelled");
+        }
+
         public void Update(string phase,long bytes) {
             Check();
             lock (this) {
@@ -2360,6 +2370,9 @@ public sealed class PeerWireV1 : IDisposable {
     public void CancelFile2(string uuid) { CancelFile2(uuid,null); }
     public void CancelFile2(string uuid,string recipient) {
         lock (gate) foreach (var x in batches.Where(x=>x.Id==uuid && (recipient==null || recipient==x.Recipient))) {
+            // After the final SHA the receiver can already have committed the file.
+            // Keep the socket alive to collect its receipt instead of claiming cancellation.
+            if (x.Committing) continue;
             x.Cancelled=true;
             if (x.Client!=null) Close(x.Client);
         }
@@ -2537,6 +2550,9 @@ public sealed class PeerWireV1 : IDisposable {
     }
     public int File2SendLimit { get { return 12; } }
     public Task<string> StartFile2(string recipient,string uuid,string manifestJson,string caption) {
+        return StartFile2(recipient,uuid,manifestJson,caption,-1);
+    }
+    public Task<string> StartFile2(string recipient,string uuid,string manifestJson,string caption,long generation) {
         CheckUuid(uuid);
         if (caption!="") CheckMessage(uuid,caption);
         Require(manifestJson!=null && manifestJson.Length<=ManifestLimit && Utf8.GetByteCount(manifestJson)<=ManifestLimit,"Oversized transfer manifest");
@@ -2546,6 +2562,7 @@ public sealed class PeerWireV1 : IDisposable {
             Binding b;
             Require(!stopped && trust.TryGetValue(recipient,out b),"Untrusted recipient");
             pin=trust[recipient].Pin;
+            if (generation>=0) x.CancelMarker=Path.Combine(root,"attempts",uuid+"."+recipient+"."+generation.ToString(CultureInfo.InvariantCulture)+".cancel");
             if (batches.Count(y=>y.Direction=="outgoing")>=File2SendLimit || batches.Any(y=>y.Recipient==recipient && y.Id==uuid))
                 throw new FileFailure("local-busy");
             batches.Add(x);
@@ -2582,6 +2599,8 @@ public sealed class PeerWireV1 : IDisposable {
                     ex.Message=="Clipboard image digest mismatch" ? "source-changed" :
                     ex is ArgumentException || ex is FormatException || ex is OverflowException || ex is InvalidDataException ? "invalid-attachment" :
                     ex is SocketException ? "connect-failed" : "connection-lost";
+                if (x.Committing && (reason=="connection-lost" || reason=="connect-failed" || reason=="invalid-receipt"))
+                    reason="receipt-lost";
                 Note(sendErrors,recipient,recipient,null,target,reason,reason,0);
                 throw new FileFailure(reason);
             } finally { lock (gate) batches.Remove(x); }
@@ -2658,6 +2677,8 @@ public sealed class PeerWireV1 : IDisposable {
     }
     string SendBatch(SslStream tls,Timer timer,BatchTransfer x,string pin) {
         var wire=x.Entries.Select(e=>new BatchEntry {name=e.name,directory=e.directory,size=e.size,mtime=e.mtime}).ToArray();
+        var lastFile=x.Entries.LastOrDefault(e=>!e.directory);
+        if (lastFile==null) lock (gate) { x.Check(true); x.Committing=true; }
         var data=Utf8.GetBytes(BatchJson().Serialize(wire));
         Require(data.Length<=ManifestLimit,"Oversized manifest");
         Idle(timer);
@@ -2677,6 +2698,7 @@ public sealed class PeerWireV1 : IDisposable {
                 Require(long.TryParse(reply[1],NumberStyles.None,CultureInfo.InvariantCulture,out offset) && offset<=e.size,"Invalid resume offset");
                 using (var f=OpenSource(e)) {
                     string digest=StreamEntry(tls,f,e,offset,true,x,prior,timer);
+                    if (e==lastFile) lock (gate) { x.Check(true); x.Committing=true; }
                     Frame(tls,"SHA",digest);
                 }
                 BatchReply(tls,"STORED",1);

@@ -188,17 +188,38 @@ try {
     )
     $refs = @(New-ChatSourceReferences $mailbox $selection)
     Write-ChatObject "$mailbox\outbox\$batch.json" @{id=$batch;recipient_ids=$ids[1..2];text='Fixture selection';sources=$refs}
+    Wait-Fixture 'both sender tasks' { $context.TransferJobs.Count -eq 2 } -Pump
     Wait-Fixture 'both receivers to stream the same selection' {
-        (Get-ReceivedBytes 1) -ge 8MB -and (Get-ReceivedBytes 2) -ge 8MB
-    } -Pump
-
-    Write-ChatObject "$mailbox\outbox\$textId.json" @{id=$textId;recipient_ids=@($ids[1]);text='Fixture concurrent text'}
-    Send-ChatOutbox $mailbox $context
-    $textReceipt = Read-ChatObject "$root\peer1\inbox\$textId.json"
-    Check ($textReceipt.id -ceq $textId -and $textReceipt.sender_id -ceq $ids[0] -and $textReceipt.text -ceq 'Fixture concurrent text') 'Text receipt differed'
-    Check ((Get-ReceivedBytes 1) -gt 0 -and ![IO.File]::Exists("$root\peer1\inbox\$batch.json")) 'File was not in flight when the text receipt arrived'
-    Check (!(Test-Path -LiteralPath "$root\peer2\inbox\$textId.json")) 'Unaddressed peer received the text'
-    Request-ChatRecipientCancel $mailbox $batch $ids[2]
+        (Get-ReceivedBytes 1) -ge 24MB -and (Get-ReceivedBytes 2) -ge 24MB
+    }
+    # Keep both file streams in flight while the text path warms up. On fast
+    # loopback the final SHA can otherwise arrive before the cancel request.
+    $locks=@(foreach ($index in 1,2) {
+        $peers[$index].GetType().GetField('reserveGate',[Reflection.BindingFlags]'Instance,NonPublic').GetValue($peers[$index])
+    })
+    foreach ($sync in $locks) { [Threading.Monitor]::Enter($sync) }
+    try {
+        Write-ChatObject "$mailbox\outbox\$textId.json" @{id=$textId;recipient_ids=@($ids[1]);text='Fixture concurrent text'}
+        Send-ChatOutbox $mailbox $context
+        $textReceipt = Read-ChatObject "$root\peer1\inbox\$textId.json"
+        Check ($textReceipt.id -ceq $textId -and $textReceipt.sender_id -ceq $ids[0] -and $textReceipt.text -ceq 'Fixture concurrent text') 'Text receipt differed'
+        Check ((Get-ReceivedBytes 1) -gt 0 -and ![IO.File]::Exists("$root\peer1\inbox\$batch.json")) 'File was not in flight when the text receipt arrived'
+        Check (!(Test-Path -LiteralPath "$root\peer2\inbox\$textId.json")) 'Unaddressed peer received the text'
+        Request-ChatRecipientCancel $mailbox $batch $ids[2]
+        # Hold the final rename on receiver 1 until sender 1 has sent its
+        # last checksum. A late cancel must keep the channel for the ACK.
+        $commitGate=$peers[1].GetType().GetField('gate',[Reflection.BindingFlags]'Instance,NonPublic').GetValue($peers[1])
+        [Threading.Monitor]::Enter($commitGate)
+    } finally {
+        foreach ($sync in $locks) { [Threading.Monitor]::Exit($sync) }
+    }
+    try {
+        Wait-Fixture 'sender waiting for receipt' {
+            ($peers[0].File2Progress() | Where-Object recipient_id -ceq $ids[1]).phase -ceq 'saving'
+        }
+        Request-ChatRecipientCancel $mailbox $batch $ids[1]
+        $peers[0].CancelFile2($batch,$ids[1])
+    } finally { [Threading.Monitor]::Exit($commitGate) }
     Wait-Fixture 'recipient 2 cancellation and recipient 1 delivery' {
         (Get-Target 2).state -ceq 'cancelled' -and (Get-Target 1).state -ceq 'delivered'
     } -Pump

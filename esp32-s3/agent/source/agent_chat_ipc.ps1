@@ -2031,7 +2031,7 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
                 $t.file_phase = 'verifying'
                 $t.file_total = [long]$manifest.total
                 $t.PSObject.Properties.Remove('file_error')
-                $Context.TransferJobs[$key] = $Context.Peer.StartFile2($t.id,$id,$manifest.manifest,$Message.text)
+                $Context.TransferJobs[$key] = $Context.Peer.StartFile2($t.id,$id,$manifest.manifest,$Message.text,[long]$t.generation)
             } else { $t.file_phase = 'waiting' }
         } catch {
             $phase = $t.file_phase
@@ -2042,11 +2042,12 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
             for ($ex = $_.Exception; $ex; $ex = $ex.InnerException) {
                 if ($ex.Data['ChatFileReason']) { $why = [string]$ex.Data['ChatFileReason']; break }
             }
-            $transient = $why -in 'connect-failed','no-receipt','interrupted','local-busy','remote-busy','connection-lost'
+            $transient = $why -in 'connect-failed','no-receipt','interrupted','local-busy','remote-busy','connection-lost','receipt-lost'
             # The receiver truncates a bad partial prefix. Retry the same UUID once,
             # never mark complete until it acknowledges the verified full file.
             $recoverPrefix = $why -eq 'remote-integrity' -and !$t.integrity_retried
-            if ($cancel) { $t.state = 'cancelled'; $t.file_phase = 'cancelled' }
+            if ($cancel -and $why -eq 'receipt-lost') { $t.state = 'uncertain'; $t.file_phase = 'failed' }
+            elseif ($cancel) { $t.state = 'cancelled'; $t.file_phase = 'cancelled' }
             elseif ($defer -or ($paused -and !$revoked -and ($task.IsCanceled -or $task.IsFaulted))) {
                 $t.file_phase = 'waiting'
                 $why = 'interrupted'

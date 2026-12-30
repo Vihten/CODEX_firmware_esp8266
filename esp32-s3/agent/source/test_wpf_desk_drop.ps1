@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-param([Parameter(Mandatory)][string]$TestExe,[string]$ScreenshotDirectory,[switch]$Edges)
+param([Parameter(Mandatory)][string]$TestExe,[string]$ScreenshotDirectory,[switch]$Edges,[switch]$NativeHitTest)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName PresentationFramework,System.Web.Extensions
 $type=[Reflection.Assembly]::LoadFrom($TestExe).GetType('OfficeChat.ChatApp',$true)
@@ -19,11 +19,10 @@ function Pump([int]$ms=400) {
         Start-Sleep -Milliseconds 20
     } while ([datetime]::Now -lt $until)
 }
-function Capture($name) {
+function Capture($name,$surface=$window.Content) {
     Pump
     if (!$ScreenshotDirectory) {return}
     [void][IO.Directory]::CreateDirectory($ScreenshotDirectory)
-    $surface=$window.Content
     $b=[Windows.Media.Imaging.RenderTargetBitmap]::new([int]$surface.ActualWidth,[int]$surface.ActualHeight,96,96,[Windows.Media.PixelFormats]::Pbgra32)
     $b.Render($surface)
     $png=[Windows.Media.Imaging.PngBitmapEncoder]::new()
@@ -69,6 +68,19 @@ try {
     $type.GetField('backend',$flags).SetValue($app,$backend)
     if($Edges) {
         function Inner($object,$key) {$object.GetType().GetField($key,$flags).GetValue($object)}
+        function Clock-Running($light) {
+            $light.GetType().BaseType.GetField('clock',$flags).GetValue($light).IsRunning
+        }
+        $motion=[Windows.SystemParameters]::ClientAreaAnimation -and ![Windows.SystemParameters]::HighContrast -and ![Windows.SystemParameters]::IsRemoteSession
+        function Get-VisibleWave($side) {
+            $wave=Inner $side 'wave'
+            $recipient=(Inner $side 'target').Seat.Name
+            Check ($wave -is [Windows.FrameworkElement]) 'Side wave missing or not a WPF FrameworkElement'
+            Check $wave.IsVisible "Wave hidden during accepted drag for $recipient"
+            $label=[Windows.Automation.AutomationProperties]::GetName($wave)
+            Check ($recipient -and $label -and $label.Contains($recipient)) "Wave automation name '$label' missing $recipient"
+            $wave
+        }
         function Arm([int]$x,[int]$y) {
             $type.GetField('dragRoster',$flags).SetValue($app,(Field edgeRoster))
             RunUI PlaceDropEdges @($bounds,[Drawing.Point]::new($bounds.X+$x,$bounds.Y+$y))
@@ -182,8 +194,15 @@ try {
         Check (!(Field edgeSide)) 'Left edge leads back to a local display'
         RunUI PlaceDropEdges @($second,[Drawing.Point]::new($second.Right-1,$second.Y+$second.Height/2))
         Check ((Inner (Field edgeSide) 'target').Seat.Name -ceq 'Саша') 'Wrong outer display target'
+        $side=Field edgeSide
+        $window=Inner $side 'window'
+        Pump
+        Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $data) -eq 'Copy' -and $side.Expanded) 'Right side expansion'
+        $wave=Get-VisibleWave $side
+        Capture 'wave-right.png' $wave
         Arm ($bounds.Width-1) ($bounds.Height/2)
         Check (!(Inner (Field edgeSide) 'window').IsVisible) 'Drop surface stayed on a seam'
+        Check (!$wave.IsVisible) 'Right wave stayed on a seam'
         $type.GetField('edgeScreens',$flags).SetValue($app,[Drawing.Rectangle[]]@($bounds))
         Arm 0 ($bounds.Height/2)
         $side=Field edgeSide
@@ -196,43 +215,106 @@ try {
         Check (!$window.IsActive -and $window.IsVisible) 'Drop surface took focus'
         $text=[Windows.DataObject]::new([Windows.DataFormats]::Text,'x')
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $text) -eq 'None' -and !$side.Expanded) 'Accepted text'
+        Check (!(Inner $side 'wave').IsVisible) 'Rejected text showed the wave'
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $data) -eq 'Copy' -and $side.Expanded) 'Side expansion'
         Arm 40 ($bounds.Height/2)
         Check ($window.IsVisible -and $side.Expanded -and (Inner $side 'selected')) 'Expanded side lost the file inside the target'
-        Capture 'neighbor.png'
+        $wave=Get-VisibleWave $side
+        Capture 'wave-left.png' $wave
+        Check ((Clock-Running $wave) -eq $motion) 'Edge animation ignored motion preferences'
+        Check (!$wave.IsHitTestVisible -and !(Inner $wave 'layer').IsActive) 'Light stole focus or hit testing'
+        if($NativeHitTest) {
+            # Only use this probe on an interactive desktop without other topmost overlays.
+            Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class AirDropHit {
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(System.Drawing.Point p);
+}
+"@
+            $b=$side.Area
+            $inside=[Drawing.Point]::new($b.Left+5,$b.Top+[int]($b.Height/2))
+            $outside=[Drawing.Point]::new($b.Left+5,$b.Top-24)
+            $inputHandle=Inner $side 'handle'
+            Check ([AirDropHit]::WindowFromPoint($inside) -eq $inputHandle) 'Native side target lost input'
+            $other=[AirDropHit]::WindowFromPoint($outside)
+            Check ($other -ne $inputHandle -and $other -ne (Inner $wave 'hwnd')) 'Native glow blocked desktop'
+            'Native input hit test passed'
+        }
         $moved=$app.Call('edge-roster')
         $moved['self_id']='A0000002'
         RunUI CacheEdgeRoster @($moved)
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDropEvent) $data) -eq 'None') 'Drop accepted after local desk changed'
+        Check (!$wave.IsVisible) 'Wave stayed visible after local desk changed'
         RunUI CacheEdgeRoster @($app.Call('edge-roster'))
         Arm 0 ($bounds.Height/2)
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $data) -eq 'Copy') 'No recovery after seat change'
+        $wave=Get-VisibleWave $side
         # The surface keeps its layout during a drag, but the binding can change underneath it.
         $changed=$app.Call('edge-roster')
         ($changed.map_seats | Where-Object id -eq 'ABCD1234').fingerprint='E'*64
         RunUI CacheEdgeRoster @($changed)
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDropEvent) $data) -eq 'None') 'Changed peer acknowledged to Explorer'
         Check (!$window.IsVisible -and !$side.Expanded -and !(Inner $side 'selected') -and !(Field dragRoster)) 'Stale drop retained hover'
+        Check (!$wave.IsVisible) 'Stale peer drop retained the wave'
         RunUI CacheEdgeRoster @($app.Call('edge-roster'))
         Arm 0 ($bounds.Height/2)
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $data) -eq 'Copy') 'Side failed to rearm'
+        $wave=Get-VisibleWave $side
         $null=Gesture $window.Content ([Windows.DragDrop]::PreviewDragLeaveEvent) $data
         Check (!(Inner $side 'selected')) 'Drag leave retained recipient'
+        Check (!$wave.IsVisible -and !(Clock-Running $wave)) 'Drag leave retained the wave or clock'
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDropEvent) $data) -eq 'None') 'Side accepted drop after leave'
         Arm 0 ($bounds.Height/2)
         $invalid=[Windows.DataObject]::new()
         $invalid.SetData([Windows.DataFormats]::FileDrop,[string[]]@($file,'  '))
         $null=Gesture $window.Content ([Windows.DragDrop]::PreviewDragEnterEvent) $invalid
         Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDropEvent) $invalid) -eq 'None') 'Accepted blank file path'
+        Check (!(Inner $side 'wave').IsVisible) 'Invalid path retained the wave'
+
+        # Explorer can pump a new drag onto the same window while providing file paths.
+        Add-Type -ReferencedAssemblies PresentationCore,WindowsBase -TypeDefinition @"
+using System;
+using System.Windows;
+public class ReentrantDrop : IDataObject {
+    public Action OnRead;
+    public string File;
+    public object GetData(string f) { OnRead(); return new string[]{File}; }
+    public object GetData(string f,bool c) {return GetData(f);}
+    public object GetData(Type t) {throw new NotSupportedException();}
+    public bool GetDataPresent(string f) {return f==DataFormats.FileDrop;}
+    public bool GetDataPresent(string f,bool c) {return GetDataPresent(f);}
+    public bool GetDataPresent(Type t) {return false;}
+    public string[] GetFormats() {return new string[]{DataFormats.FileDrop};}
+    public string[] GetFormats(bool c) {return GetFormats();}
+    public void SetData(object v) {throw new NotSupportedException();}
+    public void SetData(Type t,object v) {throw new NotSupportedException();}
+    public void SetData(string f,object v) {throw new NotSupportedException();}
+    public void SetData(string f,object v,bool c) {throw new NotSupportedException();}
+}
+"@
+        Arm 0 ($bounds.Height/2)
+        $null=Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $data
+        $reentrant=[ReentrantDrop]::new()
+        $reentrant.File=$file
+        $reentrant.OnRead={
+            Arm ($bounds.Width-1) ($bounds.Height/2)
+            Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $data) -eq 'Copy') 'Cannot rearm during OLE read'
+            Check ((Inner $side 'selected').Tag.Seat.Name -ceq 'Саша') 'Did not switch during OLE read'
+        }
+        Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDropEvent) $reentrant) -eq 'None') 'Accepted drop for previous target'
         Pump 100
         Check (!(Field composerWindow) -and !(Field deskDrop) -and !(Field dragRoster) -and !$window.IsVisible) 'Rejected drop retained UI'
         Arm ($bounds.Width/2) 0
         $shelf=Field edgeShelf
         $window=Inner $shelf 'window'
         Check ($window.IsVisible -and !$shelf.Expanded) 'Topmost pixel did not arm the shelf'
+        Check ($null -eq (Inner $shelf 'wave')) 'Shelf created a side wave'
         Arm ($bounds.Width/2) 1
         Check (!$window.IsVisible -and !$shelf.Expanded) 'Unexpanded shelf stayed armed off the edge'
         Arm ($bounds.Width/2) 0
+        $band=Inner $shelf 'band'
+        Check (!$band.IsHitTestVisible -and (Inner $band 'index') -eq -1) 'Shelf glow interfered before selection'
         Capture 'handle.png'
         $null=Gesture $window.Content ([Windows.DragDrop]::PreviewDragEnterEvent) $data
         Check $shelf.Expanded 'Did not expand on file enter'
@@ -246,9 +328,16 @@ try {
         $tiles=Inner $shelf 'tiles'
         $tile=($tiles|Where-Object {$_.Tag.Seat.Name -ceq 'Олег'})
         Check ($shelf.Expanded -and $tiles.Count -eq 5 -and $tile) 'Top picker missing colleague'
+        Check ((Gesture $tiles[2] ([Windows.DragDrop]::PreviewDragOverEvent) $data) -eq 'Copy') 'Middle tile not hittable'
+        Check ((Inner $band 'index') -eq 2) 'Light missed center peer'
+        Capture 'shelf-active.png'
+        Check ((Clock-Running $band) -eq $motion) 'Shelf animation ignored motion preferences'
         Check ((Gesture $tile ([Windows.DragDrop]::PreviewDragOverEvent) $data) -eq 'Copy') 'Top tile not hittable'
+        Check ((Inner $band 'index') -eq $tiles.IndexOf($tile)) 'Light did not follow selection'
+        Check ($null -eq (Inner $shelf 'wave')) 'Shelf tile hover created a side wave'
         Capture 'expanded.png'
         Check ((Gesture $tile ([Windows.DragDrop]::PreviewDropEvent) $data) -eq 'Copy') 'Drop rejected'
+        Check (!$band.IsVisible -and (Inner $band 'index') -eq -1 -and !(Clock-Running $band)) 'Shelf light remained after dropping'
         Pump 1500
         $window=Field composerWindow
         Pump

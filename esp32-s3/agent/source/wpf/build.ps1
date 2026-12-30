@@ -26,6 +26,7 @@ try {
     $files += (Join-Path $PSScriptRoot 'DeskDrop.cs')
     $files += (Join-Path $PSScriptRoot 'EdgeDrop.cs')
     $files += (Join-Path $PSScriptRoot 'AirDropLayout.cs')
+    $files += (Join-Path $PSScriptRoot 'AirDropWave.cs')
     $files += (Join-Path $PSScriptRoot 'AirDropSettings.cs')
     $files += (Join-Path $PSScriptRoot 'AirDropShell.cs')
     . (Join-Path $source 'agent_chat_audio.ps1')

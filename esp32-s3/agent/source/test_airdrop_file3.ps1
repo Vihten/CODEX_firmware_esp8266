@@ -114,6 +114,72 @@ try {
         if(!$e.directory) { Check ((Get-FileHash $e.path).Hash -eq (Get-FileHash "$folder/$($e.name)").Hash) 'Wrong file SHA' }
     }
     'PASS FILE3 readiness, DND, throttling, cancel/resume, block repair, retained pack, concurrent text, replay, compressed mixed tree and SHA-256'
+    # A redirected Windows Desktop must work end-to-end, even if its
+    # junction is changed after selection. No other junctions are trusted.
+    & {
+        . (Join-Path $PSScriptRoot agent_update.ps1)
+        . (Join-Path $PSScriptRoot agent_chat_ipc.ps1)
+        $box="$root\a"
+        $desk="$root\Desktop"
+        $physical="$root\physical"
+        $other="$root\Other"
+        function Get-ChatDesktopDirectory { $desk }
+        [void][IO.Directory]::CreateDirectory("$box\attempts")
+        [void][IO.Directory]::CreateDirectory("$physical\Плани\empty")
+        [void][IO.Directory]::CreateDirectory("$physical\Плани\підпапка")
+        [void][IO.Directory]::CreateDirectory("$other\Плани")
+        [IO.File]::WriteAllText("$physical\Плани\підпапка\plan.txt","first")
+        [IO.File]::WriteAllText("$other\Плани\omit.txt","other")
+        $id=[guid]::NewGuid().ToString()
+        $selection=@{Path="$desk\Плани";Name='Плани';Kind='folder'}
+        try {
+            $null=New-Item -ItemType Junction -Path $desk -Target $physical
+            $refs=@(New-ChatSourceReferences $box @($selection))
+            Check ($refs.Count -eq 1 -and $refs[0].Path -ieq "$physical\Плани") 'Desktop path not pinned'
+            $dup=$false
+            try { $null=New-ChatSourceReferences $box @($selection,@{Path="$physical\Плани";Name='copy';Kind='folder'}) }
+            catch { $dup=$true }
+            Check $dup 'Duplicate physical source queued'
+            [IO.Directory]::Delete($desk)
+            $null=New-Item -ItemType Junction -Path $desk -Target $other
+            Write-ChatSourceManifest $box @{id=$id;sources=$refs} 'fixture'
+            $payload=(Read-ChatObject "$box\attempts\$id.manifest").manifest
+            $sent=$a.StartFile2($bid,$id,$payload,'').GetAwaiter().GetResult()
+            Check ($sent -ceq $id -and [IO.Directory]::Exists("$folder\Плани\empty") -and
+                [IO.File]::ReadAllText("$folder\Плани\підпапка\plan.txt") -ceq 'first' -and
+                ![IO.File]::Exists("$folder\Плани\omit.txt")) 'Redirected folder copy differs'
+            $link="$physical\Плани\link"
+            $null=New-Item -ItemType Junction -Path $link -Target $other
+            try {
+                $id=[guid]::NewGuid().ToString()
+                $refs=@(New-ChatSourceReferences $box @(@{Path="$physical\Плани";Name='Плани';Kind='folder'}))
+                $rejected=$false
+                try { Write-ChatSourceManifest $box @{id=$id;sources=$refs} 'fixture' }
+                catch { $rejected=$_.Exception.GetBaseException().Message -ceq 'unsafe-path' }
+                Check ($rejected -and ![IO.File]::Exists("$box\attempts\$id.manifest")) 'Nested link entered manifest'
+                $rejected=$false
+                try { $null=New-ChatSourceReferences $box @(@{Path=$link;Name='link';Kind='folder'}) }
+                catch { $rejected=$_.Exception.GetBaseException().Message -like 'Виберіть оригінал*' }
+                Check $rejected 'Selected link accepted or raw Windows error shown'
+            } finally { [IO.Directory]::Delete($link) }
+            [IO.Directory]::Delete($desk)
+            $null=New-Item -ItemType Junction -Path $desk -Target $box
+            $rejected=$false
+            try { $null=New-ChatSourceReferences $box @(@{Path="$desk\inbox";Name='inbox';Kind='folder'}) }
+            catch { $rejected=$_.Exception.GetBaseException().Message -like 'Не можна додати дані*' }
+            Check $rejected 'Desktop alias exposed mailbox'
+        } finally { if ([IO.Directory]::Exists($desk)) {[IO.Directory]::Delete($desk)} }
+        $policy=[CodexLan.PeerWireV1].GetMethod('LocalCloud',[Reflection.BindingFlags]'Static,NonPublic')
+        foreach ($tag in '9000001A','9000F01A','A0000003','A000000C','80000017') {
+            $value=[Convert]::ToUInt32($tag,16)
+            Check ($policy.Invoke($null,@($value,[uint32]0x400)) -eq $tag.StartsWith('9')) "Unexpected cloud tag policy $tag"
+            Check (!$policy.Invoke($null,@($value,[uint32]0x401400))) 'Online-only file accepted'
+        }
+        $cloud=[Convert]::ToUInt32('9000001A',16)
+        Check (!$policy.Invoke($null,@($cloud,[uint32]0x40410))) 'Directory requiring recall on open accepted'
+        Check ($policy.Invoke($null,@($cloud,[uint32]0x400410))) 'Hydrated folder with unloaded children rejected'
+        'PASS AirDrop redirected Desktop, real folder transfer, empty directory, retargeting, link boundaries, cloud tag policy'
+    }
     if($LargeManifest) {
         $id=[guid]::NewGuid().ToString()
         $files=@(foreach($i in 0..4096){Entry $tiny "paged/$i.txt"})

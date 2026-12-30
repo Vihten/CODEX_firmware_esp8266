@@ -1926,6 +1926,28 @@ function Receive-ChatRetryRequests($Root,$Context,$Now) {
     }
 }
 
+function Get-ChatDesktopDirectory {
+    [Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory,[Environment+SpecialFolderOption]::DoNotVerify)
+}
+
+function Resolve-ChatSelectedPath([string]$Path) {
+    # Keep ordinary selections cheap. Only the sender's explicit choice may
+    # translate the configured Desktop, never a child found while enumerating.
+    try { Assert-AgentPlainPath $Path; return $Path }
+    catch { if ($_.Exception.GetBaseException().Message -cne 'Reparse path rejected') { throw } }
+    Initialize-ChatPeerWire
+    try {
+        $physical = [CodexLan.PeerWireV1]::ResolveDesktopSource($Path,(Get-ChatDesktopDirectory))
+        [CodexLan.PeerWireV1]::CheckSourcePath($physical)
+        return $physical
+    } catch {
+        if ($_.Exception.GetBaseException().Message -ceq 'cloud-offline') {
+            throw 'Спершу завантажте файл на цей ПК у OneDrive.'
+        }
+        throw 'Виберіть оригінал без посилань або скопіюйте його в локальну папку.'
+    }
+}
+
 function New-ChatSourceReferences($Root,$Selection) {
     $used = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $reserved = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -1970,7 +1992,17 @@ function New-ChatSourceReferences($Root,$Selection) {
                 if (!$reserved.Contains($name) -and $used.Add($name)) { break }
             }
         }
-        Assert-AgentPlainPath $path
+        if ($path.StartsWith($mailbox,[StringComparison]::OrdinalIgnoreCase)) {
+            Assert-AgentPlainPath $path
+        } else {
+            $physical = Resolve-ChatSelectedPath $path
+            if ($path -ine $physical) {
+                if ($physical.StartsWith($mailbox,[StringComparison]::OrdinalIgnoreCase) -or
+                    $mailbox.StartsWith(($physical.TrimEnd('\')+'\'),[StringComparison]::OrdinalIgnoreCase) -or
+                    !$paths.Add($physical)) { throw 'Не можна додати дані чату або те саме вкладення двічі.' }
+                $path = $physical
+            }
+        }
         $info = Get-Item -LiteralPath $path -Force -ErrorAction Stop
         if ([bool]$info.PSIsContainer -ne ($item.Kind -ceq 'folder')) { throw 'Attachment source changed' }
         [ordered]@{Path=$info.FullName;Name=$name;Kind=$item.Kind;size=$(if ($info.PSIsContainer) {0L} else {$info.Length})
@@ -1981,6 +2013,8 @@ function New-ChatSourceReferences($Root,$Selection) {
 # Run once per selection in a background runspace. Persist metadata only so a
 # restart or retry always sends the same tree, including its empty directories.
 function Write-ChatSourceManifest($Root,$Message,$Digest) {
+    Initialize-ChatPeerWire
+    $mailbox = [IO.Path]::GetFullPath($Root).TrimEnd('\') + '\'
     $stack = [Collections.Generic.Stack[object]]::new()
     $entries = [Collections.Generic.List[object]]::new()
     $names = @{}
@@ -1994,7 +2028,11 @@ function Write-ChatSourceManifest($Root,$Message,$Digest) {
     [long]$total = 0
     while ($stack.Count) {
         $entry = $stack.Pop()
-        Assert-AgentPlainPath $entry.path
+        if ($entry.path.StartsWith($mailbox,[StringComparison]::OrdinalIgnoreCase)) {
+            Assert-AgentPlainPath $entry.path
+        } else {
+            [CodexLan.PeerWireV1]::CheckSourcePath($entry.path)
+        }
         $info = Get-Item -LiteralPath $entry.path -Force -ErrorAction Stop
         $dir = [bool]$info.PSIsContainer
         $size = if ($dir) {0L} else {$info.Length}
@@ -2069,6 +2107,8 @@ function Update-ChatReferenceDelivery($Root,$Context,$Message,$Record,$Journal,$
                 'Attachment contains too many entries' { 'too-many-files' }
                 'Attachment manifest too large' { 'manifest-too-large' }
                 'Reparse path rejected' { 'unsafe-path' }
+                'unsafe-path' { 'unsafe-path' }
+                'cloud-offline' { 'cloud-offline' }
                 default { 'local-source-io' }
             }
         }

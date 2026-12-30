@@ -1735,7 +1735,8 @@ namespace OfficeChat {
                     case "peer-update-required": error="оновіть агент на ПК отримувача й повторіть передачу"; break;
                     case "legacy-unsupported": error="оновіть агент отримувача для передачі папок і кількох файлів"; break;
                     case "invalid-name": error="перевірте назви у папці, до 120 символів кожна"; break;
-                    case "unsafe-path": error="оберіть оригінал файлу або папки без перенаправлення"; break;
+                    case "unsafe-path": error="у вкладенні є посилання на інший шлях. Виберіть оригінали"; break;
+                    case "cloud-offline": error="завантажте всі файли папки на ПК і повторіть надсилання"; break;
                     case "too-many-files": error="розділіть вкладення на частини до 32 768 файлів і папок"; break;
                     case "manifest-too-large": error="список файлів завеликий, надішліть папку частинами"; break;
                     case "invalid-attachment": error="не вдалося перевірити вкладення, додайте його знову"; break;

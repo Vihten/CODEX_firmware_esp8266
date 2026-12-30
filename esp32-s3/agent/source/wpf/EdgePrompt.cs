@@ -147,6 +147,8 @@ namespace OfficeChat {
                 cancel.IsEnabled=true;
                 notice.Text="Не надіслано";
                 AutomationProperties.SetName(notice,notice.Text);
+                file.TextWrapping=TextWrapping.Wrap;
+                file.MaxHeight=70;
                 file.Text=message;
                 file.ToolTip=message;
             }

@@ -2537,6 +2537,66 @@ public sealed class PeerWireV1 : IDisposable {
         for (string current=Path.GetFullPath(path);current!=null;current=Path.GetDirectoryName(current))
             Require((File.GetAttributes(current)&FileAttributes.ReparsePoint)==0,"Reparse point in transfer path");
     }
+    // Source files are user-selected, not private mailbox or destination paths.
+    // Only hydrated Cloud Files tags are allowed; links never participate.
+    [StructLayout(LayoutKind.Sequential)]
+    struct AttributeTag { public uint Attributes, Tag; }
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+        int kind,out AttributeTag info,uint length);
+    static uint ReparseTag(Microsoft.Win32.SafeHandles.SafeFileHandle handle) {
+        AttributeTag data;
+        if (handle.IsInvalid || !GetFileInformationByHandleEx(handle,9,out data,8) ||
+            (data.Attributes & (uint)FileAttributes.ReparsePoint)==0) return 0;
+        return data.Tag;
+    }
+    static bool LocalCloud(uint tag,uint attributes) {
+        // IO_REPARSE_TAG_CLOUD through CLOUD_F. No name-surrogate tags.
+        // A directory can advertise recall because one child is online only;
+        // inspect each selected file individually before starting the batch.
+        const uint recallOnOpen=0x00040000u,offlineOrRecallData=0x00401000u;
+        return (tag & 0xffff0fffu)==0x9000001au && (attributes & recallOnOpen)==0 &&
+            ((attributes & (uint)FileAttributes.Directory)!=0 || (attributes & offlineOrRecallData)==0);
+    }
+    static void CheckCloud(Microsoft.Win32.SafeHandles.SafeFileHandle handle,uint attributes) {
+        uint tag=ReparseTag(handle);
+        if (LocalCloud(tag,attributes)) return;
+        if ((tag & 0xffff0fffu)==0x9000001au) throw new FileFailure("cloud-offline");
+        throw new FileFailure("unsafe-path");
+    }
+    public static void CheckSourcePath(string path) {
+        string parent=Path.GetDirectoryName(path);
+        if (parent!=null) CheckSourcePath(parent);
+        var attrs=File.GetAttributes(path);
+        if ((attrs&FileAttributes.ReparsePoint)!=0) {
+            using (var h=CreateFile(path,0,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero))
+                CheckCloud(h,(uint)attrs);
+        }
+    }
+
+    // Only the OS-configured desktop may be a local junction. Pin its target
+    // in the queue, never follow a selected link or a link inside the tree.
+    public static string ResolveDesktopSource(string path,string desktop) {
+        if (String.IsNullOrEmpty(desktop)) return path;
+        string baseDir=Path.GetFullPath(desktop).TrimEnd('\\');
+        if (!path.StartsWith(baseDir+"\\",StringComparison.OrdinalIgnoreCase) ||
+            !Regex.IsMatch(baseDir,@"\A[A-Za-z]:\\") ||
+            (File.GetAttributes(baseDir)&FileAttributes.ReparsePoint)==0) return path;
+        string parent=Path.GetDirectoryName(baseDir);
+        if (parent!=null) CheckSourcePath(parent);
+        using (var link=CreateFile(baseDir,0,3,IntPtr.Zero,3,0x02200000,IntPtr.Zero)) {
+            if (ReparseTag(link)!=0xa0000003u) return path;
+            using (var target=CreateFile(baseDir,0,3,IntPtr.Zero,3,0x02000000,IntPtr.Zero)) {
+                var buffer=new StringBuilder(32768);
+                uint len=target.IsInvalid ? 0u : GetFinalPathNameByHandle(target,buffer,(uint)buffer.Capacity,0);
+                if (len==0 || len>=buffer.Capacity) throw new IOException("Reparse path rejected");
+                string physical=NormalizeDownloads(buffer.ToString());
+                Require(Regex.IsMatch(physical,@"\A[A-Za-z]:\\") &&
+                    new DriveInfo(Path.GetPathRoot(physical)).DriveType==DriveType.Fixed,"Reparse path rejected");
+                return Path.Combine(physical,path.Substring(baseDir.Length+1));
+            }
+        }
+    }
     static string Hex(byte[] bytes) { return BitConverter.ToString(bytes).Replace("-","").ToLowerInvariant(); }
     static string Digest(byte[] data) { using (var h=SHA256.Create()) return Hex(h.ComputeHash(data)); }
     static string ManifestDigest(BatchEntry[] entries) {
@@ -2661,8 +2721,8 @@ public sealed class PeerWireV1 : IDisposable {
             total=checked(total+e.size);
             if (local) {
                 Require(e.path!=null && Path.IsPathRooted(e.path) && Path.GetFullPath(e.path)==e.path,"Invalid source path");
-                ClipboardDigest(root,e.path,e.directory);
-                Ordinary(e.path);
+                if (ClipboardDigest(root,e.path,e.directory)==null) CheckSourcePath(e.path);
+                else Ordinary(e.path);
                 Require(Directory.Exists(e.path)==e.directory,"Source type changed");
                 if (!e.directory) {
                     var info=new FileInfo(e.path);
@@ -2788,7 +2848,8 @@ public sealed class PeerWireV1 : IDisposable {
     FileStream OpenSource(BatchEntry e,ParentLock parent=null) {
         FileStream f;
         string digest=ClipboardDigest(root,e.path,false);
-        try { f=digest==null ? OpenPlain(e.path,false,false,false,false,parent) : OpenVerifiedClipboard(e.path,digest); }
+        try { f=digest==null ? OpenPlain(e.path,false,false,false,false,parent,true) : OpenVerifiedClipboard(e.path,digest); }
+        catch (FileFailure) { throw; }
         catch (IOException) { throw new FileFailure("local-source-io"); }
         catch (UnauthorizedAccessException) { throw new FileFailure("local-source-io"); }
         try {
@@ -3733,20 +3794,24 @@ public sealed class PeerWireV1 : IDisposable {
     string LeasePath(string uuid) { return Path.Combine(root,"file2-"+uuid+".lease"); }
     // Pin each ancestor without FILE_SHARE_DELETE before touching its children.
     // OPEN_REPARSE_POINT opens a junction itself, allowing rejection before descent.
-    static Microsoft.Win32.SafeHandles.SafeFileHandle HoldDirectory(string path) {
+    static Microsoft.Win32.SafeHandles.SafeFileHandle HoldDirectory(string path,bool source=false) {
         var handle=CreateFile(path,0,3,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
         if (handle.IsInvalid) { handle.Dispose(); throw new IOException("Cannot lock transfer directory"); }
         try {
-            var attrs=File.GetAttributes(path);
-            Require((attrs&(FileAttributes.Directory|FileAttributes.ReparsePoint))==FileAttributes.Directory,
-                "Unsafe transfer directory");
+            FileIdentity info;
+            Require(GetFileInformationByHandle(handle,out info) &&
+                (info.Attributes&(uint)FileAttributes.Directory)!=0,"Unsafe transfer directory");
+            if ((info.Attributes&(uint)FileAttributes.ReparsePoint)!=0) {
+                Require(source,"Unsafe transfer directory");
+                CheckCloud(handle,info.Attributes);
+            }
             return handle;
         } catch { handle.Dispose(); throw; }
     }
-    static void WithDirectory(string path,Action action) {
+    static void WithDirectory(string path,Action action,bool source=false) {
         string parent=Path.GetDirectoryName(path);
-        Action run=()=>{ using (HoldDirectory(path)) action(); };
-        if (parent==null) run(); else WithDirectory(parent,run);
+        Action run=()=>{ using (HoldDirectory(path,source)) action(); };
+        if (parent==null) run(); else WithDirectory(parent,run,source);
     }
     static void CleanStageTree(string parent,ILookup<string,string> children,string key) {
         foreach (string leaf in children[key]) {
@@ -3847,14 +3912,16 @@ public sealed class PeerWireV1 : IDisposable {
     sealed class ParentLock : IDisposable {
         readonly Stack<Microsoft.Win32.SafeHandles.SafeFileHandle> active=new Stack<Microsoft.Win32.SafeHandles.SafeFileHandle>();
         string current;
+        bool source;
         void Acquire(string folder) {
             string parent=Path.GetDirectoryName(folder);
             if(parent!=null) Acquire(parent);
-            active.Push(HoldDirectory(folder));
+            active.Push(HoldDirectory(folder,source));
         }
-        public void Enter(string folder) {
-            if(current==folder) return;
+        public void Enter(string folder,bool readSource) {
+            if(current==folder && source==readSource) return;
             Dispose();
+            source=readSource;
             Acquire(folder);
             current=folder;
         }
@@ -3863,7 +3930,8 @@ public sealed class PeerWireV1 : IDisposable {
             while(active.Count!=0) active.Pop().Dispose();
         }
     }
-    static FileStream OpenPlain(string path,bool create,bool writable,bool exclusive,bool singleLink=false,ParentLock parent=null) {
+    static FileStream OpenPlain(string path,bool create,bool writable,bool exclusive,bool singleLink=false,ParentLock parent=null,bool source=false) {
+        Require(!source || !(create || writable || exclusive || singleLink),"Invalid source mode");
         FileStream file=null;
         Action open=()=>{
             // Opening the link itself is essential when a dangling link occupies
@@ -3873,14 +3941,27 @@ public sealed class PeerWireV1 : IDisposable {
             try {
                 if (h.IsInvalid) throw new IOException("Cannot open transfer file");
                 FileIdentity info;
-                Require(GetFileInformationByHandle(h,out info) &&
-                    (info.Attributes&((uint)FileAttributes.Directory|(uint)FileAttributes.ReparsePoint))==0 &&
+                Require(GetFileInformationByHandle(h,out info) && (info.Attributes&(uint)FileAttributes.Directory)==0 &&
                     (!(writable || singleLink) || info.Links==1),"Unsafe transfer file");
+                if ((info.Attributes&(uint)FileAttributes.ReparsePoint)!=0) {
+                    Require(source,"Unsafe transfer file");
+                    CheckCloud(h,info.Attributes);
+                    // Read through the sync provider only after pinning the original
+                    // file. The data handle must still identify exactly that file.
+                    var data=CreateFile(path,0x80000000u,1,IntPtr.Zero,3,0,IntPtr.Zero);
+                    try {
+                        FileIdentity actual;
+                        Require(!data.IsInvalid && GetFileInformationByHandle(data,out actual) &&
+                            (info.IndexHigh!=0 || info.IndexLow!=0) && actual.Volume==info.Volume &&
+                            actual.IndexHigh==info.IndexHigh && actual.IndexLow==info.IndexLow,"Source identity changed");
+                    } catch {data.Dispose();throw;}
+                    h.Dispose(); h=data;
+                }
                 file=new FileStream(h,writable ? FileAccess.ReadWrite : FileAccess.Read,65536,false);
             } catch { h.Dispose(); throw; }
         };
-        if(parent==null) WithDirectory(Path.GetDirectoryName(path),open);
-        else { parent.Enter(Path.GetDirectoryName(path)); open(); }
+        if(parent==null) WithDirectory(Path.GetDirectoryName(path),open,source);
+        else { parent.Enter(Path.GetDirectoryName(path),source); open(); }
         return file;
     }
     static void CheckTree(string folder,string relative,Dictionary<string,bool> expected,ref int found) {

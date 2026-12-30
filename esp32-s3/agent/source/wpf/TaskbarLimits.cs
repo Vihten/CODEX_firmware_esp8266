@@ -50,32 +50,120 @@ namespace OfficeChat {
                     SetWindowPos(handle,new IntPtr(-1),x,y,w,h,changed ? 0x0010u : 0x0013u);
             }
 
-            // Query Explorer off the UI thread. Task buttons can extend beyond ReBarWindow32.
-            public static int LastButton(IntPtr bar,int trayLeft) {
-                // Classic Explorer exposes MSAA buttons under MSTaskListWClass.
+            // Work in physical pixels, including the gaps on both sides of a
+            // control. Prefer a full dial, then the compact pair nearest the tray.
+            public static int[] Fit(int start,int end,int height,double scale,Rect[] occupied) {
+                if(scale<=0 || height<18*scale || end<=start) return null;
+                int gap=(int)Math.Round(6*scale);
+                int left=start+gap;
+                int[] full=null,small=null;
+                var sorted=new List<Rect>(occupied);
+                sorted.Sort((a,b)=>a.Left.CompareTo(b.Left));
+                for(int i=0;i<=sorted.Count;i++) {
+                    int boundary=end;
+                    if(i<sorted.Count) {
+                        Rect item=sorted[i];
+                        if(item.IsEmpty || item.Width<=0 || item.Height<=0 || item.Right<=start || item.Left>=end) continue;
+                        boundary=(int)Math.Floor(item.Left);
+                    }
+                    int right=boundary-gap,room=right-left;
+                    if(height>=36*scale && room>=136*scale) {
+                        int width=Math.Min(room,(int)Math.Round(PanelWidth*scale));
+                        full=new[]{right-width,width,0};
+                    } else if(room>=84*scale) {
+                        int width=Math.Min(room,(int)Math.Round(100*scale));
+                        small=new[]{right-width,width,1};
+                    }
+                    if(i<sorted.Count) left=Math.Max(left,(int)Math.Ceiling(sorted[i].Right)+gap);
+                }
+                return full ?? small;
+            }
+
+            // Explorer may host extra desk bands (news, media, language bar)
+            // outside TrayNotifyWnd. Do not depend on their localized captions.
+            delegate bool VisitWindow(IntPtr hwnd,IntPtr arg);
+            [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent,VisitWindow visit,IntPtr arg);
+            [DllImport("user32.dll",CharSet=CharSet.Unicode)]
+            static extern int GetClassName(IntPtr hwnd,System.Text.StringBuilder name,int limit);
+
+            static void AddNativeBands(IntPtr bar,Box task,int trayLeft,List<Rect> occupied) {
+                var name=new System.Text.StringBuilder(128);
+                EnumChildWindows(bar,delegate(IntPtr hwnd,IntPtr arg) {
+                    Box b;
+                    if(!IsWindowVisible(hwnd) || !GetWindowRect(hwnd,out b) ||
+                       b.Left>=trayLeft || b.Right<=task.Left || b.Right<=b.Left ||
+                       b.Top>=task.Bottom || b.Bottom<=task.Top || b.Bottom<=b.Top) return true;
+                    name.Clear();
+                    GetClassName(hwnd,name,name.Capacity);
+                    switch(name.ToString()) {
+                        // Containers include the empty canvas between buttons.
+                        case "ReBarWindow32": case "MSTaskSwWClass": case "MSTaskListWClass":
+                        case "Windows.UI.Composition.DesktopWindowContentBridge":
+                        case "Windows.UI.Input.InputSite.WindowClass":
+                            return true;
+                    }
+                    occupied.Add(new Rect(b.Left,b.Top,b.Right-b.Left,b.Bottom-b.Top));
+                    return true;
+                },IntPtr.Zero);
+            }
+
+            static int Controls(IntPtr hwnd,Box task,int trayLeft,bool classic,List<Rect> occupied,ref int fallback) {
+                var root=AutomationElement.FromHandle(hwnd);
+                var types=new OrCondition(
+                    new PropertyCondition(AutomationElement.ClassNameProperty,"Taskbar.TaskListButtonAutomationPeer"),
+                    new PropertyCondition(AutomationElement.ClassNameProperty,"ToggleButton"),
+                    new PropertyCondition(AutomationElement.ClassNameProperty,"NamedContainerAutomationPeer"),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.ListItem),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.CheckBox),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Hyperlink),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Text),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Image));
+                int edge=task.Left;
+                var cache=new CacheRequest {AutomationElementMode=AutomationElementMode.None};
+                cache.Add(AutomationElement.BoundingRectangleProperty);
+                cache.Add(AutomationElement.ClassNameProperty);
+                cache.Add(AutomationElement.ControlTypeProperty);
+                cache.Add(AutomationElement.IsOffscreenProperty);
+                using(cache.Activate()) {
+                    foreach(AutomationElement element in root.FindAll(TreeScope.Descendants,types)) {
+                        var info=element.Cached;
+                        Rect b=info.BoundingRectangle;
+                        if(b.IsEmpty || b.Width<=0 || b.Height<=0 || info.IsOffscreen ||
+                           b.Left>=trayLeft || b.Right<=task.Left || b.Top>=task.Bottom || b.Bottom<=task.Top) continue;
+                        occupied.Add(b);
+                        if(!classic && (info.ClassName=="ToggleButton" || info.ClassName=="NamedContainerAutomationPeer"))
+                            fallback=Math.Max(fallback,(int)Math.Ceiling(b.Right));
+                        if(classic ? (info.ControlType==ControlType.Button || info.ControlType==ControlType.ListItem) :
+                           info.ClassName=="Taskbar.TaskListButtonAutomationPeer")
+                            edge=Math.Max(edge,(int)Math.Ceiling(b.Right));
+                    }
+                }
+                return edge;
+            }
+
+            // UI Automation can block on Explorer, so only the worker measures.
+            public static int[] Measure(IntPtr bar,Box task,int trayLeft,double scale) {
+                var occupied=new List<Rect>();
+                AddNativeBands(bar,task,trayLeft,occupied);
+                int fallback=task.Left;
+                int start=Controls(bar,task,trayLeft,false,occupied,ref fallback);
                 var rebar=FindWindowEx(bar,IntPtr.Zero,"ReBarWindow32",null);
                 var band=rebar==IntPtr.Zero ? IntPtr.Zero : FindWindowEx(rebar,IntPtr.Zero,"MSTaskSwWClass",null);
                 var list=band==IntPtr.Zero ? IntPtr.Zero : FindWindowEx(band,IntPtr.Zero,"MSTaskListWClass",null);
-                var root=AutomationElement.FromHandle(bar);
-                System.Windows.Automation.Condition types=new OrCondition(
-                    new PropertyCondition(AutomationElement.ClassNameProperty,"Taskbar.TaskListButtonAutomationPeer"),
-                    new PropertyCondition(AutomationElement.ClassNameProperty,"ToggleButton"),
-                    new PropertyCondition(AutomationElement.ClassNameProperty,"NamedContainerAutomationPeer"));
-                // Windows 11 can keep an empty classic task list alongside its XAML buttons.
-                int modern=ButtonEdge(root,types,trayLeft);
-                if(modern>0 || list==IntPtr.Zero) return modern;
-                return ButtonEdge(AutomationElement.FromHandle(list),new OrCondition(
-                    new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button),
-                    new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.ListItem)),trayLeft);
-            }
-            static int ButtonEdge(AutomationElement root,System.Windows.Automation.Condition types,int trayLeft) {
-                int edge=0;
-                foreach(AutomationElement button in root.FindAll(TreeScope.Descendants,types)) {
-                    var bounds=button.Current.BoundingRectangle;
-                    if(!bounds.IsEmpty && bounds.Left<trayLeft && bounds.Width>0)
-                        edge=Math.Max(edge,(int)Math.Ceiling(bounds.Right));
+                Box area;
+                if(list!=IntPtr.Zero && IsWindowVisible(list) && GetWindowRect(list,out area) && area.Right>area.Left) {
+                    int last=Controls(list,task,trayLeft,true,occupied,ref fallback);
+                    // Windows 11 can retain an empty legacy list beside the XAML buttons.
+                    // On classic Explorer the task list ends before auxiliary toolbars.
+                    if(last>task.Left) {
+                        if(start==task.Left) trayLeft=Math.Min(trayLeft,area.Right);
+                        start=Math.Max(start,last);
+                    }
                 }
-                return edge;
+                if(start<=task.Left) start=fallback;
+                if(start<=task.Left) return null;
+                return Fit(start,trayLeft,task.Bottom-task.Top,scale,occupied.ToArray());
             }
         }
         Window limitPanel;
@@ -84,7 +172,12 @@ namespace OfficeChat {
         void OnTaskFocus(IntPtr hook,uint evt,IntPtr hwnd,int obj,int child,uint thread,uint time) {
             // Out-of-context callbacks run on the registering dispatcher thread.
             if(evt==0x8004 && hwnd!=IntPtr.Zero && hwnd!=measuredBar && hwnd!=TaskShell.GetDesktopWindow()) return;
-            if(stopping || !limitEnabled || limitPanel==null || !limitPanel.IsVisible) return;
+            if(stopping || !limitEnabled || limitPanel==null) return;
+            // Coalesce bursts of shell reorders. Ordinary foreground changes
+            // only restore z-order and never trigger a measurement or redraw.
+            if(evt==0x8004 && hwnd==measuredBar && nextMeasurement>DateTime.UtcNow.AddSeconds(1))
+                nextMeasurement=DateTime.UtcNow.AddSeconds(1);
+            if(!limitPanel.IsVisible) return;
             var panel=new WindowInteropHelper(limitPanel).Handle;
             if(TaskShell.Covered(panel,measuredBar))
                 TaskShell.SetWindowPos(panel,new IntPtr(-1),0,0,0,0,0x0013);
@@ -97,8 +190,12 @@ namespace OfficeChat {
         System.Windows.Forms.ToolStripMenuItem limitMenu;
         bool limitEnabled,limitBusy;
         IntPtr measuredBar;
-        int occupiedRight;
-        DateTime nextMeasurement,validUntil,nextLimitRead;
+        TaskShell.Box measuredTask;
+        int measuredTray;
+        double measuredScale;
+        int[] limitSlot;
+        DateTime nextMeasurement,nextLimitRead,validUntil;
+        int layoutGeneration;
         readonly TextBlock[] limitNumbers=new TextBlock[2];
         const int PanelWidth=142, PanelHeight=42;
         readonly System.Windows.Shapes.Path[] limitRings=new System.Windows.Shapes.Path[2];
@@ -106,6 +203,8 @@ namespace OfficeChat {
         void ToggleLimitPanel() {
             if(limitEnabled) File.WriteAllText(LimitFlag,"1"); else File.Delete(LimitFlag);
             limitEnabled=!limitEnabled;
+            layoutGeneration++;
+            limitSlot=null;validUntil=DateTime.MinValue;
             UpdateLimitMenu();
             PlaceLimits();
         }
@@ -304,14 +403,17 @@ namespace OfficeChat {
                 }
             }
         }
-        void ReadLimits(IntPtr bar,int trayLeft,bool measure) {
+        void ReadLimits(IntPtr bar,TaskShell.Box task,int trayLeft,double scale,bool measure) {
             limitBusy=true;
             var dispatcher=limitPanel.Dispatcher;
+            int generation=layoutGeneration;
+            var expires=DateTime.UtcNow.AddSeconds(10);
             ThreadPool.QueueUserWorkItem(delegate {
-                int edge=0,codex=-1,claude=-1;
+                int[] slot=null;
+                int codex=-1,claude=-1;
                 long codexAt=0,claudeAt=0,observed=0,storedAt=0;
                 int stored=-1;
-                if(measure) try { edge=TaskShell.LastButton(bar,trayLeft); } catch(Exception) { /* Explorer can restart mid-query. */ }
+                if(measure) try {slot=TaskShell.Measure(bar,task,trayLeft,scale);} catch(Exception) { /* Explorer can restart mid-query. */ }
                 try {
                     var file=new FileInfo(Path.Combine(Root,"roster.json"));
                     if(file.Length<=1024*1024) {
@@ -352,10 +454,13 @@ namespace OfficeChat {
                 dispatcher.BeginInvoke(new Action(delegate {
                     limitBusy=false;
                     if(stopping) return;
-                    if(edge>0) {
+                    if(measure && generation==layoutGeneration) {
+                        validUntil=expires;
                         measuredBar=bar;
-                        occupiedRight=edge;
-                        validUntil=DateTime.UtcNow.AddSeconds(30);
+                        measuredTray=trayLeft;
+                        measuredTask=task;
+                        measuredScale=scale;
+                        limitSlot=slot;
                     }
                     var current=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                     if(stored>=0 && storedAt>cachedClaudeStamp) {
@@ -375,7 +480,7 @@ namespace OfficeChat {
                     } else cachedClaude=-1;
                     showingSavedClaude=saved;
                     resetTimes[0]=codexAt; resetTimes[1]=claudeAt;
-                    if(measure) nextMeasurement=DateTime.UtcNow.AddSeconds(5);
+                    if(measure) nextMeasurement=DateTime.UtcNow.AddSeconds(slot==null ? 2 : 5);
                     nextLimitRead=DateTime.UtcNow.AddMilliseconds(500);
 
                     for(int i=0;i<2;i++) {
@@ -413,26 +518,28 @@ namespace OfficeChat {
                 !TaskShell.GetWindowRect(TaskShell.FindWindowEx(bar,IntPtr.Zero,"TrayNotifyWnd",null),out notify)) {
                 HideLimits("shell"); return;
             }
-            // Data reads use the existing timer. Explorer measurement remains infrequent.
-            if(!limitBusy && DateTime.UtcNow>=nextLimitRead)
-                ReadLimits(bar,notify.Left,DateTime.UtcNow>=nextMeasurement);
             double scale=TaskShell.GetDpiForWindow(bar)/96.0;
-            if(scale<=0 || measuredBar!=bar || DateTime.UtcNow>=validUntil || occupiedRight<=0) {
-                HideLimits("measure"); return;
-            }
-            int right=notify.Left-(int)Math.Round(6*scale);
-            int room=right-occupiedRight-4;
+            if(scale<=0) {HideLimits("measure"); return;}
+            // A tray resize or display change invalidates both ends of the gap.
+            // Never reuse a measurement taken before the geometry changed.
+            bool changed=DateTime.UtcNow>=validUntil || measuredBar!=bar || measuredScale!=scale || measuredTray!=notify.Left ||
+                measuredTask.Left!=task.Left || measuredTask.Right!=task.Right ||
+                measuredTask.Top!=task.Top || measuredTask.Bottom!=task.Bottom;
+            var now=DateTime.UtcNow;
+            if(!limitBusy && (changed || now>=nextLimitRead))
+                ReadLimits(bar,task,notify.Left,scale,changed || now>=nextMeasurement);
+            if(changed) {HideLimits("measure");return;}
+            if(limitSlot==null) {HideLimits("space");return;}
+            int x=limitSlot[0],w=limitSlot[1],right=x+w;
+            bool compact=limitSlot[2]!=0;
             int height=task.Bottom-task.Top;
-            bool compact=height<36*scale || room<136*scale;
-            int w=Math.Min(room,(int)Math.Round((compact ? 100 : PanelWidth)*scale));
             int h=Math.Min(height,(int)Math.Round(PanelHeight*scale));
-            int x=right-w,y=task.Top+(height-h)/2;
+            int y=task.Top+(height-h)/2;
             var screen=System.Windows.Forms.Screen.FromHandle(bar).Bounds;
             var active=TaskShell.GetForegroundWindow();
             if(task.Right-task.Left<height || y<screen.Top || y+h>screen.Bottom) {
                 HideLimits("hidden"); return;
             }
-            if(w<84*scale || h<18*scale) { HideLimits("space"); return; }
             if(active!=bar && active!=TaskShell.GetShellWindow() && active!=TaskShell.GetDesktopWindow() &&
                 TaskShell.GetWindowRect(active,out front) && front.Left<=screen.Left && front.Top<=screen.Top &&
                 front.Right>=screen.Right && front.Bottom>=screen.Bottom) {

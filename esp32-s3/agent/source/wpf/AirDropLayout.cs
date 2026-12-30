@@ -43,8 +43,9 @@ namespace OfficeChat {
             // distance with DPI: even a transparent OLE window intercepts files.
             int end=y==0 ? -1 : y==screen.Height-1 ? 1 : 0;
             if(end==0 && x!=0 && x!=screen.Width-1) return null;
-            // Along the perimeter keep the existing diagonal corner shortcuts.
-            int corner=Math.Min((int)(96*scale),screen.Width/4);
+            // Equal arms on both adjoining edges. Keep both inside the 116 x 94
+            // target, independent of the monitor aspect ratio or orientation.
+            int corner=Math.Min((int)(94*scale),Math.Min(screen.Width,screen.Height)/4);
             int side=x<corner ? -1 : x>=screen.Width-corner ? 1 : 0;
             Rectangle span=screen;
             if(side!=0 && !Exposed(screens,screen,p,side,0,ref span)) return null;
@@ -54,8 +55,12 @@ namespace OfficeChat {
                 if(Math.Abs(p.X-(span.Left+span.Width/2))<band && span.Width>=(14+peers*80)*scale && span.Height>=100*scale)
                     return new AirDropZone {Bounds=span,Y=-1,Shelf=true};
             }
-            int vertical=side==0 ? end : (y<screen.Height/4 ? -1 : y>=screen.Height*3/4 ? 1 : 0);
+            int vertical=side==0 ? end : (y<corner ? -1 : y>=screen.Height-corner ? 1 : 0);
             if(vertical!=0 && !Exposed(screens,screen,p,0,vertical,ref span)) return null;
+            // Both edges must reach the real corner, not an opening partway along a seam.
+            if(side!=0 && vertical!=0 &&
+               ((side<0 ? span.Left!=screen.Left : span.Right!=screen.Right) ||
+                (vertical<0 ? span.Top!=screen.Top : span.Bottom!=screen.Bottom))) return null;
             // Do not squeeze a neighbor tile into a tiny notch between monitors.
             if(span.Width<116*scale || span.Height<94*scale) return null;
             return new AirDropZone {Bounds=span,X=side,Y=vertical};

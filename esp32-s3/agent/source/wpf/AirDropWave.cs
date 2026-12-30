@@ -51,7 +51,7 @@ namespace OfficeChat {
             MatrixTransform axis;
             Point textOrigin;
             double crest;
-            bool contrast;
+            bool contrast,diagonal;
 
             public EdgeWave() {
                 layer=new Window {
@@ -68,13 +68,14 @@ namespace OfficeChat {
             public bool Show(IntPtr input,PixelRect screen,PixelRect hit,int dx,int dy,double scale,string recipient) {
                 if((TaskShell.GetWindowLong(hwnd,-20)&0x080000A0)!=0x080000A0) return false;
                 bool side=dx!=0;
-                int w=Math.Min(screen.Width,(int)((side ? Depth : Length)*scale));
-                int h=Math.Min(screen.Height,(int)((side ? Length : Depth)*scale));
+                diagonal=side && dy!=0;
+                int w=Math.Min(screen.Width,(int)((diagonal ? 280 : side ? Depth : Length)*scale));
+                int h=Math.Min(screen.Height,(int)((diagonal ? 280 : side ? Length : Depth)*scale));
                 int cx=hit.X+hit.Width/2, cy=hit.Y+hit.Height/2;
                 int x=side ? (dx<0 ? screen.Left : screen.Right-w) :
                     Math.Max(screen.Left,Math.Min(screen.Right-w,cx-w/2));
-                int y=side ? Math.Max(screen.Top,Math.Min(screen.Bottom-h,cy-h/2)) :
-                    dy<0 ? screen.Top : screen.Bottom-h;
+                int y=dy<0 ? screen.Top : dy>0 ? screen.Bottom-h :
+                    Math.Max(screen.Top,Math.Min(screen.Bottom-h,cy-h/2));
                 contrast=SystemParameters.HighContrast;
                 name=new FormattedText(recipient,CultureInfo.CurrentUICulture,FlowDirection.LeftToRight,
                     new Typeface(BodyFont,FontStyles.Normal,FontWeights.SemiBold,FontStretches.Normal),
@@ -83,11 +84,19 @@ namespace OfficeChat {
                 double center=(side ? cy-y : cx-x)/scale;
                 double inset=side ? Math.Min(17,(w/scale-name.Width)/2) : 22;
                 crest=side ? inset+name.Width+27 : 62;
-                // The local X axis always points into the desktop. Draw the label
-                // separately so it stays upright even on the top and bottom edges.
-                axis=new MatrixTransform(side ? new Matrix(-dx,0,0,1,dx>0 ? w/scale : 0,center) :
-                    new Matrix(0,-dy,1,0,center,dy>0 ? h/scale : 0));
-                Point mid=axis.Transform(new Point(side ? inset+name.Width/2 : inset+name.Height/2,0));
+                // Rotate the light, never the label. Diagonals share one arc and
+                // one particle field across the two exposed sides of the corner.
+                Point mid;
+                if(diagonal) {
+                    double ux=-dx/Math.Sqrt(2),uy=-dy/Math.Sqrt(2);
+                    axis=new MatrixTransform(new Matrix(ux,uy,-uy,ux,dx>0 ? w/scale : 0,dy>0 ? h/scale : 0));
+                    mid=new Point((cx-x)/scale,(cy-y)/scale);
+                    crest=125;
+                } else {
+                    axis=new MatrixTransform(side ? new Matrix(-dx,0,0,1,dx>0 ? w/scale : 0,center) :
+                        new Matrix(0,-dy,1,0,center,dy>0 ? h/scale : 0));
+                    mid=axis.Transform(new Point(side ? inset+name.Width/2 : inset+name.Height/2,0));
+                }
                 textOrigin=new Point(Math.Round(mid.X-name.Width/2),Math.Round(mid.Y-name.Height/2));
                 Stop();
                 phase=.108;
@@ -231,6 +240,7 @@ namespace OfficeChat {
             }
 
             double Profile(double y,double j,double t) {
+                if(diagonal) return crest-y*y*.0036+3*j+4*Math.Sin(t+.034*y+.45*j)+2*Math.Cos(t*2-.027*y);
                 double hump=Math.Exp(-Math.Pow(Math.Abs(y)/58,1.74));
                 return 8+5*j+(crest-8-j*2+3*Math.Cos(t+.6*j))*hump+
                     (1-hump)*(8*Math.Sin(.039*y+t+.88*j)+4*Math.Sin(.061*y-2*t+.6*j)+5*Math.Cos(t-.022*y));
@@ -245,7 +255,7 @@ namespace OfficeChat {
                         bool fill=j>=0;
                         ctx.BeginFigure(new Point(-4,-Length/2),fill,fill);
                         for(int y=-Length/2;y<=Length/2;y+=4) {
-                            double x=fill ? Profile(y,j,t) : 6-3*j+5*Math.Sin(.029*y-t-.08*(j+1))+
+                            double x=fill || diagonal ? Profile(y,j,t) : 6-3*j+5*Math.Sin(.029*y-t-.08*(j+1))+
                                 (crest-36)*Math.Exp(-y*y/2601.0)+9*Math.Sin(t+.03*y-.25*(j+1));
                             ctx.LineTo(new Point(x,y),true,true);
                         }

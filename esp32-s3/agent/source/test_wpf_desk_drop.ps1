@@ -85,8 +85,8 @@ try {
             $type.GetField('dragRoster',$flags).SetValue($app,(Field edgeRoster))
             RunUI PlaceDropEdges @($bounds,[Drawing.Point]::new($bounds.X+$x,$bounds.Y+$y))
         }
-        function Gesture($node,$eventId,$payload) {
-            $point=[Windows.Point]::new($node.ActualWidth/2,$node.ActualHeight/2)
+        function Gesture($node,$eventId,$payload,$point=$null) {
+            if($null -eq $point) {$point=[Windows.Point]::new($node.ActualWidth/2,$node.ActualHeight/2)}
             $args1=[Windows.DragEventArgs].GetConstructors($flags)[0].Invoke(@($payload,[Windows.DragDropKeyStates]::LeftMouseButton,[Windows.DragDropEffects]::Copy,$node.PSObject.BaseObject,$point))
             $args1.RoutedEvent=$eventId
             $node.RaiseEvent($args1)
@@ -121,9 +121,9 @@ try {
         $r.Self=($r.Peers|Where-Object {$_.Place.Name -ceq 'Саша'}).Place
         Check ($r.Neighbor(0,-1).Seat.Name -ceq 'Нестор' -and $r.Neighbor(1,-1).Seat.Name -ceq 'Дімасік') 'Sasha neighbors'
         # Local screen directions (x,y). Only Nestor and Dimasik face down.
-        # Unlisted directions include seats beyond the two-column reach.
+        # Diagonals can span the aisle. Empty directions never get a substitute.
         $neighbors=@{
-            'Влад'    = @{'1,0'='Олексій'}
+            'Влад'    = @{'1,0'='Олексій';'1,-1'='Нестор'}
             'Олексій' = @{'-1,0'='Влад';'1,0'='Саша';'1,-1'='Нестор'}
             'Нестор'  = @{'1,-1'='Олексій';'0,-1'='Саша';'-1,-1'='Микола';'-1,0'='Дімасік'}
             'Дімасік' = @{'1,0'='Нестор';'1,-1'='Саша';'0,-1'='Микола';'-1,-1'='Олег'}
@@ -166,6 +166,11 @@ try {
                 }
             }
         }
+        $office['self_id']=$byDesk['Влад'].id
+        $byDesk['Нестор']['transfer_status']='offline'
+        RunUI CacheEdgeRoster @($office)
+        Check ($null -eq (Field edgeRoster).Neighbor(1,-1)) 'Offline diagonal replaced by a more distant desk'
+        $byDesk['Нестор']['transfer_status']='ready'
         $office['self_id']=$byDesk['Нестор'].id
         $byDesk['Саша']['transfer_status']='offline'
         $byDesk['Саша']['status']='Не на роботі'
@@ -347,7 +352,36 @@ public class ReentrantDrop : IDataObject {
         Click (Field deskCancel)
         Check (!(Field deskDrop) -and !(Field dragRoster) -and !$shelf.Expanded -and !(Inner $shelf 'selected')) 'Cancel retained drop state'
         Check (!(Get-ChildItem "$MailboxRoot/outbox")) 'Cancelled transfer queued a file'
-        'PASS cold edge roster, changed peer, drag leave, invalid paths, top panel, drop preview, cancel, no automatic sending'
+
+        # Slide along the outermost pixel. The old drop area overlaps the next
+        # corner, so a stale selection would otherwise send to the wrong person.
+        $window=Inner $side 'window'
+        $lastX=$bounds.Width-1
+        $scale=$type.GetMethod('EdgeScale',[Reflection.BindingFlags]'Static,NonPublic').Invoke($null,@($bounds.Location))
+        $reach=[int][math]::Floor(94*$scale)
+        foreach($y in @($reach,($reach-1),$reach,0)) {
+            Arm $lastX $y
+            $expected=if($y -lt $reach){'Нестор'}else{'Саша'}
+            Check ($window.IsVisible -and (Inner $side 'target').Seat.Name -ceq $expected) "Wrong desk at y=$y"
+            $cursor=$window.Content.PointFromScreen([Windows.Point]::new($bounds.Right-1,$bounds.Top+$y))
+            Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $data $cursor) -eq 'Copy') 'Lost corner while sliding'
+            if($y -eq $reach) {
+                $overlap=$window.Content.PointFromScreen([Windows.Point]::new($bounds.Right-1,$bounds.Top+$y-1))
+                Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDragOverEvent) $data $overlap) -eq 'None') 'Applied old side over new diagonal before timer tick'
+            }
+        }
+        $wave=Get-VisibleWave $side
+        Check ((Inner $wave 'diagonal') -and $side.Area.Top -eq $bounds.Top -and $side.Area.Right -eq $bounds.Right) 'Corner not anchored'
+        Capture 'diagonal.png' $wave
+        Arm ($lastX-20) 0
+        $cursor=$window.Content.PointFromScreen([Windows.Point]::new($bounds.Right-21,$bounds.Top))
+        Check ((Gesture $window.Content ([Windows.DragDrop]::PreviewDropEvent) $data $cursor) -eq 'Copy') 'Diagonal rejected'
+        Pump 1100
+        $window=Field composerWindow
+        Check (!$wave.IsVisible -and (Field deskDrop).To.Name -ceq 'Нестор') 'Wrong diagonal confirmation'
+        Click (Field deskCancel)
+        Check (!(Get-ChildItem "$MailboxRoot/outbox")) 'Cancelled diagonal queued a transfer'
+        'PASS edge roster, changed peer, drag leave, invalid paths, top panel, diagonal confirmation, cancel, no automatic sending'
         return
     }
     RunUI BuildComposer

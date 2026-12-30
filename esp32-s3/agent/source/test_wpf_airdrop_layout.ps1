@@ -34,7 +34,22 @@ foreach($scale in 1,1.25,1.5,2) {
     Check ((Zone 0 540 $scale).X -eq -1 -and (Zone 1919 540 $scale).X -eq 1) 'Outermost side pixels'
     Check ((Zone 400 0 $scale).Y -eq -1 -and (Zone 960 1079 $scale).Y -eq 1) 'Outermost end pixels'
     Check ((Zone 960 0 $scale).Shelf -and (Zone 1919 0 $scale).X -eq 1) 'Top picker or diagonal'
+    $reach=[int][math]::Floor(94*$scale)
+    foreach($dx in -1,1) {
+        foreach($dy in -1,1) {
+            $cx=if($dx -eq -1){0}else{1919}
+            $cy=if($dy -eq -1){0}else{1079}
+            $alongX=Zone ($cx-$dx*($reach-1)) $cy $scale
+            $alongY=Zone $cx ($cy-$dy*($reach-1)) $scale
+            foreach($hit in @((Zone $cx $cy $scale),$alongX,$alongY)) {
+                Check ($hit.X -eq $dx -and $hit.Y -eq $dy -and !$hit.Shelf) "Wrong corner $dx,$dy at $scale"
+            }
+            Check (!(Zone ($cx-$dx) ($cy-$dy) $scale)) "Inside corner armed $dx,$dy at $scale"
+            Check ((Zone ($cx-$dx*$reach) $cy $scale).X -eq 0 -and (Zone $cx ($cy-$dy*$reach) $scale).Y -eq 0) 'Corner bled onto a side'
+        }
+    }
     $monitors=@($left)
+    Check ((Zone -1920 1079 $scale).Y -eq 1 -and (Zone -1 0 $scale).X -eq 1) 'Negative display diagonal'
     Check (!(Zone -1919 540 $scale) -and !(Zone -2 540 $scale) -and !(Zone -960 1 $scale)) 'Negative-origin interior activated'
     $monitors=@($right,$left,$main)
     foreach($x in -1,0,1919,1920) {
@@ -55,6 +70,8 @@ Check ((Zone 1919 519).Bounds.Bottom -eq 520 -and !(Zone 1919 520)) 'Partially s
 Check ((Zone 1920 1080).Bounds.Top -eq 1080 -and !(Zone 1920 1079)) 'Partially shared left edge'
 $monitors=@($main,[Drawing.Rectangle]::new(0,-1080,1280,1080))
 Check (!(Zone 960 0) -and (Zone 1600 0).Shelf -and (Zone 1600 0).Bounds.Left -eq 1280) 'Offset picker'
+$monitors=@($main,[Drawing.Rectangle]::new(1920,-900,1280,920))
+Check (!(Zone 1919 33)) 'Diagonal crossed a blocked corner'
 $monitors=@($main,[Drawing.Rectangle]::new(1920,78,1280,1080))
 Check (!(Zone 1919 3)) 'Neighbor label clipped in narrow opening'
 $monitors=@($main,[Drawing.Rectangle]::new(1928,0,1280,900))

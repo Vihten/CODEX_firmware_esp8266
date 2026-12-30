@@ -48,7 +48,9 @@ namespace OfficeChat {
                 if(Self==null) return null;
                 if(Self.FacingDown) {x=-x;y=-y;}
                 // Pick the physical seat before filtering availability. Never skip a missing neighbor.
-                return OfficeLayout.Where(p=>p!=Self && Math.Abs(p.Column-Self.Column)<=2 &&
+                // A diagonal can cross an aisle, e.g. Влад to Нестор.
+                bool diagonal=x!=0 && y!=0;
+                return OfficeLayout.Where(p=>p!=Self && (diagonal || Math.Abs(p.Column-Self.Column)<=2) &&
                     Math.Sign(p.Column-Self.Column)==x && Math.Sign(p.Centre-Self.Centre)==y)
                     .OrderBy(p=>Math.Abs(p.Column-Self.Column)+Math.Abs(p.Centre-Self.Centre)).FirstOrDefault();
             }
@@ -202,7 +204,10 @@ namespace OfficeChat {
         void PlaceDropEdges(PixelRect screen,PixelPoint p) {
             double scale=EdgeScale(p);
             if(edgeShelf!=null && edgeShelf.Expanded && edgeShelf.Area.Contains(p) && edgeShelf.Scale==scale) return;
-            if(edgeSide!=null && edgeSide.Expanded && edgeSide.Area.Contains(p) && edgeSide.Scale==scale) return;
+            // Keep the active drop area when moving inwards, but always re-evaluate
+            // a slide along the perimeter from a side to a corner or back.
+            if(edgeSide!=null && edgeSide.Expanded && edgeSide.Area.Contains(p) && edgeSide.Scale==scale &&
+               p.X>screen.Left && p.X<screen.Right-1 && p.Y>screen.Top && p.Y<screen.Bottom-1) return;
             if(edgeShelf!=null && edgeShelf.Expanded) edgeShelf.Hide();
             var zone=AirDropZone.Find(edgeScreens ?? new[]{screen},screen,p,scale,dragRoster.Peers.Count);
             if(zone!=null && zone.Shelf) {
@@ -330,8 +335,8 @@ namespace OfficeChat {
                 int left=shelf ? bounds.Left+(bounds.Width-width)/2 :
                     dx<0 ? bounds.Left : dx>0 ? bounds.Right-width :
                     Math.Max(bounds.Left,Math.Min(bounds.Right-width,point.X-width/2));
-                int top=shelf ? bounds.Top : dx!=0 ? Math.Max(bounds.Top,Math.Min(bounds.Bottom-height,point.Y-height/2)) :
-                    dy<0 ? bounds.Top : bounds.Bottom-height;
+                int top=shelf || dy<0 ? bounds.Top : dy>0 ? bounds.Bottom-height :
+                    Math.Max(bounds.Top,Math.Min(bounds.Bottom-height,point.Y-height/2));
                 Area=new PixelRect(left,top,width,height);
                 // The handle peeks out; the rest of the transparent area passes through.
                 slide.BeginAnimation(TranslateTransform.YProperty,null);
@@ -391,6 +396,19 @@ namespace OfficeChat {
                 selected=tile;
             }
 
+            bool InsideTarget(Point local) {
+                if(!new Rect(root.RenderSize).Contains(local)) return false;
+                // A drop can arrive sooner than the next edge timer tick.
+                var at=root.PointToScreen(local);
+                var p=new PixelPoint((int)Math.Round(at.X),(int)Math.Round(at.Y));
+                var screens=app.edgeScreens ?? new[]{screen};
+                var bounds=screens.FirstOrDefault(b=>b.Contains(p));
+                if(bounds.IsEmpty) return false;
+                if(p.X>bounds.Left && p.X<bounds.Right-1 && p.Y>bounds.Top && p.Y<bounds.Bottom-1) return true;
+                var zone=AirDropZone.Find(screens,bounds,p,Scale,frozen.Peers.Count);
+                return zone!=null && !zone.Shelf && zone.X==directionX && zone.Y==directionY;
+            }
+
             Border Hit(DragEventArgs e) {
                 var roster=frozen;
                 var peer=target;
@@ -401,7 +419,7 @@ namespace OfficeChat {
                 Expand();
                 // Only the original input rectangle accepts a single-peer drop.
                 var tile=shelf ? tiles.FirstOrDefault(t=>new Rect(t.RenderSize).Contains(e.GetPosition(t))) :
-                    new Rect(root.RenderSize).Contains(e.GetPosition(root)) ? panel : null;
+                    InsideTarget(e.GetPosition(root)) ? panel : null;
                 return tile!=null && app.CurrentEdgePeer((EdgePeer)tile.Tag) ? tile : null;
             }
             void Over(object sender,DragEventArgs e) {

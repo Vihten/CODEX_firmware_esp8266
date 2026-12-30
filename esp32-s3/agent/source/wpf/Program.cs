@@ -189,6 +189,7 @@ namespace OfficeChat {
         void ExitChat() {
             if(stopping) return;
             stopping=true;
+            CloseReceipts();
             HideDropEdges();
             try {SaveOnExit();} catch(Exception ex) {WriteFailure(Root,ex);}
             Application.Current.Shutdown();

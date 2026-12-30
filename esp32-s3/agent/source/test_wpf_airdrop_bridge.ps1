@@ -93,6 +93,7 @@ try {
     SaveRoster
     Check (((Action composer-roster).map_seats | Where-Object id -ceq $a.id).transfer_status -ceq 'unknown') 'Legacy peer incompatible'
     $id = (Action desk-drop (SelectionJson)).id
+    Check ($id.Substring(14,4) -ceq '8ad0') 'Missing AirDrop UUID marker for received media'
     $journal = "$MailboxRoot/deliveries/$id.json"
     $record = Read-ChatObject $journal
     Check (($record.targets.id -join ',') -ceq "$($a.id),$($b.id)" -and $record.items.Count -eq 2 -and

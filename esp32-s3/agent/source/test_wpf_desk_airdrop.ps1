@@ -113,9 +113,10 @@ try {
     RunUI HideDropEdges
     Pump 100
     Check ((Drop-On $blocked.Name) -eq 'None') 'Blocked peer accepted'
+    [IO.File]::WriteAllText("$MailboxRoot/airdrop-confirm",'')
     Check ((Drop-On $ready.Name) -eq 'Copy') 'Ready peer rejected'
     AwaitPreview
-    Check (!(Field deskGrace).IsEnabled -and (Field deskConfirm).IsEnabled) 'Confirmation must be default'
+    Check (!(Field deskGrace).IsEnabled -and (Field deskConfirm).IsEnabled) 'Manual selection must disable automatic send'
     $offline.Button.IsChecked=$true
     Check ((Field deskDrop).Targets.Count -eq 2 -and !(Field deskConfirm).IsEnabled) 'Offline recipient missing or already authorized'
     $offline.Button.IsChecked=$false
@@ -153,7 +154,7 @@ try {
     $out=Read-ChatObject "$MailboxRoot/outbox/$id.json"
     Check (($out.recipient_ids -join ',') -ceq 'ABCD1234,1234ABCD' -and $out.sources.Count -eq 2) 'Group envelope mismatch'
     Check ((Field showingMap) -and $draft -ceq (RunUI ComposerSnapshot @(''))) 'Group send changed chat draft or navigated'
-    [IO.File]::WriteAllText("$MailboxRoot/airdrop-fast",'')
+    [IO.File]::Delete("$MailboxRoot/airdrop-confirm")
     # Model an active window without moving foreground focus or touching the OS clipboard.
     $key=[Windows.Window].GetField('IsActivePropertyKey','Static,NonPublic').GetValue($null)
     $window.SetValue($key,$true)
@@ -199,7 +200,10 @@ try {
     RunUI CancelDeskDrop
     Check ((Drop-On $ready.Name) -eq 'Copy') 'Ready rebind unavailable'
     AwaitPreview
-    Pump 3350
+    Pump 3500
+    Check ((Field deskGrace).IsEnabled -and (Field deskSeconds) -ge 1 -and (Field deskSeconds) -le 2) 'Expected five-second undo period'
+    for($n=0;$n -lt 200 -and (Field deskGrace).IsEnabled;$n++) {Pump 50}
+    Check (!(Field deskGrace).IsEnabled) 'Countdown did not finish'
     AwaitSend
     Check (!(Field deskDrop) -and @(Get-ChildItem "$MailboxRoot/outbox").Count -eq 2) 'Expected one fast envelope'
     Check ((Field showingMap) -and $draft -ceq (RunUI ComposerSnapshot @(''))) 'Fast send changed chat draft or navigated'
@@ -218,9 +222,12 @@ try {
     RefreshRoster
     Check ((Drop-On $ready.Name) -eq 'Copy') 'Fast chat preview unavailable'
     AwaitPreview
-    Pump 3350
+    Pump 3500
+    Check ((Field deskGrace).IsEnabled -and (Field deskSeconds) -ge 1 -and (Field deskSeconds) -le 2) 'Expected five-second undo period'
+    for($n=0;$n -lt 200 -and (Field deskGrace).IsEnabled;$n++) {Pump 50}
+    Check (!(Field deskGrace).IsEnabled) 'Countdown did not finish'
     CheckChat 'ABCD1234'
-    [IO.File]::Delete("$MailboxRoot/airdrop-fast")
+    [IO.File]::WriteAllText("$MailboxRoot/airdrop-confirm",'')
     Check ((Drop-On $ready.Name) -eq 'Copy') 'Group chat preview unavailable'
     AwaitPreview
     $offline.Button.IsChecked=$true

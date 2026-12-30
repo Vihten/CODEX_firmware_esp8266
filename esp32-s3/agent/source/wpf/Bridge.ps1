@@ -475,6 +475,9 @@ function Sync-WpfPublications($stage,[switch]$ReadyOnly) {
 function Send-WpfEnvelope($draft,$stage,$replyTo,[switch]$AirDrop) {
     $id = [guid]::NewGuid().ToString()
     $ids = [string[]]@($draft.recipients | ForEach-Object { $_.id })
+    # UUIDv8 subtype like the broadcast marker. Older clients see a normal
+    # file message, newer clients can distinguish an AirDrop photo from inline media.
+    if ($AirDrop) { $id = $id.Remove(14,4).Insert(14,'8ad0') }
     if ($draft.conversation_id -ceq 'all') { $id = $id.Remove(14,4).Insert(14,'8a11') }
     elseif ($draft.conversation_id -and $draft.conversation_id -cne (Get-WpfConversationId $id $ids)) {
         throw 'Перевірте отримувачів розмови.'
@@ -551,6 +554,9 @@ function Send-WpfEnvelope($draft,$stage,$replyTo,[switch]$AirDrop) {
                     throw 'Оновіть список отримувачів і перевірте вибрані столи.'
                 }
                 if ($match[0].transfer_status -ceq 'blocked') { throw 'Отримувач тимчасово не приймає файли.' }
+                if ($draft.ContainsKey('automatic') -and $draft.automatic -and $match[0].transfer_status -cne 'ready') {
+                    throw "Зв’язок змінився. Перевірте отримувача."
+                }
                 $offline = $match[0].transfer_status -ceq 'offline'
                 if ($offline -and !$draft.queue_offline) {
                     throw 'Отримувач поза мережею. Дозвольте додати файли до черги.'
@@ -1107,7 +1113,9 @@ function Get-WpfNextInbox {
             return @{message=@{id=$id;conversation_id='board';text=$m.text;can_reply=$false;has_file=$false;items=@()}}
         }
         $hasFile = Test-ChatAttachmentDescriptor $m.attachment
-        return @{message=@{id=$id;conversation_id=(Get-WpfConversationId $id @($m.sender_id));sender_name=$m.sender_name;text=$m.text;has_file=[bool]($hasFile -or $m.attachments);items=@(Get-WpfReceivedItems $m)
+        return @{message=@{id=$id;conversation_id=(Get-WpfConversationId $id @($m.sender_id));sender_name=$m.sender_name
+            sender_id=$m.sender_id;sender_fingerprint=$m.sender_fingerprint;airdrop=($id.Substring(14,4) -ceq '8ad0')
+            text=$m.text;has_file=[bool]($hasFile -or $m.attachments);items=@(Get-WpfReceivedItems $m)
             attachment_size=$(if ($hasFile) { [long]$m.attachment.size } else { $null });attachment_name=$(if ($hasFile) {$m.attachment.name});can_reply=(Test-WpfReplySender $m)}}
     }
     @{message=$null}
@@ -1203,7 +1211,7 @@ function Invoke-WpfChatAction {
     try {
         $arity = @{'composer-roster'=0;'composer-load'=0;'composer-clear'=0;'composer-save'=1;'composer-send'=1;'desk-drop'=1
             'airdrop-pause'=2;'airdrop-resume'=2
-            ConversationSnapshot=0;ConversationChanges=1;ConversationEnsure=1;'composer-recover-id'=1;'composer-delivery'=1;'composer-recover'=0;'composer-retry'=2;'composer-cancel'=2;ItemPath=2;ImagePreviewPath=2;IncomingProgress=0;Journal=0;InboxNext=0;InboxShown=1
+            ConversationSnapshot=0;ConversationChanges=1;ConversationEnsure=1;'composer-recover-id'=1;'composer-delivery'=1;'composer-recover'=0;'composer-retry'=2;'composer-cancel'=2;ItemPath=2;ReceiptFiles=3;ImagePreviewPath=2;IncomingProgress=0;Journal=0;InboxNext=0;InboxShown=1
             MarkRead=1;UnreadCount=0;Reply=2;FilePath=1;peers=0;approve=5;'replace-peer'=6;diagnostic=2;probe=1;TypingStart=2;TypingSnapshot=2
             'update-status'=0;'update-check'=0;restart=0;'board-pair'=0;'board-url'=0;'edge-roster'=0
             'giphy-owner'=0;'giphy-save'=1;'giphy-clear'=0;'giphy-refresh'=0}
@@ -1250,6 +1258,10 @@ function Invoke-WpfChatAction {
                     if (!$recipient.seat -or $recipient.id -ceq 'board') { throw 'Перевірте вибрані столи.' }
                 }
                 $drop.queue_offline = [bool]$request.queue_offline
+                $drop.automatic = $request.PSObject.Properties['automatic'] -and $request.automatic -eq $true
+                if ($drop.automatic -and ($drop.queue_offline -or $drop.recipients.Count -ne 1)) {
+                    throw 'Для автоматичного надсилання виберіть один доступний стіл.'
+                }
                 # Legacy single-desk requests identify the only possible offline peer.
                 # For a group the confirmation must name exactly those peers.
                 if ($request.PSObject.Properties['offline_ids'] -or $drop.recipients.Count -gt 1) {
@@ -1289,6 +1301,18 @@ function Invoke-WpfChatAction {
                 try { $path = Get-WpfPreviewPath $first $second } catch { $path = $null }
                 if (!$path) { throw 'Зображення недоступне.' }
                 $data = @{path=$path}
+            }
+            'ReceiptFiles' {
+                $m=Get-WpfIncoming $first
+                if ($m.sender_id -cne $second -or $m.sender_fingerprint -cne $Arguments[2] -or
+                    !$m.attachments.Count -or $m.attachments.Count -gt 512) { throw 'Невірне вкладення.' }
+                $paths=@(Get-ChatReceivedItemPath $m 0 -AllItems)
+                if ($paths.Count -ne $m.attachments.Count) { throw 'Вкладення недоступне.' }
+                $data=@{files=@(for ($i=0;$i -lt $paths.Count;$i++) {
+                    $item=$m.attachments[$i]
+                    if (!$item.directory -and $item.sha256 -cnotmatch '\A[0-9a-fA-F]{64}\z') { throw 'Невірне вкладення.' }
+                    @{path=$paths[$i];name=$item.name;kind=$(if ($item.directory) {'directory'} else {'file'});sha256=$item.sha256}
+                })}
             }
             'ItemPath' {
                 if ($second -cnotmatch '\A(?:0|[1-9][0-9]{0,4})\z') { throw 'Невідоме вкладення.' }

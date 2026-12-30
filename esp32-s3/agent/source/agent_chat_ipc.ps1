@@ -1326,7 +1326,7 @@ function Test-ChatTransferName([string]$Name) {
     (Test-ChatAttachmentName $Name) -and $Name -notmatch '^(?:\.lf-|[^.]{1,6}~[0-9]+(?:\.|$))'
 }
 
-function Get-ChatReceivedItemPath($Message,[int]$Index) {
+function Get-ChatReceivedItemPath($Message,[int]$Index,[switch]$AllItems) {
     if ($Message.id -cnotmatch $chatUuid -or $Message.attachments -isnot [array] -or
         $Index -lt 0 -or $Index -ge $Message.attachments.Count) { return }
     try {
@@ -1348,13 +1348,21 @@ function Get-ChatReceivedItemPath($Message,[int]$Index) {
             } elseif ($actualParent -ine $folder -or !(Test-ChatSavedLeaf $item.name $leaf $item.directory)) { return }
             $parent = $actualParent
         }
-        $item = $Message.attachments[$Index]
-        Assert-AgentPlainPath $item.path
-        if ($item.directory) { if ([IO.Directory]::Exists($item.path)) { return $item.path } }
-        else {
-            $file = [IO.FileInfo]::new($item.path)
-            if ($file.Exists -and $file.Length -eq $item.size) { return $file.FullName }
+        # Validate the shared parent and collision names once for a Windows drag.
+        # Never return a partial list if any member disappeared.
+        $selected = if ($AllItems) { $Message.attachments } else { $Message.attachments[$Index] }
+        $resolved = foreach ($item in $selected) {
+            Assert-AgentPlainPath $item.path
+            if ($item.directory) {
+                if (![IO.Directory]::Exists($item.path)) { return }
+                $item.path
+            } else {
+                $file = [IO.FileInfo]::new($item.path)
+                if (!$file.Exists -or $file.Length -ne $item.size) { return }
+                $file.FullName
+            }
         }
+        $resolved
     } catch { return }
 }
 

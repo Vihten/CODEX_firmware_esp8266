@@ -1276,7 +1276,11 @@ namespace OfficeChat {
 
         public void SaveOnExit() {
             composerExit=true;
-            if (composerWindow==null) return;
+            if (composerWindow==null) {
+                // A tray-only AirDrop may still be committing its envelope.
+                composerTail.GetAwaiter().GetResult();
+                return;
+            }
             composerDebounce.Stop();
             if (composerLoaded && composerDirty && !composerCommitPending) {
                 string json=ComposerSnapshot();

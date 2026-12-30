@@ -50,7 +50,8 @@ namespace OfficeChat {
         readonly DispatcherTimer deskGrace=new DispatcherTimer {Interval=TimeSpan.FromSeconds(1)};
         int deskSeconds;
         Border deskCue;
-        string DeskFastFlag {get{return Path.Combine(Root,"airdrop-fast");}}
+        const int AirDropDelay=5;
+        bool FastAirDrop {get{return !File.Exists(Path.Combine(Root,"airdrop-confirm"));}}
         Border deskActions;
         StackPanel deskItems;
         string deskDelivery, deskRecipient, deskNotice;
@@ -85,8 +86,7 @@ namespace OfficeChat {
             deskGrace.Tick+=delegate {
                 if(!CanQuickSend()) {StopDeskGrace();UpdateDeskHeader();return;}
                 if(--deskSeconds>0) {UpdateDeskHeader();return;}
-                StopDeskGrace();
-                SendDeskDrop();
+                PublishDeskDrop(true);
             };
             composerWindow.Deactivated+=delegate {StopDeskGrace();UpdateDeskHeader();};
             composerWindow.PreviewKeyDown+=delegate(object sender,KeyEventArgs e) {
@@ -215,7 +215,7 @@ namespace OfficeChat {
             return drop!=null && drop.Quick && drop.Files!=null && drop.Targets.Count==1 &&
                 !drop.Sending && !deskPublishing && !composerBusy && !composeAnonymous && !composerExit && !stopping &&
                 showingMap && composerWindow.IsActive && composerWindow.IsVisible && composerWindow.WindowState!=WindowState.Minimized &&
-                TransferStatusFor(drop.To)=="ready" && ValidDeskTargets(drop) && File.Exists(DeskFastFlag);
+                TransferStatusFor(drop.To)=="ready" && ValidDeskTargets(drop) && FastAirDrop;
         }
 
         void StopDeskGrace() {
@@ -352,14 +352,14 @@ namespace OfficeChat {
         }
 
         async void BeginDeskDrop(ComposerSeat target,string[] paths,BitmapSource bitmap) {
-            if(!showingMap || composerExit || stopping || deskDrop!=null || deskPublishing ||
+            if(!showingMap || composerExit || stopping || edgePrompt!=null || deskDrop!=null || deskPublishing ||
                 (bitmap==null && (paths==null || paths.Length==0))) return;
             if(paths!=null && paths.Length>512) {composerStatus.Text="Оберіть до 512 вкладень за раз.";return;}
             if(composeAnonymous) {composerStatus.Text="AirDrop показує ваше ім’я. Спершу вимкніть анонімний режим.";return;}
             var drop=new DeskTransfer(this);
             if(target!=null) {
                 drop.To=target;
-                drop.Quick=TransferStatusFor(target)=="ready" && File.Exists(DeskFastFlag);
+                drop.Quick=TransferStatusFor(target)=="ready" && FastAirDrop;
             }
             deskOffline.IsChecked=false;
             ShowDeskCue(null);
@@ -376,7 +376,7 @@ namespace OfficeChat {
                 drop.Files=preview.items;
                 ShowDeskFiles(drop.Files,preview.sizes);
                 if(CanQuickSend()) {
-                    deskSeconds=3;
+                    deskSeconds=AirDropDelay;
                     deskGrace.Start();
                     deskCancel.Focus();
                 } else drop.Quick=false;
@@ -404,7 +404,25 @@ namespace OfficeChat {
                 String.IsNullOrEmpty(composerContextMark) && !composeAnonymous && !composeUrgent;
         }
 
-        async void SendDeskDrop() {
+        // Both the edge prompt and office map use the same pinned chat envelope.
+        async Task QueueDeskDrop(DeskTransfer drop,ComposerSeat[] offline,bool automatic) {
+            var json=new JavaScriptSerializer().Serialize(new {
+                text="",automatic=automatic,conversation_id=drop.To.Id,queue_offline=offline.Length>0,
+                offline_ids=offline.Select(t=>t.Id).ToArray(),
+                recipients=drop.Targets.Select(to=>new {id=to.Id,fingerprint=to.Pin,seat=to.Name}).ToArray(),
+                attachments=drop.Files.Select(f=>new {f.Path,f.Name,f.Kind}).ToArray()
+            });
+            var result=await ComposerWork(delegate {return Call("desk-drop",json);});
+            string id=Detail(result,"id");
+            if(String.IsNullOrEmpty(id)) throw new IOException("Перевірте надсилання в чаті.");
+            deskDelivery=id;
+            deskRecipient=drop.Targets.Count==1 ? drop.To.Name : "Отримувачів: "+drop.Targets.Count;
+            deskNotice=deskRecipient+" · у черзі";
+            deskNoticeUntil=DateTime.UtcNow.AddSeconds(10);
+        }
+
+        void SendDeskDrop() { PublishDeskDrop(false); }
+        async void PublishDeskDrop(bool automatic) {
             var drop=deskDrop;
             if(drop==null || drop.Files==null || drop.Sending || deskPublishing || composerExit || stopping ||
                !showingMap || composeAnonymous || !ValidDeskTargets(drop)) return;
@@ -422,19 +440,7 @@ namespace OfficeChat {
             bool follow=CanFollowDeskSend();
             string chat=null;
             try {
-                var json=new JavaScriptSerializer().Serialize(new {
-                    text="",conversation_id=drop.To.Id,queue_offline=offline.Length>0,
-                    offline_ids=offline.Select(t=>t.Id).ToArray(),
-                    recipients=drop.Targets.Select(to=>new {id=to.Id,fingerprint=to.Pin,seat=to.Name}).ToArray(),
-                    attachments=drop.Files.Select(f=>new {f.Path,f.Name,f.Kind}).ToArray()
-                });
-                var result=await ComposerWork(delegate {return Call("desk-drop",json);});
-                string id=Detail(result,"id");
-                if(String.IsNullOrEmpty(id)) throw new IOException("Перевірте надсилання в чаті.");
-                deskDelivery=id;
-                deskRecipient=drop.Targets.Count==1 ? drop.To.Name : "Отримувачів: "+drop.Targets.Count;
-                deskNotice=deskRecipient+" · у черзі";
-                deskNoticeUntil=DateTime.UtcNow.AddSeconds(10);
+                await QueueDeskDrop(drop,offline,automatic);
                 if(deskDrop==drop) {
                     deskDrop=null;
                     // Get-WpfConversationId files multi-peer messages under "all".

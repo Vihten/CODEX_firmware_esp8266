@@ -63,6 +63,8 @@ namespace OfficeChat {
 
         sealed class JournalEntry {
             public string Id, Sender, Text, RawText, File, Stamp, ConversationKey;
+            public string SenderId,SenderPin;
+            public bool AirDrop;
             // A reply carries the quoted message's id and a one-line "Name: snippet"; a forward names its author.
             public string QuoteId="", QuoteLine="", ForwardFrom="";
             public string[] States;
@@ -85,6 +87,10 @@ namespace OfficeChat {
                 Text = StripContext(Text,out QuoteId,out QuoteLine,out ForwardFrom);
                 // The real author stays hidden everywhere: name, avatar, and the chat a click opens.
                 if (Anonymous && !Yes(row,"outgoing")) { Sender = "Анонім"; ConversationKey = AnonThread; }
+                if(!Anonymous) {
+                    SenderId=Detail(row,"sender_id");SenderPin=Detail(row,"sender_fingerprint");
+                    AirDrop=Yes(row,"airdrop");
+                }
                 object fileName;
                 File = row.TryGetValue("attachment_name",out fileName) ? (fileName as string ?? "") : "";
                 States = JournalStrings(row,"status");
@@ -615,13 +621,14 @@ namespace OfficeChat {
                     if(row!=null) {
                         var msg=new JournalEntry(row);
                         if(String.IsNullOrEmpty(msg.Id)) return;
-                        if(inboxToast!=null && toastProgress!=null) {
-                            // A transfer's progress card gives way to the message it was carrying.
+                        bool side=TryShowReceipt(msg);
+                        if(inboxToast!=null && toastProgress!=null && (!side || progressToastId==msg.Id)) {
+                            // An unrelated transfer may still be in progress beside a receipt.
                             replacingToast=true;
                             try {inboxToast.Close();} finally {replacingToast=false;}
                         }
                         if(transfers.RemoveAll(t=>t.Id==msg.Id)>0) PaintIncomingTransfers();
-                        ShowInboxToast(msg);
+                        if(!side) ShowInboxToast(msg);
                         shownPending=msg.Id;
                         Call("InboxShown",msg.Id);
                         shownPending=null;

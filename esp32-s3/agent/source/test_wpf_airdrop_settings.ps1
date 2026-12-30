@@ -24,7 +24,11 @@ try {
     $speed=$items['AirDropSpeed']
     $rates=$speed.DropDownItems
     Assert-Setting ($rates['AirDropSpeed0'].Checked -and !(Get-ChildItem -LiteralPath $root -Force)) 'Opening created settings'
-    $markers=@{AirDropFast='airdrop-fast';AirDropDnd='airdrop-dnd';AirDropKnownOnly='airdrop-known-only'}
+    $fast=$items['AirDropFast']
+    Assert-Setting ($fast.Checked -and $fast.Text.Contains('5 с')) 'Fast countdown should default to five seconds'
+    $fast.PerformClick()
+    Assert-Setting (!$fast.Checked -and [IO.File]::Exists((Join-Path $root 'airdrop-confirm'))) 'Manual mode was not saved'
+    $markers=@{AirDropDnd='airdrop-dnd';AirDropKnownOnly='airdrop-known-only'}
     foreach($key in $markers.Keys){
         $toggle=$items[$key]
         Assert-Setting ($toggle -and !$toggle.Checked) "Wrong default for $key"
@@ -42,9 +46,9 @@ try {
     }
     Assert-Setting (@(Get-ChildItem -LiteralPath $root -Force).Count -eq 4) 'Unexpected files or missing toggles'
     [IO.File]::WriteAllText($path,'27')
-    [IO.File]::Delete((Join-Path $root 'airdrop-fast'))
+    [IO.File]::Delete((Join-Path $root 'airdrop-confirm'))
     Refresh-Menu
-    Assert-Setting (!$items['AirDropFast'].Checked -and $speed.Text.Contains('27 МіБ/с')) 'Stale settings after external change'
+    Assert-Setting ($items['AirDropFast'].Checked -and $speed.Text.Contains('27 МіБ/с')) 'Stale settings after external change'
     foreach($key in 'AirDropKnownOnly','AirDropDnd'){
         $items[$key].PerformClick()
         Assert-Setting (!$items[$key].Checked -and ![IO.File]::Exists((Join-Path $root $markers[$key]))) "Did not disable $key"

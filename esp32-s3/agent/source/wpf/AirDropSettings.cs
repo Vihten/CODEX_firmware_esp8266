@@ -16,15 +16,15 @@ namespace OfficeChat {
             };
         }
 
-        void AirDropFlag(Forms.ToolStripMenuItem menu,string name,string label,string hint,string marker) {
+        void AirDropFlag(Forms.ToolStripMenuItem menu,string name,string label,string hint,string marker,bool defaultOn=false) {
             var item=new Forms.ToolStripMenuItem(label) {
                 Name=name,ToolTipText=hint,AccessibleDescription=hint,Padding=menu.Padding
             };
             string path=Path.Combine(Root,marker);
-            Action refresh=delegate {item.Checked=File.Exists(path);};
+            Action refresh=delegate {item.Checked=defaultOn!=File.Exists(path);};
             item.Click+=delegate {
                 Guard(delegate {
-                    if(item.Checked) File.Delete(path);
+                    if(item.Checked!=defaultOn) File.Delete(path);
                     else WriteBoardSetting(path,"1");
                 });
                 refresh();
@@ -38,8 +38,8 @@ namespace OfficeChat {
             var menu=TrayItem("AirDropSettings","AirDrop",MaterialIcons.Attach);
             items.Add(menu);
             StyleAirDropMenu(menu);
-            AirDropFlag(menu,"AirDropFast","Швидке надсилання через 3 с",
-                "Після перетягування на готовий ПК файл надішлеться автоматично. Esc скасовує надсилання.","airdrop-fast");
+            AirDropFlag(menu,"AirDropFast","Швидке надсилання через "+AirDropDelay+" с",
+                "Після перетягування на готовий ПК файл надішлеться автоматично. Esc скасовує надсилання.","airdrop-confirm",true);
             AirDropFlag(menu,"AirDropDnd","Не приймати файли",
                 "Призупинити вхідні передачі файлів. Повідомлення надходитимуть.","airdrop-dnd");
             AirDropFlag(menu,"AirDropKnownOnly","Лише довірені ПК",

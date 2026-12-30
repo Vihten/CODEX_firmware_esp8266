@@ -7,7 +7,6 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
@@ -42,6 +41,7 @@ namespace OfficeChat {
         sealed class EdgeRoster {
             public long Until;
             public OfficePlace Self;
+            public EdgePeer OwnProfile;
             public readonly List<EdgePeer> Trusted=new List<EdgePeer>();
             public readonly List<EdgePeer> Peers=new List<EdgePeer>();
             public OfficePlace DeskAt(int x,int y) {
@@ -76,7 +76,7 @@ namespace OfficeChat {
                 if(edgeEnabled) File.WriteAllText(EdgeFlag,"1"); else File.Delete(EdgeFlag);
                 edgeEnabled=!edgeEnabled;
                 item.Text=label();
-                if(!edgeEnabled) HideDropEdges(); else RefreshEdgeRoster();
+                if(!edgeEnabled) {HideDropEdges();CloseReceipts();} else RefreshEdgeRoster();
             });
         }
 
@@ -111,7 +111,14 @@ namespace OfficeChat {
                 var row=rows.FirstOrDefault(r=>Detail(r,"name")==place.Name);
                 if(row==null) continue;
                 string id=Detail(row,"id"),pin=Detail(row,"fingerprint");
-                if(id==self) {if(uniqueSelf) roster.Self=place;continue;}
+                if(id==self) {
+                    if(uniqueSelf) {
+                        roster.Self=place;
+                        roster.OwnProfile=new EdgePeer {Color=Detail(row,"color"),Style=Detail(row,"avatar_style"),
+                            Palette=Detail(row,"avatar_palette")};
+                    }
+                    continue;
+                }
                 if(!IsPeerId(id) || !ValidComposerIdentity(id,pin) || !ComposerFlag(row,"enabled")) continue;
                 string status=Detail(row,"transfer_status");
                 if(status!="ready" && status!="unknown" && status!="offline" && status!="blocked") continue;
@@ -138,7 +145,7 @@ namespace OfficeChat {
                 // Only Windows drag events carrying FileDrop can open the picker.
                 bool down=GetAsyncKeyState(Forms.SystemInformation.MouseButtonsSwapped ? 2 : 1)<0;
                 if(!down) waitForEdgeRelease=false;
-                if(!down || waitForEdgeRelease || deskDrop!=null || deskPublishing) {
+                if(!down || waitForEdgeRelease || journalDragging || edgePrompt!=null || deskDrop!=null || deskPublishing) {
                     if(edgeHeld || edgePress.HasValue) HideDropEdges();
                     return;
                 }
@@ -203,17 +210,17 @@ namespace OfficeChat {
 
         void PlaceDropEdges(PixelRect screen,PixelPoint p) {
             double scale=EdgeScale(p);
-            if(edgeShelf!=null && edgeShelf.Expanded && edgeShelf.Area.Contains(p) && edgeShelf.Scale==scale) return;
-            // Keep the active drop area when moving inwards, but always re-evaluate
-            // a slide along the perimeter from a side to a corner or back.
-            if(edgeSide!=null && edgeSide.Expanded && edgeSide.Area.Contains(p) && edgeSide.Scale==scale &&
-               p.X>screen.Left && p.X<screen.Right-1 && p.Y>screen.Top && p.Y<screen.Bottom-1) return;
-            if(edgeShelf!=null && edgeShelf.Expanded) edgeShelf.Hide();
+            // Keep the active drop area when moving inwards, but re-evaluate
+            // perimeter pixels even if a compact picker overlaps a corner.
+            if(p.X>screen.Left && p.X<screen.Right-1 && p.Y>screen.Top && p.Y<screen.Bottom-1) {
+                if(edgeShelf!=null && edgeShelf.Expanded && edgeShelf.Area.Contains(p) && edgeShelf.Scale==scale) return;
+                if(edgeSide!=null && edgeSide.Expanded && edgeSide.Area.Contains(p) && edgeSide.Scale==scale) return;
+            }
             var zone=AirDropZone.Find(edgeScreens ?? new[]{screen},screen,p,scale,dragRoster.Peers.Count);
             if(zone!=null && zone.Shelf) {
                 if(edgeSide!=null) edgeSide.Hide();
                 if(edgeShelf==null) edgeShelf=new EdgeSurface(this,true);
-                edgeShelf.Place(zone.Bounds,p,0,-1,null,scale);
+                edgeShelf.Place(zone.Bounds,p,0,zone.Y,null,scale);
                 return;
             }
             if(edgeShelf!=null) edgeShelf.Hide();
@@ -223,7 +230,7 @@ namespace OfficeChat {
                 return;
             }
             if(edgeSide==null) edgeSide=new EdgeSurface(this,false);
-            edgeSide.Place(zone.Bounds,p,zone.X,zone.Y,peer,scale);
+            edgeSide.Place(zone.Bounds,p,zone.X,zone.Y,peer,scale,zone.Rail);
         }
 
         // Freeze tile positions during a drag, never the recipient's eligibility.
@@ -233,29 +240,33 @@ namespace OfficeChat {
         }
 
         void ReceiveEdgeDrop(EdgePeer peer,string[] paths,OfficePlace origin) {
-            if(stopping || composerExit || deskDrop!=null || deskPublishing || !edgeEnabled) return;
+            if(stopping || composerExit || edgePrompt!=null || deskDrop!=null || deskPublishing || !edgeEnabled) return;
             if(!CurrentEdgePeer(peer) || (origin!=null && edgeRoster.Self!=origin)) {
                 tray.ShowBalloonTip(3500,"AirDrop","Стіл недоступний. Перевірте отримувача в кабінеті.",Forms.ToolTipIcon.Warning);
                 return;
             }
-            if(!showingMap) mapReturnConversation=ConversationId ?? "";
-            OpenOfficeMap();
-            PrepareDeskDrop(peer.Seat,paths);
+            edgePrompt=new EdgePrompt(this,peer,origin);
+            edgePrompt.Open(paths);
         }
 
-        // One small non-activating input surface per target. Visuals do not enlarge the drop zone.
+        // Only the one-pixel rail and the small moving patch have nonzero alpha.
         sealed class EdgeSurface {
             readonly ChatApp app;
             readonly bool shelf;
             readonly Window window;
             readonly Grid root;
-            readonly Border panel;
-            readonly UniformGrid slots;
+            readonly Border panel,rail;
+            readonly TranslateTransform patch=new TranslateTransform();
+            PixelRect track;
+            PixelPoint pointer;
+            readonly Grid slots;
+            bool narrow,compact;
+            readonly ShelfExit retreat=new ShelfExit();
             readonly EdgeWave.Shelf band;
+            EdgeWave.ShelfBackdrop backdrop;
             readonly Border grip;
             readonly TranslateTransform slide=new TranslateTransform();
             readonly List<Border> tiles=new List<Border>();
-            readonly Dictionary<Border,AvatarView> avatars=new Dictionary<Border,AvatarView>();
             readonly IntPtr handle;
             EdgePeer target;
             EdgeWave wave;
@@ -267,23 +278,33 @@ namespace OfficeChat {
             public bool Expanded;
             public double Scale {get;private set;}
 
-            public EdgeSurface(ChatApp owner,bool top) {
-                app=owner; shelf=top;
+            public EdgeSurface(ChatApp owner,bool picker) {
+                app=owner; shelf=picker;
                 root=new Grid {ClipToBounds=true,AllowDrop=true};
-                if(top) {
-                    slots=new UniformGrid {Rows=1,Margin=new Thickness(5,5,5,12)};
+                if(picker) {
+                    slots=new Grid {Margin=new Thickness(6,0,6,0),VerticalAlignment=VerticalAlignment.Bottom};
                     var content=new Grid();
                     content.Children.Add(band=new EdgeWave.Shelf());
                     content.Children.Add(slots);
                     content.Children.Add(grip=new Border {HorizontalAlignment=HorizontalAlignment.Center,
-                        VerticalAlignment=VerticalAlignment.Bottom,Height=4,Width=48,CornerRadius=new CornerRadius(2),
+                        VerticalAlignment=VerticalAlignment.Top,Height=4,Width=48,CornerRadius=new CornerRadius(2),
                         Background=SystemParameters.HighContrast ? SystemColors.WindowTextBrush : Brushes.White,
-                        Margin=new Thickness(0,0,0,5),IsHitTestVisible=false});
-                    panel=new Border {Background=Brushes.Transparent,BorderThickness=new Thickness(1),
+                        Margin=new Thickness(0,5,0,0),IsHitTestVisible=false});
+                    panel=new Border {Background=Brushes.Transparent,
                         Child=content,RenderTransform=slide};
-                } else panel=new Border {Background=new SolidColorBrush(Color.FromArgb(1,0,0,0))};
+                } else {
+                    // One WPF drop target. Crossing between these two shapes
+                    // must not generate a synthetic DragLeave/DragEnter pair.
+                    var hit=new SolidColorBrush(Color.FromArgb(1,0,0,0));
+                    root.Background=Brushes.Transparent;
+                    rail=new Border {Background=hit,IsHitTestVisible=false,
+                        HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Top};
+                    root.Children.Add(rail);
+                    panel=new Border {Background=hit,IsHitTestVisible=false,RenderTransform=patch,
+                        HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Top};
+                }
                 root.Children.Add(panel);
-                window=new Window {Title=top ? "AirDrop · Кабінет" : "AirDrop · Сусід",Content=root,
+                window=new Window {Title=picker ? "AirDrop · Лінза" : "AirDrop · Сусід",Content=root,
                     WindowStyle=WindowStyle.None,ResizeMode=ResizeMode.NoResize,WindowStartupLocation=WindowStartupLocation.Manual,
                     ShowInTaskbar=false,ShowActivated=false,Focusable=false,Topmost=true,AllowsTransparency=true,
                     Background=Brushes.Transparent,UseLayoutRounding=true,AllowDrop=true,
@@ -297,80 +318,139 @@ namespace OfficeChat {
                 TaskShell.SetWindowLong(handle,-20,TaskShell.GetWindowLong(handle,-20)|0x08000080);
             }
 
-            void Fill(IEnumerable<EdgePeer> peers) {
+            void Fill() {
                 selected=null;
-                avatars.Clear();tiles.Clear();slots.Children.Clear();
-                foreach(var peer in peers) {
-                    var view=app.MakeBareFigure(43);
-                    app.PaintAvatar(view,peer.Seat.Name,peer.Color,peer.Style,peer.Palette);
-                    var row=new StackPanel {VerticalAlignment=VerticalAlignment.Center,IsHitTestVisible=false};
-                    row.Children.Add(view.Root);
-                    row.Children.Add(new TextBlock {Text=peer.Seat.Name,TextAlignment=TextAlignment.Center,
-                        FontSize=13,FontWeight=FontWeights.SemiBold,Margin=new Thickness(0,3,0,0),
-                        TextTrimming=TextTrimming.CharacterEllipsis});
+                band.Reset(narrow,compact);
+                tiles.Clear();slots.Children.Clear();
+                slots.ColumnDefinitions.Clear();slots.RowDefinitions.Clear();
+                slots.Height=compact ? 80 : narrow ? 216 : 166;
+                int columns=compact ? frozen.Peers.Count : narrow ? 12 : OfficeLayout.Length;
+                for(int i=0;i<columns;i++) slots.ColumnDefinitions.Add(new ColumnDefinition());
+                slots.RowDefinitions.Add(new RowDefinition());
+                if(narrow) slots.RowDefinitions.Add(new RowDefinition());
+                for(int i=0;i<OfficeLayout.Length;i++) {
+                    var place=OfficeLayout[i];
+                    var peer=frozen.Peers.FirstOrDefault(p=>p.Place==place);
+                    if(compact && peer==null) continue;
+                    bool self=place==frozen.Self;
                     var tile=new Border {Tag=peer,Background=Brushes.Transparent,
-                        BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(12),Margin=new Thickness(3,1,3,1),Child=row};
-                    TextBlock.SetForeground(tile,SystemParameters.HighContrast ? SystemColors.WindowTextBrush : Brushes.White);
-                    AutomationProperties.SetName(tile,peer.Seat.Name);
-                    avatars.Add(tile,view);
-                    tiles.Add(tile);slots.Children.Add(tile);
+                        IsEnabled=peer!=null,IsHitTestVisible=peer!=null};
+                    AutomationProperties.SetName(tile,place.Name);
+                    // Stagger two rows on a short exposed span, preserving the office order.
+                    if(narrow) {
+                        int span=i%2==1 ? 4 : 3;
+                        Grid.SetRow(tile,i%2==1 ? 0 : 1);
+                        Grid.SetColumn(tile,(i/2)*span);
+                        Grid.SetColumnSpan(tile,span);
+                    } else Grid.SetColumn(tile,compact ? tiles.Count : i);
+                    var profile=peer ?? (self ? frozen.OwnProfile : frozen.Trusted.FirstOrDefault(p=>p.Place==place));
+                    var view=app.MakeBareFigure(compact ? 29 : 36);
+                    app.PaintAvatar(view,place.Name,profile==null ? "#70ACD2" : profile.Color,
+                        profile==null ? "" : profile.Style,profile==null ? "" : profile.Palette);
+                    band.Add(tile,view.Root,place.Name,self);
+                    slots.Children.Add(tile);
+                    if(peer!=null) tiles.Add(tile);
                 }
-                band.Select(-1,tiles.Count);
             }
 
-            public void Place(PixelRect bounds,PixelPoint point,int dx,int dy,EdgePeer peer,double scale) {
+            void Track(PixelPoint p) {
+                pointer=p;
+                if(track.IsEmpty) return;
+                // Input tracks the physical cursor immediately. Only light has inertia.
+                if(directionX!=0) {
+                    Area.Y=Math.Max(track.Top,Math.Min(track.Bottom-Area.Height,p.Y-Area.Height/2));
+                    patch.Y=(Area.Top-screen.Top)/Scale;
+                } else {
+                    Area.X=Math.Max(track.Left,Math.Min(track.Right-Area.Width,p.X-Area.Width/2));
+                    patch.X=(Area.Left-screen.Left)/Scale;
+                }
+                if(selected!=null && wave!=null) wave.Follow(p);
+            }
+
+            public void Place(PixelRect bounds,PixelPoint point,int dx,int dy,EdgePeer peer,double scale,
+                PixelRect strip=default(PixelRect)) {
                 if(window.IsVisible && screen==bounds && target==peer && frozen==app.dragRoster && Scale==scale &&
-                    (shelf || Area.Contains(point))) return;
+                   directionX==dx && directionY==dy && track==strip) {
+                    if(!shelf) Track(point);
+                    return;
+                }
                 if(window.IsVisible) Hide();
                 screen=bounds;target=peer;frozen=app.dragRoster;
                 directionX=dx;directionY=dy;
-                if(shelf) {Fill(frozen.Peers);grip.Visibility=Visibility.Visible;}
+                narrow=shelf && AirDropZone.TwoRows(bounds,scale);
+                compact=shelf && !narrow && !AirDropZone.OneRow(bounds,scale);
+                if(shelf) {retreat.Clear();Fill();grip.Visibility=Visibility.Visible;}
                 else {
                     panel.Tag=peer;
                     AutomationProperties.SetName(panel,peer.Seat.Name);
                 }
                 Scale=scale;
-                int width=Math.Min(bounds.Width,(int)((shelf ? 14+Math.Max(2,frozen.Peers.Count)*100 : 116)*scale));
-                int height=Math.Min(bounds.Height,(int)((shelf ? 100 : 94)*scale));
+                int width=Math.Min(bounds.Width,(int)((shelf ? AirDropZone.PickerWidth(bounds,scale,frozen.Peers.Count) : 116)*scale));
+                int height=Math.Min(bounds.Height,(int)((shelf ? compact ? 100 : narrow ? 248 : 186 : 94)*scale));
                 int left=shelf ? bounds.Left+(bounds.Width-width)/2 :
                     dx<0 ? bounds.Left : dx>0 ? bounds.Right-width :
                     Math.Max(bounds.Left,Math.Min(bounds.Right-width,point.X-width/2));
-                int top=shelf || dy<0 ? bounds.Top : dy>0 ? bounds.Bottom-height :
+                int top=dy<0 ? bounds.Top : dy>0 ? bounds.Bottom-height :
                     Math.Max(bounds.Top,Math.Min(bounds.Bottom-height,point.Y-height/2));
+                if(!strip.IsEmpty) {
+                    if(dx!=0) height=Math.Min(height,strip.Height);
+                    else width=Math.Min(width,strip.Width);
+                }
                 Area=new PixelRect(left,top,width,height);
                 // The handle peeks out; the rest of the transparent area passes through.
                 slide.BeginAnimation(TranslateTransform.YProperty,null);
-                slide.Y=shelf ? -height/scale+13 : 0;
-                root.Background=null;
+                slide.Y=shelf ? height/scale-13 : 0;
+                track=strip;
+                if(shelf) root.Background=null;
+                else {
+                    panel.Opacity=strip.IsEmpty ? 1 : 0;
+                    panel.Width=width/scale;panel.Height=height/scale;
+                    patch.X=patch.Y=0;
+                    rail.Visibility=strip.IsEmpty ? Visibility.Collapsed : Visibility.Visible;
+                    if(!strip.IsEmpty) {
+                        if(dx!=0) {top=bounds.Top;height=bounds.Height;}
+                        else {left=bounds.Left;width=bounds.Width;}
+                        rail.Width=strip.Width/scale;rail.Height=strip.Height/scale;
+                        rail.Margin=new Thickness((strip.X-left)/scale,(strip.Y-top)/scale,0,0);
+                    }
+                    Track(point);
+                }
                 window.Show();
                 TaskShell.SetWindowPos(handle,new IntPtr(-1),left,top,width,height,0x0010);
                 window.UpdateLayout();
-                if(shelf) slide.Y=-Math.Max(0,panel.ActualHeight-13);
+                if(shelf) slide.Y=Math.Max(0,panel.ActualHeight-13);
             }
 
             void Expand() {
                 if(Expanded) return;
                 Expanded=true;
                 if(!shelf) return;
-                root.Background=new SolidColorBrush(Color.FromArgb(1,0,0,0));
+                root.Background=Brushes.Transparent;
                 grip.Visibility=Visibility.Hidden;
+                if(!SystemParameters.HighContrast && backdrop==null) backdrop=new EdgeWave.ShelfBackdrop();
+                band.Expand(!SystemParameters.HighContrast && backdrop.Open(handle,screen,Area,Scale,band.Baseline) ? backdrop : null);
                 double from=slide.Y;
                 slide.Y=0;
                 if(Motion.Enabled) slide.BeginAnimation(TranslateTransform.YProperty,
-                    new DoubleAnimation(from,0,TimeSpan.FromMilliseconds(Motion.Emphasis)) {
-                        EasingFunction=new CubicEase {EasingMode=EasingMode.EaseOut},FillBehavior=FillBehavior.Stop});
+                    EdgeMotion.Ease(from,0,260));
             }
 
             void Highlight(Border tile) {
                 if(tile==selected) return;
                 if(!shelf) {
                     if(tile==null) {
+                        if(!track.IsEmpty) panel.Opacity=0;
                         if(wave!=null) wave.Dismiss();
                     } else {
                         var peer=target;
                         if(wave==null) wave=new EdgeWave();
                         if(peer==null || peer!=target) return;
-                        bool shown=wave.Show(handle,screen,Area,directionX,directionY,Scale,peer.Seat.Name);
+                        var anchor=Area;
+                        if(!track.IsEmpty) {
+                            if(directionX!=0) anchor.Y=pointer.Y-anchor.Height/2;
+                            else anchor.X=pointer.X-anchor.Width/2;
+                        }
+                        bool shown=wave.Show(handle,screen,anchor,directionX,directionY,Scale,peer.Seat.Name);
                         if(!shown || !window.IsVisible || target!=peer || !app.CurrentEdgePeer(peer)) {
                             // Never leave an invisible expanded target over Explorer.
                             wave.Dismiss();
@@ -378,21 +458,11 @@ namespace OfficeChat {
                             return;
                         }
                     }
+                    if(tile!=null) panel.Opacity=1;
                     selected=tile;
                     return;
                 }
-                if(SystemParameters.HighContrast) {
-                    if(selected!=null) {
-                        selected.Background=Brushes.Transparent;
-                        TextBlock.SetForeground(selected,SystemColors.WindowTextBrush);
-                    }
-                    if(tile!=null) {
-                        tile.Background=SystemColors.HighlightBrush;
-                        TextBlock.SetForeground(tile,SystemColors.HighlightTextBrush);
-                    }
-                }
-                band.Select(tiles.IndexOf(tile),tiles.Count);
-                app.ShowDeskCue(tile==null ? null : avatars[tile]);
+                band.Select(tiles.IndexOf(tile),tile);
                 selected=tile;
             }
 
@@ -404,9 +474,18 @@ namespace OfficeChat {
                 var screens=app.edgeScreens ?? new[]{screen};
                 var bounds=screens.FirstOrDefault(b=>b.Contains(p));
                 if(bounds.IsEmpty) return false;
-                if(p.X>bounds.Left && p.X<bounds.Right-1 && p.Y>bounds.Top && p.Y<bounds.Bottom-1) return true;
+                if(p.X>bounds.Left && p.X<bounds.Right-1 && p.Y>bounds.Top && p.Y<bounds.Bottom-1) {
+                    if(!Area.Contains(p)) return false;
+                    if(!track.IsEmpty && selected!=null) wave.Follow(p);
+                    return true;
+                }
+                if(!track.IsEmpty) {
+                    if(!track.Contains(p)) return false;
+                    Track(p);
+                    return true;
+                }
                 var zone=AirDropZone.Find(screens,bounds,p,Scale,frozen.Peers.Count);
-                return zone!=null && !zone.Shelf && zone.X==directionX && zone.Y==directionY;
+                return zone!=null && zone.Shelf==shelf && zone.X==directionX && zone.Y==directionY && zone.Bounds==screen;
             }
 
             Border Hit(DragEventArgs e) {
@@ -417,9 +496,20 @@ namespace OfficeChat {
                    (e.AllowedEffects&DragDropEffects.Copy)==0 || !e.Data.GetDataPresent(DataFormats.FileDrop) ||
                    frozen!=roster || target!=peer) return null;
                 Expand();
-                // Only the original input rectangle accepts a single-peer drop.
-                var tile=shelf ? tiles.FirstOrDefault(t=>new Rect(t.RenderSize).Contains(e.GetPosition(t))) :
-                    InsideTarget(e.GetPosition(root)) ? panel : null;
+                // The glow outside the input patch never accepts a drop.
+                if(shelf) {
+                    // A moving row cannot become a drop target before it reaches its slot.
+                    if(slide.Y>.01 || !InsideTarget(e.GetPosition(root))) return null;
+                    var at=e.GetPosition(band);
+                    foreach(var cell in tiles) {
+                        var p=e.GetPosition(cell);
+                        if(p.X<0 || p.X>=cell.ActualWidth || p.Y>=cell.ActualHeight) continue;
+                        if(p.Y<0 && !(selected==cell && Grid.GetRow(cell)==0)) continue;
+                        return band.Contains(at,cell) && app.CurrentEdgePeer((EdgePeer)cell.Tag) ? cell : null;
+                    }
+                    return null;
+                }
+                var tile=InsideTarget(e.GetPosition(root)) ? panel : null;
                 return tile!=null && app.CurrentEdgePeer((EdgePeer)tile.Tag) ? tile : null;
             }
             void Over(object sender,DragEventArgs e) {
@@ -449,6 +539,8 @@ namespace OfficeChat {
                 finally {app.HideDropEdges();}
             }
             public void Hide() {
+                if(shelf && Expanded && window.IsVisible && !app.stopping) retreat.Play(root,Area,Scale);
+                if(backdrop!=null && Expanded) backdrop.Dismiss(app.stopping);
                 if(window.IsVisible) window.Hide();
                 Expanded=false;frozen=null;target=null;
                 Highlight(null);

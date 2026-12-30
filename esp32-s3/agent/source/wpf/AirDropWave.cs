@@ -14,7 +14,7 @@ namespace OfficeChat {
             protected const double Tau=2*Math.PI;
             protected double phase=.108;
             readonly Stopwatch clock=new Stopwatch();
-            double lastTick;
+            double lastTick,startPhase;
             protected DropLight() {
                 IsHitTestVisible=false;
                 ClipToBounds=true;
@@ -22,7 +22,7 @@ namespace OfficeChat {
             }
             protected void Start() {
                 if(!Motion.Enabled || !IsVisible || clock.IsRunning) return;
-                lastTick=0;
+                lastTick=0;startPhase=phase;
                 clock.Restart();
                 CompositionTarget.Rendering+=Tick;
             }
@@ -31,27 +31,32 @@ namespace OfficeChat {
                 clock.Stop();
                 CompositionTarget.Rendering-=Tick;
             }
+            protected virtual double MinimumFrame {get {return .015;}}
+            protected virtual void Frame() {}
             void Tick(object sender,EventArgs args) {
                 double now=clock.Elapsed.TotalSeconds;
-                if(now-lastTick<.015) return;
-                if(!Motion.Enabled) {Stop();return;}
+                if(now-lastTick<MinimumFrame) return;
+                if(!Motion.Enabled) {Stop();Frame();InvalidateVisual();return;}
                 lastTick=now;
-                phase=(.108+now/4)%1;
+                phase=(startPhase+now/5.5)%1;
+                Frame();
                 InvalidateVisual();
             }
         }
 
         // Light can extend past the OLE target. This layer is never a target
         // itself, never activates, and sits immediately behind the input HWND.
-        sealed class EdgeWave : DropLight {
+        sealed partial class EdgeWave : DropLight {
             const int Depth=240, Length=512;
             readonly Window layer;
             readonly IntPtr hwnd;
             FormattedText name;
             MatrixTransform axis;
-            Point textOrigin;
+            Point textOrigin,receiptCenter;
             double crest;
-            bool contrast,diagonal;
+            bool contrast,diagonal,incoming;
+            int generation;
+            double travelX,travelY;
 
             public EdgeWave() {
                 layer=new Window {
@@ -65,12 +70,17 @@ namespace OfficeChat {
                 hwnd=new WindowInteropHelper(layer).EnsureHandle();
             }
 
-            public bool Show(IntPtr input,PixelRect screen,PixelRect hit,int dx,int dy,double scale,string recipient) {
+            public bool Show(IntPtr input,PixelRect screen,PixelRect hit,int dx,int dy,double scale,string recipient,bool arrival=false) {
                 if((TaskShell.GetWindowLong(hwnd,-20)&0x080000A0)!=0x080000A0) return false;
                 bool side=dx!=0;
+                bool resume=layer.IsVisible && travelX==dx*48 && travelY==dy*48;
+                generation++;
+                incoming=arrival;
+                travelX=dx*48;travelY=dy*48;
                 diagonal=side && dy!=0;
-                int w=Math.Min(screen.Width,(int)((diagonal ? 280 : side ? Depth : Length)*scale));
-                int h=Math.Min(screen.Height,(int)((diagonal ? 280 : side ? Length : Depth)*scale));
+                wall=!incoming && !diagonal;
+                int w=wall && !side ? screen.Width : Math.Min(screen.Width,(int)((diagonal ? 280 : side ? Depth : Length)*scale));
+                int h=wall && side ? screen.Height : Math.Min(screen.Height,(int)((diagonal ? 280 : side ? Length : Depth)*scale));
                 int cx=hit.X+hit.Width/2, cy=hit.Y+hit.Height/2;
                 int x=side ? (dx<0 ? screen.Left : screen.Right-w) :
                     Math.Max(screen.Left,Math.Min(screen.Right-w,cx-w/2));
@@ -93,13 +103,17 @@ namespace OfficeChat {
                     mid=new Point((cx-x)/scale,(cy-y)/scale);
                     crest=125;
                 } else {
-                    axis=new MatrixTransform(side ? new Matrix(-dx,0,0,1,dx>0 ? w/scale : 0,center) :
-                        new Matrix(0,-dy,1,0,center,dy>0 ? h/scale : 0));
+                    double origin=wall ? 0 : center;
+                    axis=new MatrixTransform(side ? new Matrix(-dx,0,0,1,dx>0 ? w/scale : 0,origin) :
+                        new Matrix(0,-dy,1,0,origin,dy>0 ? h/scale : 0));
                     mid=axis.Transform(new Point(side ? inset+name.Width/2 : inset+name.Height/2,0));
                 }
                 textOrigin=new Point(Math.Round(mid.X-name.Width/2),Math.Round(mid.Y-name.Height/2));
-                Stop();
-                phase=.108;
+                receiptCenter=new Point((cx-x)/scale,(cy-y)/scale+33);
+                if(wall) InitWall(side,side ? y : x,side ? h : w,scale,center);
+                if(incoming) crest=diagonal ? 193 : side ? 164 : 150;
+                if(!resume) {Stop();phase=.108;}
+                EdgeMotion.Move(this,travelX,travelY,true,!resume,235);
                 InvalidateVisual();
                 layer.Show();
                 if(!TaskShell.SetWindowPos(hwnd,input,x,y,w,h,0x0010)) {
@@ -110,9 +124,14 @@ namespace OfficeChat {
                 return layer.IsVisible;
             }
 
-            public void Dismiss() {
+            public void Dismiss(bool release=false,bool immediate=false) {
                 Stop();
-                if(layer.IsVisible) layer.Hide();
+                int ticket=++generation;
+                if(immediate || !layer.IsVisible) {if(release) layer.Close();else layer.Hide();return;}
+                EdgeMotion.Move(this,travelX,travelY,false,false,175,delegate {
+                    if(ticket!=generation) return;
+                    if(release) layer.Close(); else layer.Hide();
+                });
             }
             // Brushes, pens and particle seeds are shared across frames. Fade
             // both ends of the ribbon so the layer never has a rectangular seam.
@@ -133,6 +152,8 @@ namespace OfficeChat {
                 for(int i=0;i<colors.Length;i++) brush.GradientStops.Add(new GradientStop(Rgba(colors[i]),at[i]));
                 return Freeze(brush);
             }
+            static readonly Brush captionShade=Freeze(new RadialGradientBrush(Rgba(0xe0031835),Rgba(0x00031835)) {
+                GradientStops={new GradientStop(Rgba(0xb8031835),.55)}});
             static readonly Brush back=Halo(0xfa031734), azure=Halo(0xab006bff), mist=Halo(0xb000ddff),
                 hot=Halo(0xe0b0fbff), shade=Halo(0xe300214a), shine=Halo(0x8800eaff),
                 body=Along(0x282da6ff,0x4200cfff,0x890053bf),
@@ -165,83 +186,9 @@ namespace OfficeChat {
                 }
             }
 
-            // One continuous ribbon behind the picker. The existing avatar
-            // cells still own hit testing. Gaps do not accept drops.
-            public sealed class Shelf : DropLight {
-                static readonly Brush glass=Freeze(new LinearGradientBrush(Rgba(0xef094c79),Rgba(0xf202203e),90));
-                static readonly Brush ice=Halo(0xffbdfaff);
-                static readonly Pen seam=Freeze(new Pen(new SolidColorBrush(Rgba(0xe07defff)),1.4));
-                static readonly Pen ripple=Freeze(new Pen(new SolidColorBrush(Rgba(0x722acbff)),.85));
-                static readonly Pen line=Freeze(new Pen(new SolidColorBrush(Rgba(0x75d6ffff)),.85));
-                int index=-1, count;
-                public void Select(int slot,int total) {
-                    index=slot;
-                    count=total;
-                    if(index<0) Stop();
-                    else Start();
-                    InvalidateVisual();
-                }
-
-                protected override void OnRender(DrawingContext dc) {
-                    double w=ActualWidth,h=ActualHeight;
-                    if(w<32 || h<24) return;
-                    if(SystemParameters.HighContrast) {
-                        dc.DrawRectangle(SystemColors.WindowBrush,null,new Rect(RenderSize));
-                        return;
-                    }
-                    bool active=index>=0 && count>0;
-                    double pitch=(w-10)/Math.Max(1,count);
-                    double cx=active ? 5+pitch*(index+.5) : w/2;
-                    double t=active ? phase*Tau : 0;
-                    var band=new Rect(0,-14,w,h+13);
-                    dc.DrawRoundedRectangle(glass,line,band,16,16);
-                    dc.PushClip(new RectangleGeometry(band,16,16));
-                    // Keep names on an unbroken dark field. The light pools
-                    // above the text and gathers along the lower rim.
-                    for(int i=0;i<count;i++) {
-                        var p=new Point(5+pitch*(i+.5),h*.34);
-                        if(i==index) {
-                            dc.DrawEllipse(azure,null,p,pitch*.92,61);
-                            dc.DrawEllipse(mist,null,p,pitch*.63,43);
-                        }
-                        dc.DrawEllipse(i==index ? ice : hot,null,p,36,33);
-                    }
-                    dc.DrawEllipse(shine,null,new Point(cx,h),active ? 99 : w*.65,17);
-                    for(int j=0;j<5;j++) {
-                        var path=new StreamGeometry();
-                        using(var ctx=path.Open()) {
-                            for(int x=0;x<=w+3;x+=3) {
-                                double d=x-cx;
-                                double lift=active ? Math.Exp(-d*d/2200) : 0;
-                                double y=h-3-j*1.1+1.7*Math.Sin(x*.037+j+t)-
-                                    (6+2*Math.Sin(t+j*.64))*lift+1.2*Math.Cos(.061*d-j*.5-t);
-                                if(x==0) ctx.BeginFigure(new Point(0,y),false,false);
-                                else ctx.LineTo(new Point(x,y),true,true);
-                            }
-                        }
-                        path.Freeze();
-                        dc.DrawGeometry(null,j==2 ? seam : ripple,path);
-                    }
-                    if(active) {
-                        for(int i=0;i<36;i++) {
-                            Spark s=sparks[i];
-                            double u=1-(s.Offset+phase*s.Speed)%1;
-                            double x=cx+s.Sign*(9+(s.Distance*.72)*u);
-                            double y=h-5-9*(1-u)*(1-u)+Math.Sin(s.Bend+u*6+t)*4;
-                            int a=(int)(15*s.Alpha*Math.Sin(u*Math.PI));
-                            var p=new Point(x,y);
-                            dc.DrawLine(tails[a,0],p,new Point(x+s.Sign*s.Tail*54,y+1));
-                            dc.DrawEllipse(heads[a],null,p,s.Radius,s.Radius);
-                        }
-                        Glint(dc,new Point(cx+17*Math.Sin(t),h-13),4,Brushes.White);
-                    }
-                    dc.Pop();
-                }
-            }
-
             double Profile(double y,double j,double t) {
                 if(diagonal) return crest-y*y*.0036+3*j+4*Math.Sin(t+.034*y+.45*j)+2*Math.Cos(t*2-.027*y);
-                double hump=Math.Exp(-Math.Pow(Math.Abs(y)/58,1.74));
+                double hump=Math.Exp(-Math.Pow(Math.Abs(y)/(incoming ? 97 : 58),incoming ? 3.3 : 1.74));
                 return 8+5*j+(crest-8-j*2+3*Math.Cos(t+.6*j))*hump+
                     (1-hump)*(8*Math.Sin(.039*y+t+.88*j)+4*Math.Sin(.061*y-2*t+.6*j)+5*Math.Cos(t-.022*y));
             }
@@ -288,7 +235,8 @@ namespace OfficeChat {
             void Inflow(DrawingContext dc,double t) {
                 for(int i=0;i<sparks.Length;i++) {
                     Spark s=sparks[i];
-                    double u=1-(s.Offset+s.Speed*phase)%1;
+                    double u=(s.Offset+s.Speed*phase)%1;
+                    if(!incoming) u=1-u;
                     double hit=s.Sign*(45+13*Math.Sin(t+s.Sign))*s.Height+3.6*Math.Sin(t+s.Bend);
                     double start=Profile(hit,s.Rail,t), sway=5*Math.Cos(t+s.Bend);
                     var head=Arc(s,start,hit,sway,u);
@@ -306,7 +254,7 @@ namespace OfficeChat {
                     if(a<=0) continue;
                     var prev=head;
                     for(int j=0;j<3;j++) {
-                        var next=Arc(s,start,hit,sway,Math.Min(1,u+s.Tail*(j+1)/3));
+                        var next=Arc(s,start,hit,sway,Math.Max(0,Math.Min(1,u+(incoming ? -1 : 1)*s.Tail*(j+1)/3)));
                         dc.DrawLine(tails[a,j],prev,next);
                         prev=next;
                     }
@@ -315,7 +263,7 @@ namespace OfficeChat {
                     if(i%13==0 && a>6) Glint(dc,head,2.6,heads[a]);
                 }
                 for(int i=0;i<20;i++) {
-                    double f=(phase*(i%3+1)+i*.618)%1, y=(i%2==0 ? -98 : 98)*(1-f);
+                    double f=(phase*(i%3+1)+i*.618)%1, y=(i%2==0 ? -98 : 98)*(incoming ? f : 1-f);
                     var p=new Point(Profile(y,3,t)+2+5*Math.Sin(2.1*i),y);
                     int a=(int)(15*Math.Sin(Math.PI*f));
                     if(a>4) dc.DrawEllipse(shine,null,p,4,4);
@@ -326,17 +274,25 @@ namespace OfficeChat {
             }
 
             protected override void OnRender(DrawingContext dc) {
-                if(name==null) return;
+                if(name==null || (incoming && contrast)) return;
                 if(contrast) {
                     dc.DrawRoundedRectangle(SystemColors.HighlightBrush,null,
                         new Rect(textOrigin.X-6,textOrigin.Y-4,name.Width+12,name.Height+8),5,5);
                 } else {
                     dc.PushTransform(axis);
                     double t=phase*Tau;
-                    Ribbon(dc,t);
-                    Inflow(dc,t);
+                    if(wall) DrawWall(dc,t);
+                    else {
+                        Ribbon(dc,t);
+                        Inflow(dc,t);
+                    }
                     dc.Pop();
-                    dc.DrawEllipse(back,null,new Point(textOrigin.X+name.Width/2,textOrigin.Y+name.Height/2),
+                    if(incoming) {
+                        // Protect the caption against both the moving cyan crest and a bright desktop.
+                        dc.DrawEllipse(captionShade,null,receiptCenter,99,50);
+                        return;
+                    }
+                    dc.DrawEllipse(wall ? captionShade : back,null,new Point(textOrigin.X+name.Width/2,textOrigin.Y+name.Height/2),
                         name.Width*.75+8,name.Height);
                 }
                 dc.DrawText(name,textOrigin);

@@ -32,6 +32,7 @@ try {
     $files += (Join-Path $PSScriptRoot 'AirDropBackdrop.cs')
     $files += (Join-Path $PSScriptRoot 'EdgeMotion.cs')
     $files += (Join-Path $PSScriptRoot 'EdgeReceipt.cs')
+    $files += (Join-Path $PSScriptRoot 'ReceiptIcon.cs')
     $files += (Join-Path $PSScriptRoot 'EdgePrompt.cs')
     $files += (Join-Path $PSScriptRoot 'AirDropSettings.cs')
     $files += (Join-Path $PSScriptRoot 'AirDropShell.cs')

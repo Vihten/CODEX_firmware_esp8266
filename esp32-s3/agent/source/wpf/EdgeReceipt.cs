@@ -67,7 +67,7 @@ namespace OfficeChat {
             }
         }
 
-        sealed class EdgeReceipt {
+        sealed partial class EdgeReceipt {
             public readonly JournalEntry Message;
             public readonly PixelPoint Direction;
             readonly ChatApp app;
@@ -79,12 +79,12 @@ namespace OfficeChat {
             readonly DispatcherTimer timeout=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(500)};
             readonly Stopwatch idle=new Stopwatch();
             Point? press;
-            bool closing,preparing,dragging;
+            readonly ReceiptClicks clicks;
+            bool closing,preparing,dragging,opening;
             CancellationTokenSource preparation;
             const int Width=124,Height=112;
             static readonly Brush frost=FrozenBrush(Color.FromRgb(197,248,255));
             static readonly Brush navy=FrozenBrush(Color.FromRgb(5,49,89));
-            static readonly Brush cobalt=FrozenBrush(Color.FromRgb(8,86,162));
 
             public EdgeReceipt(ChatApp owner,JournalEntry msg,PixelPoint direction,string name) {
                 app=owner;Message=msg;Direction=direction;
@@ -99,7 +99,7 @@ namespace OfficeChat {
                 JournalId(window,"AirDropReceipt");
                 window.Content=content=new Grid();
                 var body=new StackPanel {HorizontalAlignment=HorizontalAlignment.Stretch,VerticalAlignment=VerticalAlignment.Center};
-                body.Children.Add(FileBadge(msg.Items,hc));
+                body.Children.Add(badge=FileBadge(msg.Items,hc));
                 body.Children.Add(new TextBlock {Text=name,TextAlignment=TextAlignment.Center,Foreground=ink,
                     FontSize=16,FontWeight=FontWeights.SemiBold,Margin=new Thickness(0,3,0,0)});
                 string title=msg.Items.Length==1 ? msg.Items[0].Name : "Вкладення · "+msg.Items.Length;
@@ -109,8 +109,10 @@ namespace OfficeChat {
                     Child=body,Cursor=Cursors.Hand,Focusable=true,CornerRadius=new CornerRadius(10)},"AirDropReceivedFiles");
                 token.ToolTip=String.Join(Environment.NewLine,msg.Items.Take(5).Select(i=>i.Name))+
                     (msg.Items.Length>5 ? Environment.NewLine+"+"+(msg.Items.Length-5) : "")+
-                    Environment.NewLine+"Перетягніть для копіювання · Натисніть, щоб відкрити чат";
-                AutomationProperties.SetName(token,name+" · "+title+" · Перетягнути або відкрити чат");
+                    Environment.NewLine+(msg.Items.Length>1 || msg.Items[0].Directory ? "Клік — відкрити папку" : "Клік — відкрити файл")+
+                    Environment.NewLine+"Подвійний клік — відкрити чат"+Environment.NewLine+"Перетягніть для копіювання";
+                AutomationProperties.SetName(token,name+" · "+title+" · "+token.ToolTip);
+                clicks=new ReceiptClicks(OpenAttachment,Open);
                 content.Children.Add(token);
                 var close=owner.ComposerGlyph("Закрити",MaterialIcons.Close,Dismiss);
                 close.Width=close.Height=close.MinWidth=close.MinHeight=24;
@@ -123,58 +125,29 @@ namespace OfficeChat {
                 content.Children.Add(close);
                 token.MouseLeftButtonDown+=Pressed;
                 token.MouseMove+=Moved;
+                token.GiveFeedback+=delegate {FollowPointer();};
                 token.MouseLeftButtonUp+=Released;
-                token.LostMouseCapture+=delegate {press=null;if(preparation!=null) preparation.Cancel();};
+                token.LostMouseCapture+=delegate {
+                    if(press.HasValue) clicks.Cancel();
+                    press=null;
+                    if(preparing && !dragging && preparation!=null) {preparation.Cancel();EndPickup();}
+                };
                 token.KeyDown+=delegate(object s,KeyEventArgs e) {
-                    if(e.Key==Key.Enter || e.Key==Key.Space) {e.Handled=true;Open();}
+                    if(e.Key==Key.Enter || e.Key==Key.Space) {
+                        e.Handled=true;
+                        if(e.IsRepeat || press.HasValue) return;
+                        clicks.Cancel();
+                        if(e.Key==Key.Enter) OpenAttachment(); else Open();
+                    }
                 };
                 window.PreviewKeyDown+=delegate(object s,KeyEventArgs e) {if(e.Key==Key.Escape && !dragging) {e.Handled=true;Dismiss();}};
                 window.Closed+=delegate {Stop();};
                 timeout.Tick+=delegate {
-                    if(preparing || dragging || window.IsMouseOver || window.IsMouseCaptureWithin || window.IsKeyboardFocusWithin)
+                    if(opening || clicks.Pending || preparing || dragging || window.IsMouseOver || window.IsMouseCaptureWithin || window.IsKeyboardFocusWithin)
                         idle.Restart();
                     else if(idle.Elapsed.TotalSeconds>=12) Dismiss();
                 };
                 wave=new EdgeWave();
-            }
-
-            static FrameworkElement FileBadge(JournalItem[] items,bool hc) {
-                var item=items[0];
-                var face=new Grid {Height=55,Width=64,IsHitTestVisible=false};
-                var paper=hc ? SystemColors.WindowBrush : Brushes.White;
-                var edge=hc ? SystemColors.WindowTextBrush : frost;
-                if(items.Length>1) face.Children.Add(new Border {Width=34,Height=43,Background=hc ? paper : frost,
-                    BorderBrush=edge,BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(5),
-                    RenderTransformOrigin=new Point(.5,.5),RenderTransform=new RotateTransform(-13),Margin=new Thickness(0,0,11,4)});
-                if(item.Directory) {
-                    var folder=ComposerIcon(MaterialIcons.Folder,41);
-                    folder.Fill=paper;folder.Stroke=edge;
-                    face.Children.Add(folder);
-                } else {
-                    var doc=new Canvas {Width=38,Height=48};
-                    doc.Children.Add(new System.Windows.Shapes.Path {
-                        Data=Geometry.Parse("M5,0 H25 L38,13 V43 Q38,48 33,48 H5 Q0,48 0,43 V5 Q0,0 5,0 Z"),
-                        Fill=paper,Stroke=edge,StrokeThickness=1});
-                    doc.Children.Add(new System.Windows.Shapes.Path {Data=Geometry.Parse("M25,0 V10 Q25,13 28,13 H38 Z"),Fill=edge});
-                    doc.Children.Add(new System.Windows.Shapes.Path {Data=Geometry.Parse("M7,12 H18 M7,19 H29"),
-                        Stroke=hc ? edge : cobalt,StrokeThickness=2,Opacity=hc ? 1 : .45});
-                    string ext=Path.GetExtension(item.Name).TrimStart('.').ToUpperInvariant();
-                    if(ext.Length==0 || ext.Length>5) ext="ФАЙЛ";
-                    var badge=new Border {Width=36,Height=16,CornerRadius=new CornerRadius(4),
-                        Background=hc ? SystemColors.HighlightBrush : cobalt,Child=new TextBlock {
-                            Text=ext,FontSize=ext.Length>4 ? 9 : 10,FontWeight=FontWeights.Bold,
-                            TextAlignment=TextAlignment.Center,VerticalAlignment=VerticalAlignment.Center,
-                            Foreground=hc ? SystemColors.HighlightTextBrush : Brushes.White}};
-                    System.Windows.Controls.Canvas.SetTop(badge,27);System.Windows.Controls.Canvas.SetLeft(badge,-3);
-                    doc.Children.Add(badge);
-                    face.Children.Add(doc);
-                }
-                if(items.Length>1) face.Children.Add(new Border {Background=edge,CornerRadius=new CornerRadius(10),
-                    BorderThickness=new Thickness(1),BorderBrush=paper,MinWidth=21,Height=21,Padding=new Thickness(3,0,3,0),
-                    VerticalAlignment=VerticalAlignment.Top,HorizontalAlignment=HorizontalAlignment.Right,
-                    Child=new TextBlock {Text=items.Length.ToString(),TextAlignment=TextAlignment.Center,
-                        FontWeight=FontWeights.Bold,FontSize=11,VerticalAlignment=VerticalAlignment.Center,Foreground=hc ? paper : navy}});
-                return face;
             }
 
             public bool Show(PixelRect screen,double scale) {
@@ -190,29 +163,108 @@ namespace OfficeChat {
                 if(!wave.Show(handle,screen,new PixelRect(x,y,w,h),dx,dy,scale,Message.Sender,true)) return false;
                 EdgeMotion.Move(content,dx*48,dy*48,true,true,235);
                 idle.Start();timeout.Start();
+                LoadIcon();
                 return true;
             }
 
-            void Open() {
-                if(closing || preparing || dragging) return;
-                app.Guard(delegate {app.OpenConversation(Message.ConversationKey);Dismiss();});
+            // Delay the single action until Windows has ruled out a double-click.
+            // A second press can still turn into a drag, so commit only on release.
+            sealed class ReceiptClicks {
+                readonly DispatcherTimer timer=new DispatcherTimer(DispatcherPriority.Background);
+                readonly Action chat;
+                bool second;
+                public ReceiptClicks(Action file,Action conversation) {
+                    chat=conversation;
+                    timer.Tick+=delegate {Cancel();file();};
+                }
+                public bool Pending {get {return timer.IsEnabled;}}
+                public void Cancel() {timer.Stop();second=false;}
+                public void Down(int count) {
+                    second=count==2 && Pending;
+                    timer.Stop();
+                }
+                public void Up() {
+                    if(second) {Cancel();chat();return;}
+                    timer.Interval=TimeSpan.FromMilliseconds(Forms.SystemInformation.DoubleClickTime);
+                    timer.Start();
+                }
             }
+
+            void Open() {
+                if(closing || preparing || dragging || opening) return;
+                app.Guard(delegate {app.OpenConversation(Message.SenderId);Dismiss();});
+            }
+
+            static string OpenTarget(string[] paths) {
+                if(paths.Length==1) return paths[0];
+                string parent=Path.GetDirectoryName(paths[0]);
+                if(String.IsNullOrEmpty(parent) || paths.Any(path=>!String.Equals(parent,Path.GetDirectoryName(path),StringComparison.OrdinalIgnoreCase)))
+                    throw new IOException("Вкладення збережено в різних папках.");
+                return parent;
+            }
+
+            // Do not silently run a received program, script or shell link.
+            static bool ConfirmType(string path) {
+                const string ordinary="|.txt|.log|.md|.csv|.rtf|.pdf|.doc|.docx|.xls|.xlsx|.ppt|.pptx|.odt|.ods|.odp|.zip|.7z|.rar|.png|.jpg|.jpeg|.gif|.webp|.bmp|.tif|.tiff|.heic|.svg|.ico|.mp3|.mp4|.wav|.ogg|.flac|.avi|.mov|.mkv|.webm|.dwg|.dxf|.psd|.ai|.stl|.step|.sldprt|.sldasm|";
+                return !ordinary.Contains("|"+Path.GetExtension(path).ToLowerInvariant()+"|");
+            }
+
+            async void OpenAttachment() {
+                if(closing || preparing || dragging || opening) return;
+                opening=true;
+                string title=label.Text;
+                label.Text="Відкриваю…";
+                token.Cursor=Cursors.AppStarting;
+                try {
+                    preparation=new CancellationTokenSource();
+                    var cancel=preparation.Token;
+                    string path=await Task.Run(()=>OpenTarget(ResolvePaths(cancel,Message.Items.Length>1)),cancel);
+                    cancel.ThrowIfCancellationRequested();
+                    if(closing) return;
+                    if(Message.Items.Length==1 && !Message.Items[0].Directory && ConfirmType(path) &&
+                        MessageBox.Show(window,"Відкрити «"+Path.GetFileName(path)+"»? Цей тип файла може запускати програми.",
+                            "AirDrop",MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)!=MessageBoxResult.Yes) {
+                        label.Text=title;
+                        return;
+                    }
+                    cancel.ThrowIfCancellationRequested();
+                    using(Process.Start(new ProcessStartInfo(path) {UseShellExecute=true,Verb="open"})) {}
+                    Dismiss();
+                } catch(OperationCanceledException) {
+                    label.Text=title;
+                } catch(Exception ex) {
+                    label.Text="Не вдалося відкрити";
+                    token.ToolTip=ex.GetBaseException().Message;
+                } finally {
+                    if(preparation!=null) {preparation.Dispose();preparation=null;}
+                    token.Cursor=Cursors.Hand;
+                    opening=false;
+                    idle.Restart();
+                }
+            }
+
             void Pressed(object sender,MouseButtonEventArgs e) {
                 e.Handled=true;
-                if(closing || preparing || app.journalDragging || !token.CaptureMouse()) return;
+                if(closing || opening || preparing || app.journalDragging || !token.CaptureMouse()) return;
+                clicks.Down(e.ClickCount);
                 press=e.GetPosition(window);
                 app.waitForEdgeRelease=true;
             }
             void Released(object sender,MouseButtonEventArgs e) {
                 e.Handled=true;
                 bool click=press.HasValue && new Rect(token.RenderSize).Contains(e.GetPosition(token));
-                press=null;token.ReleaseMouseCapture();
-                if(click) Open();
+                press=null;
+                if(click) clicks.Up(); else clicks.Cancel();
+                token.ReleaseMouseCapture();
             }
 
             // Resolve the actual saved paths (including collision suffixes) through
             // the chat's verified attachment resolver, never the sender's filenames.
             string[] ResolveFiles(CancellationToken cancel) {
+                return ResolvePaths(cancel,false);
+            }
+
+            string[] ResolvePaths(CancellationToken cancel,bool folderOnly) {
                 cancel.ThrowIfCancellationRequested();
                 if(Message.Items.Length==1 && Message.Items[0].Legacy)
                     return new[]{app.JournalFilePath(Message.Id,Message.Items[0])};
@@ -229,7 +281,7 @@ namespace OfficeChat {
                     if(item.Name!=Detail(row,"name") || item.Directory!=(Detail(row,"kind")=="directory"))
                         throw new IOException("Склад вкладень змінився.");
                     paths[i]=Detail(row,"path");
-                    if(item.Directory) continue;
+                    if(item.Directory || folderOnly) continue;
                     using(var stream=new FileStream(paths[i],FileMode.Open,FileAccess.Read,FileShare.Read,buffer.Length,FileOptions.SequentialScan))
                     using(var hash=SHA256.Create()) {
                         int n;
@@ -250,12 +302,15 @@ namespace OfficeChat {
             }
 
             async void Moved(object sender,MouseEventArgs e) {
-                if(!press.HasValue || e.LeftButton!=MouseButtonState.Pressed || closing || preparing) return;
+                if(preparing && !dragging) {FollowPointer();return;}
+                if(!press.HasValue || e.LeftButton!=MouseButtonState.Pressed || closing) return;
                 Vector delta=e.GetPosition(window)-press.Value;
                 if(Math.Abs(delta.X)<SystemParameters.MinimumHorizontalDragDistance &&
                    Math.Abs(delta.Y)<SystemParameters.MinimumVerticalDragDistance) return;
                 press=null;
+                clicks.Cancel();
                 preparing=true;
+                BeginPickup();
                 string title=label.Text;
                 label.Text="Підготовка…";
                 token.Cursor=Cursors.AppStarting;
@@ -267,9 +322,9 @@ namespace OfficeChat {
                     label.Text=title;
                     if(closing || !token.IsMouseCaptured || Mouse.LeftButton!=MouseButtonState.Pressed || app.journalDragging) return;
                     var data=DragData(paths);
-                    token.ReleaseMouseCapture();
                     dragging=app.journalDragging=true;
                     try {
+                        token.ReleaseMouseCapture();
                         if(DragDrop.DoDragDrop(token,data,DragDropEffects.Copy)==DragDropEffects.Copy) Dismiss();
                     } finally {
                         dragging=app.journalDragging=false;
@@ -281,6 +336,7 @@ namespace OfficeChat {
                     token.ToolTip=ex.GetBaseException().Message;
                 } finally {
                     if(preparation!=null) {preparation.Dispose();preparation=null;}
+                    EndPickup();
                     token.ReleaseMouseCapture();
                     token.Cursor=Cursors.Hand;
                     preparing=false;
@@ -293,7 +349,9 @@ namespace OfficeChat {
                 closing=true;
                 if(preparation!=null) preparation.Cancel();
                 token.ReleaseMouseCapture();
+                clicks.Cancel();
                 timeout.Stop();
+                EndPickup();
                 app.receipts.Remove(this);
                 wave.Dismiss(true,app.stopping);
             }

@@ -1,8 +1,22 @@
 ﻿#requires -Version 5.1
 # STA and an isolated chat mailbox only. No worker, PC or network transfer.
-param([Parameter(Mandatory)][string]$TestExe,[string]$ScreenshotDirectory)
+param([Parameter(Mandatory)][string]$TestExe,[string]$ScreenshotDirectory,[switch]$Offscreen)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName PresentationFramework,System.Web.Extensions,System.Windows.Forms
+# Keep real HWNDs and WPF layout for this isolated process, but make every
+# top-level window completely transparent before it can first appear.
+if($Offscreen) {
+    Add-Type -ReferencedAssemblies WindowsBase,PresentationCore,PresentationFramework,System.Xaml -TypeDefinition @"
+using System.Windows;
+public static class ReceiptTestWindows {
+    public static void Hide() {
+        UIElement.OpacityProperty.OverrideMetadata(typeof(Window),
+            new FrameworkPropertyMetadata(0.0, null, (d,value) => 0.0));
+    }
+}
+"@
+    [ReceiptTestWindows]::Hide()
+}
 # Exercise the native CF_HDROP representation Explorer consumes without injecting mouse input.
 Add-Type -TypeDefinition @"
 using System;
@@ -61,10 +75,14 @@ function Capture($receipt,$name) {
     $dc.Close()
     $pixels=[Windows.Media.Imaging.RenderTargetBitmap]::new([int]$rect.Width,[int]$rect.Height,96,96,[Windows.Media.PixelFormats]::Pbgra32)
     $pixels.Render($draw)
+    SaveShot $pixels "receipt-$name"
+}
+function SaveShot($pixels,$name) {
+    if(!$ScreenshotDirectory){return}
     $encoder=[Windows.Media.Imaging.PngBitmapEncoder]::new()
     $encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($pixels))
     [void][IO.Directory]::CreateDirectory($ScreenshotDirectory)
-    $stream=[IO.File]::Create((Join-Path $ScreenshotDirectory "receipt-$name.png"))
+    $stream=[IO.File]::Create((Join-Path $ScreenshotDirectory "$name.png"))
     try {$encoder.Save($stream)} finally {$stream.Dispose()}
 }
 $backend=[RunspaceFactory]::CreateRunspace()
@@ -92,6 +110,27 @@ try {
     if($ps.HadErrors){throw $ps.Streams.Error[0]}
     $type.GetField('backend',$flags).SetValue($app,$backend)
     $type.GetField('edgeEnabled',$flags).SetValue($app,$true)
+    # Test gesture arbitration without launching a viewer or a real conversation.
+    $receiptType=$type.GetNestedType('EdgeReceipt','NonPublic')
+    $clickType=$receiptType.GetNestedType('ReceiptClicks','NonPublic')
+    $script:opened=0
+    $script:chats=0
+    $clicks=[Activator]::CreateInstance($clickType,@([Action]{$script:opened++},[Action]{$script:chats++}))
+    $clicks.Down(1); $clicks.Up()
+    Check ($clicks.Pending -and !$script:opened) 'First press opened prematurely'
+    $clicks.Down(2); $clicks.Up()
+    Check (!$clicks.Pending -and $script:chats -eq 1) 'Double-click did not open just the chat'
+    $clicks.Down(1); $clicks.Up(); $clicks.Down(2); $clicks.Cancel()
+    Check (!$clicks.Pending -and $script:chats -eq 1) 'Second press dragged but triggered a click'
+    $clicks.Down(1); $clicks.Up(); $clicks.Cancel()
+    Pump ([Windows.Forms.SystemInformation]::DoubleClickTime+100)
+    Check (!$script:opened -and $script:chats -eq 1) 'Dismissed receipt still opened a file'
+    $clicks.Down(1); $clicks.Up()
+    Pump ([Windows.Forms.SystemInformation]::DoubleClickTime+100)
+    Check ($script:opened -eq 1 -and $script:chats -eq 1 -and !$clicks.Pending) 'Delayed single click did not open once'
+    $static=[Reflection.BindingFlags]'Static,NonPublic'
+    $filter=$receiptType.GetMethod('ConfirmType',$static)
+    Check ($filter.Invoke($null,@('FILE.ExE')) -and $filter.Invoke($null,@('report.pdf.lnk')) -and !$filter.Invoke($null,@('report.pdf'))) 'File open confirmation policy'
     $dirs=$type.GetMethod('ReceiptDirection',[Reflection.BindingFlags]'Static,NonPublic')
     $layout=$type.GetField('OfficeLayout','Static,NonPublic').GetValue($null)
     foreach($me in $layout) {foreach($from in $layout) {
@@ -123,6 +162,7 @@ try {
             manifest_sha256=('a'*64);attachment=$files[0];attachments=$files}
         if($case -eq 'pin'){$row.sender_fingerprint='E'*64}
         Write-ChatObject "$MailboxRoot/inbox/$id.json" $row
+        [Threading.SynchronizationContext]::SetSynchronizationContext([Windows.Threading.DispatcherSynchronizationContext]::new())
         $app.PollInbox()
         Pump
         Check ((Test-Path "$MailboxRoot/seen/$id.json") -and (Test-Path "$MailboxRoot/unread/$id.json")) "Missing unread/ack $case"
@@ -131,7 +171,7 @@ try {
             $toast=Inner $app 'inboxToast'
             Check ($receipts.Count -eq 0 -and $toast.IsVisible) "No safe fallback $case"
             $toast.Close()
-            Pump 250
+            Pump 350
             continue
         }
         Check ($receipts.Count -eq 1 -and !(Inner $app 'inboxToast')) "Expected receipt only $case"
@@ -142,11 +182,32 @@ try {
         $x=if($case -eq 'left'){-1}else{1}
         $y=if($batch){-1}else{0}
         Check ($r.Direction.X -eq $x -and $r.Direction.Y -eq $y) "Wrong direction $case"
+        if($Offscreen){Check ($window.Opacity -eq 0 -and (Inner $wave 'layer').Opacity -eq 0) 'Visible test window'}
+        $icons=Inner $r 'icons'
+        for($tries=0;$tries -lt 30 -and (!$icons[0].Source -or ($batch -and !$icons[1].Source));$tries++){Pump 100}
+        Check ($icons[0].Source.IsFrozen -and $icons[0].Source.PixelWidth -gt 0) "Missing native icon $case"
+        if($batch){Check ($icons[1].Source.IsFrozen) 'Missing folder icon'}
         Capture $r $case
+        $r.GetType().GetMethod('BeginPickup',$flags).Invoke($r,@())
+        Pump 200
+        $pickup=Inner $r 'pickup'
+        Check ($pickup.IsVisible -and !$pickup.IsActive -and !$pickup.IsHitTestVisible -and (Inner $r 'badge').Opacity -eq 0) 'Drag image did not take over'
+        if($Offscreen){Check ($pickup.Opacity -eq 0) 'Visible drag test'}
+        $frame=[Windows.Media.Imaging.RenderTargetBitmap]::new(64,55,96,96,[Windows.Media.PixelFormats]::Pbgra32)
+        $frame.Render($pickup.Content)
+        $pixels=[int[]]::new(64*55)
+        $frame.CopyPixels($pixels,256,0)
+        Check (($pixels.Where({$_ -ne 0})).Count -gt 250) 'Drag picture is blank'
+        SaveShot $frame "pickup-$case"
+        $r.GetType().GetMethod('EndPickup',$flags).Invoke($r,@())
+        Pump 200
+        Check (!$pickup.IsVisible -and !(Inner $r 'pickup') -and (Inner $r 'badge').Opacity -eq 1) 'Cancel did not restore the icon'
         $app.PollInbox()
         Check ($receipts.Count -eq 1 -and !(Inner $app 'composerWindow')) 'Duplicate or chat opened'
         $paths=$r.GetType().GetMethod('ResolveFiles',$flags).Invoke($r,@([Threading.CancellationToken]::None))
         Check ($paths.Count -eq $files.Count -and $paths[0] -ceq $path) 'Path including collision suffix'
+        $expectedOpen=if($batch){$saved}else{$path}
+        Check ($receiptType.GetMethod('OpenTarget',$static).Invoke($null,(,$paths)) -ceq $expectedOpen) 'Wrong open target'
         $data=$r.GetType().GetMethod('DragData',[Reflection.BindingFlags]'Static,NonPublic').Invoke($null,(,$paths))
         Check ($data.GetDataPresent([Windows.DataFormats]::FileDrop) -and $data.GetData([Windows.DataFormats]::FileDrop)[0] -ceq $path) 'Wrong Windows drag payload'
         $native=[ReceiptFileList]::Read($data)
@@ -170,7 +231,7 @@ try {
         Check (!$window.IsVisible -and !$wave.IsVisible -and !$receipts.Count -and !(Inner $r 'timeout').IsEnabled) "Receipt remained after closing window=$($window.IsVisible),wave=$($wave.IsVisible),layer=$((Inner $wave 'layer').IsVisible),receipts=$($receipts.Count),timer=$((Inner $r 'timeout').IsEnabled)"
     }
     Check (!(Get-ChildItem "$MailboxRoot/outbox")) 'Receipt unexpectedly sent a file'
-    'PASS 42 directions, 3 incoming edge views, actual local file and folder resolution, privacy, digest, ack, hover lifecycle, fallback'
+    'PASS single/double/drag/cancel, file and folder icons, click-through drag preview, 42 directions, 3 incoming edge views, actual local file and folder resolution, privacy, digest, ack, hover lifecycle, fallback'
 } finally {
     foreach($win in @([Windows.Application]::Current.Windows)){if($win){$win.Close()}}
     $backend.Dispose()
